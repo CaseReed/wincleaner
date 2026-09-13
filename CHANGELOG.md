@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-09-14
+
+### Fixed
+
+- Refuse junctions in the parent directories of cleaning paths, including
+  redirections to another folder inside the user profile.
+- Keep file and folder exclusions effective when a Windows filename changes
+  only in case, and preserve concurrent exclusion updates.
+- Keep analysis and cleanup progress across screen changes and refuse
+  overlapping cleanup operations and conflicting sandbox transitions.
+- Export the deletion mode used by the cleanup, even after changing the mode
+  selector or visiting another screen.
+
 ## [0.10.1] - 2026-09-13
 
 ### Fixed
@@ -582,7 +595,8 @@ Initial MVP release.
 - Fixes from an internal security audit of the cleanup and startup paths
   (path containment, reparse-point handling, and CSP tightening).
 
-[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.10.1...HEAD
+[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.10.2...HEAD
+[0.10.2]: https://github.com/CaseReed/wincleaner/compare/v0.10.1...v0.10.2
 [0.10.1]: https://github.com/CaseReed/wincleaner/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/CaseReed/wincleaner/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/CaseReed/wincleaner/compare/v0.9.1...v0.9.2
