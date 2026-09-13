@@ -70,6 +70,9 @@ export interface CleanSession {
   report: CleanReport | null;
   reportRules: ScanResult[];
   reportGeneratedAt: Date | null;
+  /// The mode used for this report. The picker stays editable after Clean, so
+  /// a report must not change just because the next cleanup is configured.
+  reportMode: CleanMode | null;
   /// `null` until `listRules` has answered and the defaults have been applied.
   /// Once set it is the user's, and a remount must not overwrite it.
   selected: Set<string> | null;
@@ -84,6 +87,7 @@ export const emptyCleanSession: CleanSession = {
   report: null,
   reportRules: [],
   reportGeneratedAt: null,
+  reportMode: null,
   selected: null,
   excluded: new Map(),
 };
@@ -311,6 +315,8 @@ export function CleanPanel({
   sandbox = null,
   session: ownedSession,
   onSessionChange,
+  onBusyChange,
+  operationDisabled = false,
 }: {
   /// Non-null while a sandbox is active: every rule below then describes the
   /// synthetic profile, and a Clean is followed by a verdict read back off its
@@ -323,6 +329,12 @@ export function CleanPanel({
   /// time the button is clicked (cleared right after).
   session?: CleanSession;
   onSessionChange?: React.Dispatch<React.SetStateAction<CleanSession>>;
+  /// Tells the application when an engine operation is in flight, so sandbox
+  /// transitions cannot swap profiles underneath it.
+  onBusyChange?: (busy: boolean) => void;
+  /// The profile is changing. Cleanup commands must wait for the new
+  /// catalogue, even if the user navigates back while it is still in flight.
+  operationDisabled?: boolean;
 } = {}) {
   const i18n = useI18n();
   const { language, t, tn, tx, formatBytes, formatCount } = i18n;
@@ -333,7 +345,7 @@ export function CleanPanel({
   const ownState = useState<CleanSession>(emptyCleanSession);
   const [session, setSession] =
     ownedSession && onSessionChange ? [ownedSession, onSessionChange] : ownState;
-  const { results, report, reportRules, reportGeneratedAt, excluded } = session;
+  const { results, report, reportRules, reportGeneratedAt, reportMode, excluded } = session;
   const selected = session.selected ?? NOTHING_SELECTED;
   /// Every write to the session goes through this or through `setSession`, so
   /// the panel never keeps a second copy of what the parent owns.
@@ -363,6 +375,10 @@ export function CleanPanel({
   const quitReturn = useRef<{ trigger: string } | "analyze" | null>(null);
   const analyzeRef = useRef<HTMLButtonElement | null>(null);
   const [busyAction, setBusyAction] = useState<"scan" | "clean" | null>(null);
+  /// State takes one render to update. This ref closes the gap between two
+  /// clicks, when both would otherwise start commands before the buttons
+  /// become disabled.
+  const operationPending = useRef(false);
   /// The last `scan-progress` event of the running scan, or null before the
   /// first one arrives. Read only while a scan is pending.
   const [progress, setProgress] = useState<ScanProgress | null>(null);
@@ -402,7 +418,7 @@ export function CleanPanel({
   /// out: the focus then belongs back on the button that raised it.
   const returnFocus = useRef(false);
 
-  const busy = busyAction !== null;
+  const busy = busyAction !== null || operationDisabled;
   /// Zero until the first event: a bar that starts full would be a lie.
   const scanPercent =
     progress && progress.total > 0 ? (progress.done / progress.total) * 100 : 0;
@@ -415,9 +431,11 @@ export function CleanPanel({
   const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
+    let current = true;
     setRulesError(null);
     listRules()
       .then((loaded) => {
+        if (!current) return;
         setRules(loaded);
         // In the sandbox every rule that applies starts checked: the point of
         // the profile is to exercise the whole catalogue against it, and the
@@ -439,14 +457,27 @@ export function CleanPanel({
               }
         );
       })
-      .catch((err) => setRulesError(String(err)));
+      .catch((err) => {
+        if (current) setRulesError(String(err));
+      });
     runningBrowsers()
-      .then(setBrowsers)
-      .catch(() => setBrowsers([]));
+      .then((loaded) => {
+        if (current) setBrowsers(loaded);
+      })
+      .catch(() => {
+        if (current) setBrowsers([]);
+      });
     rulesSummary()
-      .then(setSummary)
-      .catch(() => setSummary(null));
-  }, [reloadKey]);
+      .then((loaded) => {
+        if (current) setSummary(loaded);
+      })
+      .catch(() => {
+        if (current) setSummary(null);
+      });
+    return () => {
+      current = false;
+    };
+  }, [reloadKey, sandbox?.root]);
 
   /// Subscribed once, for the life of the panel: `scan` emits while it walks,
   /// so the listener has to be in place before the command is invoked.
@@ -778,7 +809,10 @@ export function CleanPanel({
   }
 
   async function onScan() {
+    if (operationPending.current || operationDisabled) return;
+    operationPending.current = true;
     setBusyAction("scan");
+    onBusyChange?.(true);
     patch({ report: null });
     setVerdict(null);
     setVerdictError(null);
@@ -811,13 +845,18 @@ export function CleanPanel({
       setRulesError(String(err));
     } finally {
       scanPending.current = false;
+      operationPending.current = false;
       setBusyAction(null);
+      onBusyChange?.(false);
     }
   }
 
   async function onClean() {
+    if (operationPending.current || operationDisabled) return;
+    operationPending.current = true;
     setConfirming(false);
     setBusyAction("clean");
+    onBusyChange?.(true);
     setVerdict(null);
     setVerdictError(null);
     setCleanProgress(null);
@@ -836,6 +875,7 @@ export function CleanPanel({
         report: done,
         reportRules: cleanedResultsSnapshot,
         reportGeneratedAt: new Date(),
+        reportMode: mode,
         results: null,
       });
       setAnnouncement(
@@ -860,7 +900,9 @@ export function CleanPanel({
       setRulesError(String(err));
     } finally {
       cleanPending.current = false;
+      operationPending.current = false;
       setBusyAction(null);
+      onBusyChange?.(false);
     }
   }
 
@@ -877,12 +919,12 @@ export function CleanPanel({
   }
 
   function onCopyReport() {
-    if (!report || !reportGeneratedAt) return;
+    if (!report || !reportGeneratedAt || !reportMode) return;
     const data = buildReportData(
       rules,
       reportRules,
       report,
-      mode,
+      reportMode,
       whatsNew.version,
       reportGeneratedAt
     );
@@ -890,12 +932,12 @@ export function CleanPanel({
   }
 
   function onCopyReportJson() {
-    if (!report || !reportGeneratedAt) return;
+    if (!report || !reportGeneratedAt || !reportMode) return;
     const data = buildReportData(
       rules,
       reportRules,
       report,
-      mode,
+      reportMode,
       whatsNew.version,
       reportGeneratedAt
     );
@@ -1382,6 +1424,7 @@ export function CleanPanel({
                 aria-label={t("mode.label")}
                 className="h-8 shrink-0 rounded-md border bg-card px-2 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring"
                 value={mode}
+                disabled={busy}
                 onChange={(e) => setMode(e.target.value as CleanMode)}
               >
                 <option value="auto">{t("mode.auto")}</option>

@@ -2,12 +2,13 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-const { checkForUpdates, sandboxLeave, sandboxStatus, listRules, scan } = vi.hoisted(() => ({
+const { checkForUpdates, sandboxLeave, sandboxStatus, listRules, scan, clean } = vi.hoisted(() => ({
   checkForUpdates: vi.fn(),
   sandboxLeave: vi.fn(),
   sandboxStatus: vi.fn(),
   listRules: vi.fn(),
   scan: vi.fn(),
+  clean: vi.fn(),
 }));
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
@@ -17,6 +18,7 @@ vi.mock("@/lib/api", async () => {
     runningBrowsers: () => Promise.resolve([]),
     listStartup: () => Promise.resolve([]),
     scan,
+    clean,
     checkForUpdates,
     sandboxLeave,
     sandboxStatus,
@@ -60,12 +62,14 @@ beforeEach(() => {
   sandboxStatus.mockReset().mockResolvedValue(null);
   listRules.mockReset().mockResolvedValue([]);
   scan.mockReset().mockResolvedValue([]);
+  clean.mockReset().mockResolvedValue({ freed_bytes: 0, deleted: 0, skipped: [] });
   vi.mocked(toast.info).mockClear();
   vi.mocked(toast.error).mockClear();
   document.documentElement.classList.remove("dark");
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   Reflect.deleteProperty(window, "matchMedia");
 });
 
@@ -213,5 +217,66 @@ describe("the Cleanup screen across a navigation", () => {
     expect(await screen.findByTestId("total-bytes")).toHaveTextContent("2 KB");
     expect(scan).toHaveBeenCalledTimes(1);
     expect(screen.getByLabelText("Temporary files")).toBeChecked();
+  });
+
+  it("keeps a deferred cleanup active across navigation and blocks sandbox transitions", async () => {
+    const user = userEvent.setup();
+    let finish!: (report: { freed_bytes: number; deleted: number; skipped: [] }) => void;
+    stubPrefersDark(false);
+    listRules.mockResolvedValue(RULES);
+    scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 3, total_bytes: 2048, paths: [], skipped: 0 },
+    ]);
+    clean.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    render(<App />);
+
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("total-bytes");
+    await user.click(screen.getByRole("button", { name: "Clean2 KB" }));
+    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await waitFor(() => expect(clean).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const createSandbox = await screen.findByTestId("create-sandbox");
+    expect(createSandbox).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Cleanup" }));
+    expect(screen.getByRole("button", { name: /Cleaning/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Analyze" })).toBeDisabled();
+    expect(clean).toHaveBeenCalledTimes(1);
+
+    finish({ freed_bytes: 2048, deleted: 3, skipped: [] });
+    expect(await screen.findByTestId("clean-report")).toHaveTextContent("2 KB");
+  });
+
+  it("exports the mode used for cleanup after navigating and choosing the next mode", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    stubPrefersDark(false);
+    listRules.mockResolvedValue(RULES);
+    scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 3, total_bytes: 2048, paths: [], skipped: 0 },
+    ]);
+    clean.mockResolvedValue({ freed_bytes: 2048, deleted: 3, skipped: [] });
+    render(<App />);
+
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("total-bytes");
+    await user.click(screen.getByRole("button", { name: "Clean2 KB" }));
+    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await screen.findByTestId("clean-report");
+
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: "Cleanup" }));
+    await user.selectOptions(screen.getByLabelText("Deletion mode"), "permanent");
+    await user.click(screen.getByTestId("copy-report"));
+    await user.click(screen.getByTestId("copy-report-json"));
+
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    expect(writeText.mock.calls[0][0]).toContain("Mode: Auto");
+    expect(JSON.parse(writeText.mock.calls[1][0] as string)).toMatchObject({ mode: "auto" });
   });
 });

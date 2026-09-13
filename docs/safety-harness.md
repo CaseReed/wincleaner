@@ -20,11 +20,19 @@ recording which assertion fires. The mutation table lives in
 
 | Guard | Fixture that makes it load-bearing |
 | --- | --- |
-| `scan::confined_root` | a junction planted **on the walk root itself** (`%LOCALAPPDATA%\CrashDumps` → `outside3\bait.dmp`). `walkdir` descends into its own root even when that root is a reparse point, so this is the only place the guard can act |
+| `scan::confined_root` | a junction planted **on the walk root itself** (`%LOCALAPPDATA%\CrashDumps` → `outside3\bait.dmp`). `walkdir` descends into its own root even when that root is a reparse point, so the explicit guard must refuse it |
 | `clean::deletable_path` | a directory swapped for a junction **between the internal re-scan and the deletion**, from inside the deletion loop (`%TEMP%\zz_toctou` → `outside4\victim.txt`); timed against a single deletion in `Permanent` mode and against a `Trash`-mode batch boundary (see "What it does NOT prove" for the narrower window that leaves open) |
 | `rules::normalize`'s `..` refusal | a rule set carrying `%TEMP%\..\..\..\Documents\*` — which lands exactly on `<profile>\Documents` and passes the textual containment check — loaded through `rules::load_rules_with`, the loader the application uses |
 | `scan::build_set`'s `literal_separator(true)` | `Recent\CustomDestinations\pinned.lnk`: the sibling pattern `Recent\AutomaticDestinations\*` raises the shared walk ceiling to two levels, so the walk *reaches* this file and only the glob refuses it |
 | the non-recursive rule patterns of `rules.toml` | one sentinel one level below each: `Recent\CustomDestinations\pinned.lnk`, `Explorer\keep\thumbcache_9.db`, `CrashDumps\keep\notes.dmp`, each carrying the extension its rule matches |
+
+The `scan` and `clean` unit tests also cover junctions on an ancestor of the
+walk root or file, including targets elsewhere inside the profile and a target
+equal to the profile root. These must be refused before traversal or deletion;
+canonical profile containment alone does not enforce the rule's scope.
+Additional regressions check case-insensitive wildcard expansion and an
+excluded file surviving a rename that changes only its case. These tests use
+temporary profiles; they are separate from the mutation checks listed above.
 
 **One guard is not proven here.** The reparse `filter_entry` inside
 `scan::collect` has **no privilege-free construct that exercises it**, and

@@ -61,6 +61,7 @@ export function AppShell({
   onToggleTheme,
   sandbox = null,
   onLeaveSandbox,
+  sandboxDisabled = false,
   children,
 }: {
   screen: Screen;
@@ -72,6 +73,7 @@ export function AppShell({
   /// are in: the banner below sits above every screen.
   sandbox?: SandboxSummary | null;
   onLeaveSandbox?: () => void;
+  sandboxDisabled?: boolean;
   children: ReactNode;
 }) {
   const { t, tx } = useI18n();
@@ -170,6 +172,7 @@ export function AppShell({
               size="sm"
               className="shrink-0"
               onClick={onLeaveSandbox}
+              disabled={sandboxDisabled}
             >
               {t("sandbox.leave")}
             </Button>

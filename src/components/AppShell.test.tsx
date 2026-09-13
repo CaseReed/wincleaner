@@ -156,4 +156,9 @@ describe("AppShell", () => {
     await user.click(screen.getByRole("button", { name: "Leave" }));
     expect(onLeaveSandbox).toHaveBeenCalled();
   });
+
+  it("disables leaving from the banner while the profile is changing", () => {
+    renderShell({ sandbox: SANDBOX, sandboxDisabled: true });
+    expect(screen.getByRole("button", { name: "Leave" })).toBeDisabled();
+  });
 });

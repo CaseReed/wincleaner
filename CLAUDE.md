@@ -68,7 +68,9 @@ Spec: `docs/design.md`. Manual checklist: `docs/manual-verification.md`.
   so a sandbox never reads the user's real list) that is absent is an empty
   list, but one that exists and cannot be read or parsed makes scan and clean
   **error**, never proceed as if nothing were excluded. Written atomically:
-  temporary file, then rename over the target.
+  temporary file, then rename over the target. `commands::update_exclusions_in`
+  holds the active-profile mutex through the whole load-modify-save transaction,
+  so concurrent edits cannot overwrite each other or change stores mid-write.
 - The Recycle Bin measurement cache (`src-tauri/src/recycle_cache.rs`,
   `recycle-bin.toml` in that same directory) **fails open**, the exact opposite
   of the exclusions store above, and that asymmetry is deliberate: a missing,
@@ -123,7 +125,11 @@ Spec: `docs/design.md`. Manual checklist: `docs/manual-verification.md`.
   "What it does not prove"). Never walk nor delete without going through those
   two guards
   (walkdir descends into its root even when that root is a junction, and
-  `mklink /J` requires no privilege).
+  `mklink /J` requires no privilege). Both also check lexical ancestors up to
+  the profile boundary: a junction inside the profile is refused even when
+  its target stays inside the profile or equals the profile root. Glob
+  matching, including exclusions and wildcard-root expansion, is
+  case-insensitive to preserve exclusions after case-only renames.
 - The guards above do not see hard links: a hard link is one more name on the
   same data, indistinguishable from a regular file (`symlink_metadata` and
   `canonicalize` both resolve it under the profile). A hard link placed under
@@ -138,6 +144,11 @@ Spec: `docs/design.md`. Manual checklist: `docs/manual-verification.md`.
 - The `recycle-bin` rule is always cleaned first (`commands.rs::cleaning_order`):
   otherwise it permanently destroys what the previous rules have just dropped
   into the bin.
+- `SandboxState` also guards scan, clean and sandbox transitions with a shared
+  operation permit. Conflicting calls are refused, never queued: a queued clean
+  could empty files the previous clean just moved into the bin. The Cleanup
+  panel stays mounted across navigation so its pending state survives; a
+  report stores the mode used by its clean rather than reading the picker.
 - `%TEMP%` may be an 8.3 short path: `system_env` resolves it to its long form
   via `GetLongPathNameW`.
 - The **Space screen is read-only**, and not merely by convention: there is no

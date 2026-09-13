@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "sonner";
 import { Toaster } from "@/components/ui/sonner";
@@ -68,28 +68,45 @@ function AppBody() {
   /// Creating the sandbox writes a few hundred files and leaving it removes
   /// them: both take long enough for a second click to land.
   const [sandboxBusy, setSandboxBusy] = useState(false);
+  /// Scan and Clean continue while another screen is visible. The profile may
+  /// not change beneath either operation.
+  const [cleanBusy, setCleanBusy] = useState(false);
   /// The Cleanup screen's own state, held here rather than inside the panel:
   /// an Analyze on a loaded profile is minutes of work, and a glance at Space
   /// or Settings used to throw it — and the last cleanup report, and the
   /// ticked boxes — away on the way back.
   const [cleanSession, setCleanSession] = useState<CleanSession>(emptyCleanSession);
+  /// A status answer that began against a previous profile must not overwrite
+  /// an explicit enter or leave that completed while it was in flight.
+  const sandboxVersion = useRef(0);
 
   /// The backend is the authority: a reload of the webview must not lose a
   /// sandbox that is still open on the Rust side.
   useEffect(() => {
+    let current = true;
+    const version = sandboxVersion.current;
     void sandboxStatus()
-      .then(setSandbox)
+      .then((status) => {
+        if (current && version === sandboxVersion.current) setSandbox(status);
+      })
       .catch(() => {});
+    return () => {
+      current = false;
+    };
   }, []);
 
   async function onEnterSandbox() {
+    if (cleanBusy || sandboxBusy) return;
+    const version = ++sandboxVersion.current;
     setSandboxBusy(true);
     try {
       const summary = await sandboxEnter();
       // The catalogue and the profile both change: measurements of the real
       // profile describe nothing that is on screen any more.
-      setCleanSession(emptyCleanSession);
-      setSandbox(summary);
+      if (version === sandboxVersion.current) {
+        setCleanSession(emptyCleanSession);
+        setSandbox(summary);
+      }
       toast.success(t("sandbox.created"));
     } catch (err) {
       toast.error(String(err));
@@ -104,16 +121,21 @@ function AppBody() {
   /// dangerous case — a banner over the real profile, or none over the
   /// sandbox.
   async function onLeaveSandbox() {
+    if (cleanBusy || sandboxBusy) return;
+    const version = ++sandboxVersion.current;
     setSandboxBusy(true);
     try {
       await sandboxLeave();
-      setCleanSession(emptyCleanSession);
-      setSandbox(null);
+      if (version === sandboxVersion.current) {
+        setCleanSession(emptyCleanSession);
+        setSandbox(null);
+      }
       toast.success(t("sandbox.removed"));
     } catch (err) {
       toast.error(String(err));
       try {
-        setSandbox(await sandboxStatus());
+        const status = await sandboxStatus();
+        if (version === sandboxVersion.current) setSandbox(status);
       } catch {
         // The status call failed too: the sandbox we know about stands, which
         // is the cautious answer.
@@ -171,25 +193,31 @@ function AppBody() {
       onToggleTheme={() => setDark((v) => !v)}
       sandbox={sandbox}
       onLeaveSandbox={() => void onLeaveSandbox()}
+      sandboxDisabled={cleanBusy || sandboxBusy}
     >
-      {/* Keyed on the sandbox: entering or leaving swaps the whole catalogue,
-          so the panel starts over rather than showing the previous profile's
-          rules and measurements — the session above is reset alongside it,
-          since it outlives the mount on purpose. */}
-      {screen === "clean" && (
+      {/* The panel remains mounted across navigation so an engine operation,
+          its progress listener and its mode cannot be lost. The sandbox key
+          still swaps the catalogue only after no operation is in flight. */}
+      <div
+        hidden={screen !== "clean"}
+        className={screen === "clean" ? "flex min-h-0 flex-1 flex-col" : undefined}
+      >
         <CleanPanel
           key={sandbox ? sandbox.root : "real"}
           sandbox={sandbox}
           session={cleanSession}
           onSessionChange={setCleanSession}
+          onBusyChange={setCleanBusy}
+          operationDisabled={sandboxBusy}
         />
-      )}
+      </div>
       {screen === "space" && <SpacePanel sandbox={sandbox} />}
       {screen === "startup" && <StartupPanel sandbox={sandbox} />}
       {screen === "settings" && (
         <SettingsPanel
           sandbox={sandbox}
           sandboxBusy={sandboxBusy}
+          sandboxDisabled={cleanBusy}
           onEnterSandbox={() => void onEnterSandbox()}
           onLeaveSandbox={() => void onLeaveSandbox()}
         />

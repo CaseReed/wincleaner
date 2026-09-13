@@ -158,7 +158,7 @@ fn long_path_from_buffer(buf: &[u16], written: u32) -> Option<String> {
 /// Windows may hand out when the account name contains a space) to its long
 /// form. If the path does not exist or the call fails, the input is returned
 /// unchanged.
-fn long_path(value: &str) -> String {
+pub(crate) fn long_path(value: &str) -> String {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 

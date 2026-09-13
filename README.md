@@ -72,7 +72,8 @@ apps.
   a root, and again before every deletion, the path is resolved with
   `canonicalize` and must stay under the resolved `%USERPROFILE%`. Any
   junction, symbolic link, mount point or cloud sync placeholder is refused
-  rather than followed, including at the root.
+  rather than followed, including at the root and in its parent directories
+  up to the profile boundary.
 - **No registry cleaner.** The Startup screen writes only the enable bit of a
   startup program; it never deletes a registry value.
 - **No network access, except one request to GitHub when you click Check for

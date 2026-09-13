@@ -1,7 +1,7 @@
 use crate::rules::{canonical_profile_with, system_env, EnvLookup, Risk, Rule, RuleError, RuleKind};
 use crate::scan::{
-    build_set, confined_root, is_reparse_point, query_recycle_bin, scan_rule_with_api, to_slash,
-    walk_roots, Containment, RecycleQuery,
+    build_set, confined_root, has_reparse_ancestor, is_reparse_point, query_recycle_bin,
+    scan_rule_with_api, to_slash, walk_roots, Containment, RecycleQuery,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -210,6 +210,9 @@ fn deletable_path(path: &str, profile_canon: &Path) -> Result<(PathBuf, u64), St
     let real = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
     if !real.starts_with(profile_canon) {
         return Err("the path is outside the user profile at deletion time".to_string());
+    }
+    if has_reparse_ancestor(Path::new(path), profile_canon) {
+        return Err("the path has a reparse ancestor".to_string());
     }
     Ok((real, md.len()))
 }
@@ -509,6 +512,23 @@ mod tests {
         let err = deletable_path(&trap.to_string_lossy(), &profile).unwrap_err();
         assert!(err.contains("reparse point"), "reason = {err}");
         assert!(outside.join("precious.txt").exists());
+    }
+
+    #[test]
+    fn a_file_below_an_in_profile_junction_ancestor_is_not_deletable() {
+        let base = TempDir::new().unwrap();
+        let profile_dir = base.path().join("profile");
+        let elsewhere = profile_dir.join("Elsewhere");
+        fs::create_dir_all(profile_dir.join("AppData")).unwrap();
+        fs::create_dir_all(elsewhere.join("Temp")).unwrap();
+        junction(&profile_dir.join("AppData").join("Local"), &elsewhere);
+        let f = profile_dir.join(r"AppData\Local\Temp\precious.txt");
+        fs::write(&f, b"precious").unwrap();
+        let profile = std::fs::canonicalize(&profile_dir).unwrap();
+
+        let err = deletable_path(&f.to_string_lossy(), &profile).unwrap_err();
+        assert!(err.contains("reparse"), "reason = {err}");
+        assert!(f.exists());
     }
 
     #[test]
@@ -875,6 +895,35 @@ mod tests {
             temp.join("keep").exists(),
             "keep still holds c.keep: remove_dir must fail and be ignored"
         );
+    }
+
+    #[test]
+    fn cleaning_keeps_an_excluded_file_after_a_case_only_rename() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let temp = dir.path().join("AppData").join("Local").join("Temp");
+        let kept = temp.join("keep.txt");
+        fs::write(&kept, b"keep").unwrap();
+        let renamed = temp.join("KEEP.TXT");
+        fs::rename(&kept, &renamed).unwrap();
+
+        let rule = Rule {
+            exclude: vec![r"%TEMP%\**\Keep.txt".into()],
+            ..temp_rule(Risk::Low)
+        };
+        let report = clean_rule_with_api(
+            &rule,
+            CleanMode::Permanent,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(report.deleted, 2);
+        assert!(renamed.exists(), "the renamed exclusion must remain protected");
+        assert_eq!(fs::read(&renamed).unwrap(), b"keep");
     }
 
     /// The empty-directory sweep has exactly the scope of the rule: without

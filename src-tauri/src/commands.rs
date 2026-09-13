@@ -906,15 +906,34 @@ pub struct ActiveSandbox {
     summary: SandboxSummary,
 }
 
-/// Managed by Tauri. The `Arc` is what lets a command clone the handle and take
-/// it into `spawn_blocking`: a `State` borrow cannot cross that boundary, and
-/// every sandbox operation is disk work that has no business on the thread
-/// pumping the window events.
+/// One backend operation at a time. A second request is refused instead of
+/// waiting: in particular, a queued real Clean could otherwise empty files a
+/// previous Clean has just moved to the Recycle Bin.
+pub const OPERATION_IN_PROGRESS: &str = "operation-in-progress";
+
+/// Managed by Tauri. `operation` guards scans, cleans, and sandbox transitions
+/// as one unit, so a real scan cannot write its paths after the UI has switched
+/// to a sandbox, and a real Clean cannot continue under a sandbox banner.
+/// Holding `active` through an exclusions update serializes its load-modify-save
+/// transaction and also keeps its store on the same side of a sandbox
+/// transition. The `Arc`s let a command clone the handle and take it into
+/// `spawn_blocking`.
 #[derive(Clone, Default)]
-pub struct SandboxState(Arc<Mutex<Option<ActiveSandbox>>>);
+pub struct SandboxState {
+    active: Arc<Mutex<Option<ActiveSandbox>>>,
+    operation: Arc<Mutex<()>>,
+}
 
 fn lock(state: &SandboxState) -> std::sync::MutexGuard<'_, Option<ActiveSandbox>> {
-    state.0.lock().unwrap_or_else(|e| e.into_inner())
+    state.active.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn operation_lock(state: &SandboxState) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+    match state.operation.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::WouldBlock) => Err(OPERATION_IN_PROGRESS.to_string()),
+        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+    }
 }
 
 /// Enough entropy to keep two runs apart, with no new dependency: the process
@@ -977,6 +996,7 @@ fn build_sandbox(root: &std::path::Path) -> Result<ActiveSandbox, String> {
 /// Creates the sandbox and switches the engine onto it. Refuses if one is
 /// already active: two sandboxes would mean two catalogues and one verdict.
 pub fn enter_sandbox(state: &SandboxState) -> Result<SandboxSummary, String> {
+    let _operation = operation_lock(state)?;
     let mut guard = lock(state);
     if guard.is_some() {
         return Err("A sandbox is already active. Leave it before creating another.".to_string());
@@ -1021,6 +1041,7 @@ pub fn enter_sandbox(state: &SandboxState) -> Result<SandboxSummary, String> {
 /// Clean would then run against the user's own profile with a sandbox banner
 /// on screen.
 pub fn leave_sandbox(state: &SandboxState) -> Result<(), String> {
+    let _operation = operation_lock(state)?;
     let mut guard = lock(state);
     let (root, junctions) = {
         let active = guard.as_ref().ok_or("No sandbox is active.")?;
@@ -1210,14 +1231,6 @@ pub struct ExclusionView {
     pub added: String,
 }
 
-/// Store to use for whichever engine is live. The sandbox keeps its own store
-/// under its root, so entering a sandbox never reads — nor writes — the user's
-/// real exclusions.
-fn store_for(state: &SandboxState) -> Result<std::path::PathBuf, String> {
-    let root = lock(state).as_ref().map(|a| a.manifest.root.clone());
-    exclusions::store_path(root.as_deref())
-}
-
 fn label_map(rules: &[Rule]) -> HashMap<String, String> {
     rules
         .iter()
@@ -1225,17 +1238,32 @@ fn label_map(rules: &[Rule]) -> HashMap<String, String> {
         .collect()
 }
 
-/// Rule id to label, for the live catalogue. Only the two strings are copied:
-/// a full Winapp2 catalogue is thousands of rules, and cloning them whole to
-/// read a label would be the expensive way to write this.
-fn rule_labels(state: &SandboxState) -> Result<HashMap<String, String>, String> {
-    {
-        let guard = lock(state);
-        if let Some(active) = guard.as_ref() {
-            return Ok(label_map(&active.catalogue.rules));
-        }
+fn labels_for(active: Option<&ActiveSandbox>) -> Result<HashMap<String, String>, String> {
+    match active {
+        Some(active) => Ok(label_map(&active.catalogue.rules)),
+        None => Ok(label_map(&catalogue()?.rules)),
     }
-    Ok(label_map(&catalogue()?.rules))
+}
+
+/// Serializes one complete exclusions update, including the atomic write's
+/// temporary name. Without this, two commands could both load the old list,
+/// overwrite each other, and contend for `exclusions.toml.tmp`.
+fn update_exclusions_in<T>(
+    state: &SandboxState,
+    edit: impl FnOnce(&mut Vec<Exclusion>, Option<&ActiveSandbox>) -> Result<(T, bool), String>,
+) -> Result<T, String> {
+    let active = lock(state);
+    let store = exclusions::store_path(
+        active
+            .as_ref()
+            .map(|sandbox| sandbox.manifest.root.as_path()),
+    )?;
+    let mut list = exclusions::load(&store)?;
+    let (value, changed) = edit(&mut list, active.as_ref())?;
+    if changed {
+        exclusions::save(&store, &list)?;
+    }
+    Ok(value)
 }
 
 pub fn scan_rules_in(
@@ -1244,6 +1272,7 @@ pub fn scan_rules_in(
     rule_ids: &[String],
     progress: &mut (dyn FnMut(ScanProgress) + Send),
 ) -> Result<Vec<ScanResult>, String> {
+    let _operation = operation_lock(state)?;
     let results = scan_rules_resolved(state, rule_ids, progress)?;
     last.record(&results);
     Ok(results)
@@ -1301,6 +1330,7 @@ pub fn clean_rules_in(
     mode: CleanMode,
     progress: &mut dyn FnMut(CleanProgress),
 ) -> Result<CleanReport, String> {
+    let _operation = operation_lock(state)?;
     {
         let guard = lock(state);
         if let Some(active) = guard.as_ref() {
@@ -1348,18 +1378,6 @@ pub fn clean_rules_in(
     ))
 }
 
-/// One rule by id, from whichever catalogue is live.
-fn rule_for(state: &SandboxState, rule_id: &str) -> Result<Rule, String> {
-    let ids = [rule_id.to_string()];
-    {
-        let guard = lock(state);
-        if let Some(active) = guard.as_ref() {
-            return Ok(pick_rules(&active.catalogue, &ids)?.remove(0));
-        }
-    }
-    Ok(find_rules(&ids)?.remove(0))
-}
-
 /// Records an exclusion for the file at `index` in the last analysis of
 /// `rule_id`. The path is never sent by the front end: it is read back from
 /// `LastPaths` here.
@@ -1374,37 +1392,36 @@ pub fn add_exclusion_in(
         format!("no path #{index} in the last analysis of \"{rule_id}\": analyze again")
     })?;
 
-    // The rule itself is needed to refuse excluding the folder that IS one of
-    // its walk roots, which would empty the rule instead of narrowing it.
-    let rule = rule_for(state, rule_id)?;
-    let pattern = {
-        let guard = lock(state);
-        match guard.as_ref() {
+    update_exclusions_in(state, |list, active| {
+        // The rule itself is needed to refuse excluding the folder that IS one
+        // of its walk roots, which would empty the rule instead of narrowing it.
+        let ids = [rule_id.to_string()];
+        let rule = match active {
+            Some(active) => pick_rules(&active.catalogue, &ids)?.remove(0),
+            None => find_rules(&ids)?.remove(0),
+        };
+        let pattern = match active {
             Some(active) => {
                 let lookup = |n: &str| active.fixture.lookup(n);
                 exclusions::pattern_for_rule(&path, scope, &rule, &lookup)?
             }
             None => exclusions::pattern_for_rule(&path, scope, &rule, &system_env)?,
+        };
+        let entry = Exclusion {
+            rule_id: rule_id.to_string(),
+            pattern,
+            added: exclusions::today(),
+        };
+        // Excluding the same file twice (two clicks, or a file matched by a folder
+        // rule already excluded) is a no-op, not a duplicate row.
+        let changed = !list
+            .iter()
+            .any(|e| e.rule_id == entry.rule_id && e.pattern == entry.pattern);
+        if changed {
+            list.push(entry.clone());
         }
-    };
-
-    let store = store_for(state)?;
-    let mut list = exclusions::load(&store)?;
-    let entry = Exclusion {
-        rule_id: rule_id.to_string(),
-        pattern,
-        added: exclusions::today(),
-    };
-    // Excluding the same file twice (two clicks, or a file matched by a folder
-    // rule already excluded) is a no-op, not a duplicate row.
-    if !list
-        .iter()
-        .any(|e| e.rule_id == entry.rule_id && e.pattern == entry.pattern)
-    {
-        list.push(entry.clone());
-        exclusions::save(&store, &list)?;
-    }
-    Ok(view(entry, &rule_labels(state)?))
+        Ok((view(entry, &labels_for(active)?), changed))
+    })
 }
 
 fn view(entry: Exclusion, labels: &HashMap<String, String>) -> ExclusionView {
@@ -1420,8 +1437,14 @@ fn view(entry: Exclusion, labels: &HashMap<String, String>) -> ExclusionView {
 }
 
 pub fn list_exclusions_in(state: &SandboxState) -> Result<Vec<ExclusionView>, String> {
-    let labels = rule_labels(state)?;
-    Ok(exclusions::load(&store_for(state)?)?
+    let active = lock(state);
+    let labels = labels_for(active.as_ref())?;
+    let store = exclusions::store_path(
+        active
+            .as_ref()
+            .map(|sandbox| sandbox.manifest.root.as_path()),
+    )?;
+    Ok(exclusions::load(&store)?
         .into_iter()
         .map(|e| view(e, &labels))
         .collect())
@@ -1434,14 +1457,14 @@ pub fn remove_exclusion_in(
 ) -> Result<(), String> {
     // No label lookup here: removing an exclusion needs the store and nothing
     // else.
-    let store = store_for(state)?;
-    let mut list = exclusions::load(&store)?;
-    let before = list.len();
-    list.retain(|e| !(e.rule_id == rule_id && e.pattern == pattern));
-    if list.len() == before {
-        return Err(format!("no such exclusion on \"{rule_id}\""));
-    }
-    exclusions::save(&store, &list)
+    update_exclusions_in(state, |list, _| {
+        let before = list.len();
+        list.retain(|e| !(e.rule_id == rule_id && e.pattern == pattern));
+        if list.len() == before {
+            return Err(format!("no such exclusion on \"{rule_id}\""));
+        }
+        Ok(((), true))
+    })
 }
 
 /// Excludes the file at `index` in the last analysis of `rule_id`.
@@ -2473,6 +2496,66 @@ mod tests {
     // the sandbox stand-ins, and the startup commands are refused outright.
     // -----------------------------------------------------------------------
 
+    /// A real Clean holds the shared operation permit for the whole deletion.
+    /// The second request is rejected immediately rather than waiting until
+    /// the first has moved files into the Recycle Bin, and a sandbox transition
+    /// gets the same refusal. The injected Clean callback keeps this entirely
+    /// in memory: no profile path or Recycle Bin is touched.
+    #[test]
+    fn an_inflight_real_clean_rejects_another_operation_immediately() {
+        let state = SandboxState::default();
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+
+        std::thread::scope(|scope| {
+            let worker_state = state.clone();
+            let worker = scope.spawn(move || {
+                let _operation = operation_lock(&worker_state).unwrap();
+                clean_rules_with(
+                    vec![rule("a")],
+                    CleanMode::Permanent,
+                    |_, _, _| {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(CleanReport::default())
+                    },
+                    &mut |_| {},
+                );
+            });
+
+            started_rx.recv().unwrap();
+            let second_lock = operation_lock(&state);
+            let second_clean = clean_rules_in(
+                &state,
+                &["unknown-test-rule".to_string()],
+                CleanMode::Permanent,
+                &mut |_| {},
+            );
+            let second_scan = scan_rules_in(
+                &state,
+                &LastPaths::default(),
+                &["unknown-test-rule".to_string()],
+                &mut |_| {},
+            );
+            let enter = enter_sandbox(&state);
+
+            release_tx.send(()).unwrap();
+            worker.join().unwrap();
+
+            if enter.is_ok() {
+                leave_sandbox(&state).unwrap();
+            }
+            assert_eq!(second_lock.unwrap_err(), OPERATION_IN_PROGRESS);
+            assert_eq!(second_clean.unwrap_err(), OPERATION_IN_PROGRESS);
+            assert_eq!(second_scan.unwrap_err(), OPERATION_IN_PROGRESS);
+            assert_eq!(enter.unwrap_err(), OPERATION_IN_PROGRESS);
+        });
+
+        // The permit is released on completion, so a later transition can run.
+        enter_sandbox(&state).unwrap();
+        leave_sandbox(&state).unwrap();
+    }
+
     /// Scans every rule of the active sandbox, discarding the progress events.
     fn sandbox_scan_all(state: &SandboxState) -> Vec<ScanResult> {
         let ids: Vec<String> = rule_summaries_in(state)
@@ -2949,6 +3032,74 @@ mod tests {
 
         assert_eq!(list_exclusions_in(&state).unwrap().len(), 1);
 
+        leave_sandbox(&state).unwrap();
+    }
+
+    /// Two Settings writes must not both load the same old list, nor contend
+    /// for the fixed temporary name used by the atomic writer. The first edit
+    /// pauses while it owns the active-state lock; the second is then known to
+    /// be waiting before the first persists its entry. This sandbox store is a
+    /// per-test directory under `%TEMP%`, never the user's exclusions file.
+    #[test]
+    fn concurrent_exclusion_transactions_keep_both_updates() {
+        let state = SandboxState::default();
+        let summary = enter_sandbox(&state).unwrap();
+        let store = std::path::Path::new(&summary.root).join(crate::exclusions::EXCLUSIONS_FILE);
+        let first = Exclusion {
+            rule_id: "windows.temp".to_string(),
+            pattern: r"%TEMP%\first.tmp".to_string(),
+            added: "2026-09-14".to_string(),
+        };
+        let second = Exclusion {
+            rule_id: "windows.temp".to_string(),
+            pattern: r"%TEMP%\second.tmp".to_string(),
+            added: "2026-09-14".to_string(),
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
+        let (second_started_tx, second_started_rx) = std::sync::mpsc::sync_channel(0);
+
+        std::thread::scope(|scope| {
+            let first_state = state.clone();
+            let first_entry = first.clone();
+            let first_write = scope.spawn(move || {
+                update_exclusions_in(&first_state, |list, _| {
+                    list.push(first_entry);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(((), true))
+                })
+                .unwrap();
+            });
+            entered_rx.recv().unwrap();
+
+            let second_state = state.clone();
+            let second_entry = second.clone();
+            let second_write = scope.spawn(move || {
+                second_started_tx.send(()).unwrap();
+                update_exclusions_in(&second_state, |list, _| {
+                    list.push(second_entry);
+                    Ok(((), true))
+                })
+                .unwrap();
+            });
+
+            second_started_rx.recv().unwrap();
+            let active_was_locked = matches!(
+                state.active.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            release_tx.send(()).unwrap();
+            first_write.join().unwrap();
+            second_write.join().unwrap();
+            assert!(
+                active_was_locked,
+                "the first update must hold the active-state lock until its save completes"
+            );
+        });
+
+        assert_eq!(crate::exclusions::load(&store).unwrap(), vec![first, second]);
+        assert!(!store.with_extension("toml.tmp").exists());
         leave_sandbox(&state).unwrap();
     }
 

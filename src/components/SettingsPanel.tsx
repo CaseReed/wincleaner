@@ -203,6 +203,7 @@ function UpdatesSection() {
 function SandboxSection({
   sandbox,
   busy = false,
+  disabled = false,
   onEnterSandbox,
   onLeaveSandbox,
 }: {
@@ -210,6 +211,7 @@ function SandboxSection({
   /// Creating or removing the profile is in flight: both write or delete a few
   /// hundred files, and a second click would race the first.
   busy?: boolean;
+  disabled?: boolean;
   onEnterSandbox?: () => void;
   onLeaveSandbox?: () => void;
 }) {
@@ -238,7 +240,7 @@ function SandboxSection({
             })}
           </p>
           <div className="mt-1 flex items-center gap-3">
-            <Button variant="outline" onClick={onLeaveSandbox} aria-busy={busy} disabled={busy}>
+            <Button variant="outline" onClick={onLeaveSandbox} aria-busy={busy} disabled={busy || disabled}>
               {busy ? (
                 <>
                   <Loader2 className="size-4 animate-spin" />
@@ -252,7 +254,7 @@ function SandboxSection({
         </>
       ) : (
         <div className="mt-1 flex items-center gap-3">
-          <Button data-testid="create-sandbox" onClick={onEnterSandbox} aria-busy={busy} disabled={busy}>
+          <Button data-testid="create-sandbox" onClick={onEnterSandbox} aria-busy={busy} disabled={busy || disabled}>
             {busy ? (
               <>
                 <Loader2 className="size-4 animate-spin" />
@@ -484,11 +486,13 @@ function LanguageSection() {
 export function SettingsPanel({
   sandbox = null,
   sandboxBusy = false,
+  sandboxDisabled = false,
   onEnterSandbox,
   onLeaveSandbox,
 }: {
   sandbox?: SandboxSummary | null;
   sandboxBusy?: boolean;
+  sandboxDisabled?: boolean;
   onEnterSandbox?: () => void;
   onLeaveSandbox?: () => void;
 } = {}) {
@@ -534,6 +538,7 @@ export function SettingsPanel({
             <SandboxSection
               sandbox={sandbox}
               busy={sandboxBusy}
+              disabled={sandboxDisabled}
               onEnterSandbox={onEnterSandbox}
               onLeaveSandbox={onLeaveSandbox}
             />

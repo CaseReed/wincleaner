@@ -1,6 +1,6 @@
 use crate::rules::{
-    canonical_profile_with, resolved_excludes_with, resolved_paths_with, system_env, EnvLookup,
-    Rule, RuleError, RuleKind,
+    canonical_profile_with, long_path, resolved_excludes_with, resolved_paths_with, system_env,
+    EnvLookup, Rule, RuleError, RuleKind,
 };
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -119,7 +119,11 @@ fn pattern_roots(pattern: &str) -> Vec<WalkRoot> {
 
     let mut current = vec![base];
     while i + 1 < segs.len() && segs[i] != "**" {
-        let Ok(glob) = GlobBuilder::new(segs[i]).literal_separator(true).build() else {
+        let Ok(glob) = GlobBuilder::new(segs[i])
+            .literal_separator(true)
+            .case_insensitive(true)
+            .build()
+        else {
             break;
         };
         let matcher = glob.compile_matcher();
@@ -162,6 +166,9 @@ pub(crate) fn build_set(patterns: &[String]) -> Result<GlobSet, RuleError> {
         // still spans several levels.
         let glob = GlobBuilder::new(&to_slash(p))
             .literal_separator(true)
+            // Paths on the Windows volumes we clean are case-insensitive, so
+            // includes and exclusions must agree with the on-disk lookup.
+            .case_insensitive(true)
             .build()
             .map_err(|e| RuleError::Glob {
                 pattern: p.clone(),
@@ -192,6 +199,47 @@ pub(crate) fn is_reparse_point(md: &std::fs::Metadata) -> bool {
     }
 }
 
+fn same_windows_path(left: &Path, right: &Path) -> bool {
+    fn without_long_prefix(path: &Path) -> String {
+        let path = path.to_string_lossy().replace('/', "\\");
+        let path = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            path
+        };
+        path.trim_end_matches('\\').to_string()
+    }
+
+    without_long_prefix(left).eq_ignore_ascii_case(&without_long_prefix(right))
+}
+
+/// Checks the real ancestors of a path without resolving each one. The caller
+/// has already checked `path` itself; this checks parents through the physical
+/// profile root. Any reparse point before that lexical boundary is refused.
+pub(crate) fn has_reparse_ancestor(path: &Path, profile_canon: &Path) -> bool {
+    let path = std::path::PathBuf::from(long_path(&path.to_string_lossy()));
+    if same_windows_path(&path, profile_canon) {
+        return false;
+    }
+    let mut ancestor = path.parent();
+    while let Some(current) = ancestor {
+        let md = match std::fs::symlink_metadata(current) {
+            Ok(md) => md,
+            Err(_) => return true,
+        };
+        if is_reparse_point(&md) {
+            return true;
+        }
+        if same_windows_path(current, profile_canon) {
+            return false;
+        }
+        ancestor = current.parent();
+    }
+    true
+}
+
 /// Verdict of the containment check on a walk root.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Containment {
@@ -220,6 +268,9 @@ pub(crate) fn confined_root(win_root: &str, profile_canon: &Path) -> Containment
     // Refused even when the target stays under the profile: we only walk real
     // directories, never an indirection.
     if is_reparse_point(&md) {
+        return Containment::Refused;
+    }
+    if has_reparse_ancestor(Path::new(win_root), profile_canon) {
         return Containment::Refused;
     }
     match std::fs::canonicalize(win_root) {
@@ -503,6 +554,17 @@ mod tests {
     }
 
     #[test]
+    fn the_profile_itself_remains_a_walkable_root() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let rule = temp_rule(vec![r"%USERPROFILE%\**\*"], vec![]);
+        let res = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
+
+        assert_eq!(res.file_count, 3, "paths = {:?}", res.paths);
+        assert_eq!(res.skipped, 0);
+    }
+
+    #[test]
     fn a_junction_under_the_root_is_not_followed() {
         let base = TempDir::new().unwrap();
         let (profile, outside) = profile_and_outside(base.path());
@@ -542,6 +604,43 @@ mod tests {
         assert_eq!(res.file_count, 0, "paths = {:?}", res.paths);
         assert_eq!(res.skipped, 1);
         assert!(elsewhere.join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_root_below_an_in_profile_junction_ancestor_is_refused_too() {
+        let base = TempDir::new().unwrap();
+        let profile = base.path().join("profile");
+        let elsewhere = profile.join("Elsewhere");
+        fs::create_dir_all(profile.join("AppData")).unwrap();
+        fs::create_dir_all(elsewhere.join("Temp")).unwrap();
+        fs::write(elsewhere.join("Temp").join("a.txt"), b"aaa").unwrap();
+        junction(&profile.join("AppData").join("Local"), &elsewhere);
+
+        let lookup = lookup_for(&profile);
+        let rule = temp_rule(vec![r"%TEMP%\**\*"], vec![]);
+        let res = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
+
+        assert_eq!(res.file_count, 0, "paths = {:?}", res.paths);
+        assert_eq!(res.skipped, 1, "the refused root must be reported");
+        assert!(elsewhere.join("Temp").join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_root_below_a_junction_ancestor_to_the_profile_is_refused_too() {
+        let base = TempDir::new().unwrap();
+        let profile = base.path().join("profile");
+        fs::create_dir_all(profile.join("AppData")).unwrap();
+        fs::create_dir_all(profile.join("Temp")).unwrap();
+        fs::write(profile.join("Temp").join("a.txt"), b"aaa").unwrap();
+        junction(&profile.join("AppData").join("Local"), &profile);
+
+        let lookup = lookup_for(&profile);
+        let rule = temp_rule(vec![r"%TEMP%\**\*"], vec![]);
+        let res = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
+
+        assert_eq!(res.file_count, 0, "paths = {:?}", res.paths);
+        assert_eq!(res.skipped, 1, "the refused root must be reported");
+        assert!(profile.join("Temp").join("a.txt").exists());
     }
 
     #[test]
@@ -738,6 +837,21 @@ mod tests {
         let res = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
         assert_eq!(res.file_count, 2);
         assert_eq!(res.total_bytes, 3 + 5);
+    }
+
+    #[test]
+    fn wildcard_roots_match_windows_names_case_insensitively() {
+        let dir = fake_profile();
+        let temp = dir.path().join("AppData").join("Local").join("Temp");
+        fs::create_dir_all(temp.join("CACHE")).unwrap();
+        fs::write(temp.join("CACHE").join("delete.TMP"), b"aaa").unwrap();
+
+        let lookup = lookup_for(dir.path());
+        let rule = temp_rule(vec![r"%TEMP%\c?che\*.tmp"], vec![]);
+        let res = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
+
+        assert_eq!(res.file_count, 1, "paths = {:?}", res.paths);
+        assert!(res.paths[0].ends_with("delete.TMP"));
     }
 
     #[test]
