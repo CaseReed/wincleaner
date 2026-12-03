@@ -163,7 +163,13 @@ repository root.
   the profile boundary: a junction inside the profile is refused even when
   its target stays inside the profile or equals the profile root. Glob
   matching, including exclusions and wildcard-root expansion, is
-  case-insensitive to preserve exclusions after case-only renames.
+  case-insensitive to preserve exclusions after case-only renames; walk roots
+  are nested, and found files keyed, on case-folded paths, so one folder
+  spelled two ways is walked and listed once. A name Win32 would reopen as
+  another entry (a trailing dot or space, stripped on open, or an unpaired
+  surrogate) is skipped and counted by the scan (`scan::reopens_as_itself`)
+  and refused by `deletable_path`: `keep.\a.txt` would otherwise pass an
+  exclusion written for `keep` and delete `keep\a.txt`.
 - The guards above do not see hard links: a hard link is one more name on the
   same data, indistinguishable from a regular file (`symlink_metadata` and
   `canonicalize` both resolve it under the profile). A hard link placed under
