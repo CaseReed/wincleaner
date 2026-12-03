@@ -1496,21 +1496,20 @@ fn update_exclusions_in<T>(
     Ok(value)
 }
 
+/// A scan whose paths are handed back and kept nowhere: the command line's.
+/// The window's `scan` records them into `LastPaths` instead
+/// (`scan_rules_snapshot`), moving the results rather than copying them.
 pub fn scan_rules_in(
     state: &SandboxState,
-    last: &LastPaths,
     rule_ids: &[String],
     progress: &mut (dyn FnMut(ScanProgress) + Send),
 ) -> Result<Vec<ScanResult>, String> {
     let _operation = operation_lock(state)?;
     state.invalidate_analysis();
-    let results = scan_rules_resolved(state, rule_ids, progress)?;
-    last.record(results.clone(), state.revision());
-    Ok(results)
+    scan_rules_resolved(state, rule_ids, progress)
 }
 
-/// The scan itself. Split out so `scan_rules_in` records the paths on one
-/// path out of the function rather than on each branch.
+/// The scan itself, real profile or sandbox.
 fn scan_rules_resolved(
     state: &SandboxState,
     rule_ids: &[String],
@@ -2979,12 +2978,8 @@ mod tests {
                 CleanMode::Permanent,
                 &mut |_| {},
             );
-            let second_scan = scan_rules_in(
-                &state,
-                &LastPaths::default(),
-                &["unknown-test-rule".to_string()],
-                &mut |_| {},
-            );
+            let second_scan =
+                scan_rules_in(&state, &["unknown-test-rule".to_string()], &mut |_| {});
             let enter = enter_sandbox(&state);
 
             release_tx.send(()).unwrap();
@@ -3045,13 +3040,7 @@ mod tests {
         let held = operation_lock(&first).unwrap();
         assert_eq!(operation_lock(&second).unwrap_err(), OPERATION_IN_PROGRESS);
         assert_eq!(
-            scan_rules_in(
-                &second,
-                &LastPaths::default(),
-                &["unknown-test-rule".to_string()],
-                &mut |_| {},
-            )
-            .unwrap_err(),
+            scan_rules_in(&second, &["unknown-test-rule".to_string()], &mut |_| {},).unwrap_err(),
             OPERATION_IN_PROGRESS
         );
         drop(held);
@@ -3072,6 +3061,18 @@ mod tests {
         assert!(operation_lock(&state).is_ok());
     }
 
+    /// What the window's `scan` does for the tests that need its paths:
+    /// scan, then record the results in `last` against the current revision.
+    fn scan_and_record(
+        state: &SandboxState,
+        last: &LastPaths,
+        ids: &[String],
+    ) -> Result<Vec<ScanResult>, String> {
+        let results = scan_rules_in(state, ids, &mut |_| {})?;
+        last.record(results.clone(), state.revision());
+        Ok(results)
+    }
+
     /// Scans every rule of the active sandbox, discarding the progress events.
     fn sandbox_scan_all(state: &SandboxState) -> Vec<ScanResult> {
         let ids: Vec<String> = rule_summaries_in(state)
@@ -3079,7 +3080,7 @@ mod tests {
             .into_iter()
             .map(|r| r.id)
             .collect();
-        scan_rules_in(state, &LastPaths::default(), &ids, &mut |_| {}).unwrap()
+        scan_rules_in(state, &ids, &mut |_| {}).unwrap()
     }
 
     #[test]
@@ -3149,7 +3150,7 @@ mod tests {
             .into_iter()
             .map(|r| r.id)
             .collect();
-        let scans = scan_rules_in(&state, &LastPaths::default(), &ids, &mut |_| {}).unwrap();
+        let scans = scan_rules_in(&state, &ids, &mut |_| {}).unwrap();
         assert!(scans.iter().map(|s| s.file_count).sum::<u64>() > 0);
 
         let report = clean_rules_in(&state, &ids, CleanMode::Permanent, &mut |_| {}).unwrap();
@@ -3191,7 +3192,7 @@ mod tests {
         let summary = enter_sandbox(&state).unwrap();
 
         let ids = vec!["windows.temp".to_string()];
-        scan_rules_in(&state, &LastPaths::default(), &ids, &mut |_| {}).unwrap();
+        scan_rules_in(&state, &ids, &mut |_| {}).unwrap();
         clean_rules_in(&state, &ids, CleanMode::Permanent, &mut |_| {}).unwrap();
 
         let verdict = verify_sandbox(&state, &ids).unwrap();
@@ -3288,7 +3289,7 @@ mod tests {
         let bin = std::path::Path::new(&summary.root).join(crate::sandbox::SANDBOX_BIN);
 
         let ids = vec!["windows.temp".to_string()];
-        scan_rules_in(&state, &LastPaths::default(), &ids, &mut |_| {}).unwrap();
+        scan_rules_in(&state, &ids, &mut |_| {}).unwrap();
         let report = clean_rules_in(&state, &ids, CleanMode::Trash, &mut |_| {}).unwrap();
         assert!(report.deleted > 0);
 
@@ -3386,7 +3387,7 @@ mod tests {
             }
             let ids = vec!["windows.temp".to_string(), "overlapping.temp".to_string()];
             let last = LastPaths::default();
-            let scanned = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+            let scanned = scan_and_record(&state, &last, &ids).unwrap();
             let index = scanned[0]
                 .paths
                 .iter()
@@ -3401,7 +3402,7 @@ mod tests {
                 last.validate(old_id, state.revision()).unwrap_err(),
                 crate::analysis::STALE_ANALYSIS
             );
-            let again = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+            let again = scan_and_record(&state, &last, &ids).unwrap();
             assert!(again
                 .iter()
                 .all(|r| !r.paths.iter().any(|p| std::path::Path::new(p) == protected)));
@@ -3410,11 +3411,11 @@ mod tests {
                 protected.exists(),
                 "all rules must respect the global protection"
             );
-            scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+            scan_and_record(&state, &last, &ids).unwrap();
             let before_removal = last.id();
             remove_exclusion_in(&state, "*", &added.pattern).unwrap();
             assert!(last.validate(before_removal, state.revision()).is_err());
-            let restored = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+            let restored = scan_and_record(&state, &last, &ids).unwrap();
             assert!(restored
                 .iter()
                 .all(|r| r.paths.iter().any(|p| std::path::Path::new(p) == protected)));
@@ -3436,7 +3437,7 @@ mod tests {
         let last = LastPaths::default();
         let ids = vec!["windows.temp".to_string()];
 
-        scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        scan_and_record(&state, &last, &ids).unwrap();
         let added = add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap();
 
         assert!(added.pattern.starts_with('%'), "{}", added.pattern);
@@ -3473,7 +3474,7 @@ mod tests {
         let last = LastPaths::default();
         let ids = vec!["windows.temp".to_string()];
 
-        let before = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        let before = scan_and_record(&state, &last, &ids).unwrap();
         let scanned = before[0].file_count;
         assert!(
             scanned >= 2,
@@ -3514,7 +3515,7 @@ mod tests {
         let last = LastPaths::default();
         let ids = vec!["windows.temp".to_string()];
 
-        let scanned = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        let scanned = scan_and_record(&state, &last, &ids).unwrap();
         // `paths` comes out of a HashMap, so its order is arbitrary: pick a
         // file that is genuinely nested rather than trusting index 0, which
         // may be the one sitting directly in the rule's root (and which
@@ -3540,7 +3541,7 @@ mod tests {
             "the file under the excluded folder was deleted: {picked}"
         );
         // Re-scanning now reports nothing under that folder.
-        let after = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        let after = scan_and_record(&state, &last, &ids).unwrap();
         assert!(
             !after[0]
                 .paths
@@ -3565,7 +3566,7 @@ mod tests {
         let store = std::path::Path::new(&summary.root).join(crate::exclusions::EXCLUSIONS_FILE);
         std::fs::write(&store, "[[exclusion]]\nrule_id = = broken").unwrap();
 
-        let scan_err = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap_err();
+        let scan_err = scan_and_record(&state, &last, &ids).unwrap_err();
         assert!(scan_err.contains("exclusions"), "{scan_err}");
 
         let clean_err =
@@ -3598,7 +3599,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap_err();
+        let err = scan_and_record(&state, &last, &ids).unwrap_err();
         assert!(err.contains("WINDIR"), "{err}");
 
         leave_sandbox(&state).unwrap();
@@ -3612,7 +3613,7 @@ mod tests {
         let last = LastPaths::default();
         let ids = vec!["windows.temp".to_string()];
 
-        scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        scan_and_record(&state, &last, &ids).unwrap();
         add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap();
         assert_eq!(
             add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap_err(),
@@ -3727,7 +3728,7 @@ mod tests {
         let state = SandboxState::default();
         enter_sandbox(&state).unwrap();
         let last = LastPaths::default();
-        scan_rules_in(&state, &last, &["windows.temp".to_string()], &mut |_| {}).unwrap();
+        scan_and_record(&state, &last, &["windows.temp".to_string()]).unwrap();
         let added = add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap();
 
         {

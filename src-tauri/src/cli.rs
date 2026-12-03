@@ -19,7 +19,7 @@
 //! rule, same concurrent `scan_rules_with`, same Recycle Bin cache. A figure
 //! printed here is the figure the window would show.
 
-use crate::commands::{catalogue, scan_rules_in, LastPaths, SandboxState};
+use crate::commands::{catalogue, scan_rules_in, SandboxState};
 use crate::exclusions;
 use crate::rules::{Risk, Rule};
 use crate::scan::ScanResult;
@@ -291,13 +291,8 @@ fn analyze(json: bool, requested: Option<Vec<String>>) -> Result<i32, (i32, Stri
     if !json {
         eprintln!("Analyzing {} rules…", ids.len());
     }
-    let results = scan_rules_in(
-        &SandboxState::default(),
-        &LastPaths::default(),
-        &ids,
-        &mut |_| {},
-    )
-    .map_err(|e| (EXIT_ERROR, e))?;
+    let results =
+        scan_rules_in(&SandboxState::default(), &ids, &mut |_| {}).map_err(|e| (EXIT_ERROR, e))?;
 
     // `scan_rules_with` assembles its `Vec` by index, so the results come back
     // in the order of the ids handed to it, which is the order of `picked`.
