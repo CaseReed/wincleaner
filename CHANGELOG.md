@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.10.2] - 2026-09-14
+## [0.10.3] - 2026-12-03
+
+0.10.2 was prepared but never published; its fixes ship here, listed first.
 
 ### Fixed
 
@@ -19,6 +21,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overlapping cleanup operations and conflicting sandbox transitions.
 - Export the deletion mode used by the cleanup, even after changing the mode
   selector or visiting another screen.
+- **A community rule could reach Documents.** The deny-list that keeps
+  converted Winapp2 rules out of Documents, Desktop, Downloads and the other
+  user-data folders compared the first folder under the profile by name, and
+  a wildcard (`%UserProfile%\*`) never matched a name: the GnuCash entry
+  walked every folder of the profile, Documents included, where GnuCash keeps
+  the backups of your books. A wildcard there, or a recursive walk from the
+  profile root itself, is now refused like the folders it would reach.
+- **A profile behind a moved `Users` folder is cleaned again.** The junction
+  check added above stopped only when it met the profile's resolved path, so
+  on a machine whose `C:\Users` is a junction to another drive it walked past
+  the profile, met that junction, and refused everything: Analyze found
+  nothing and Space stayed empty. A reparse point above the profile is now
+  accepted; one inside it is still refused, even when it points back at the
+  profile.
+- **An exclusion in `%TEMP%` holds across Remote Desktop sessions.** A
+  Remote Desktop session has its own `%TEMP%` (`…\Temp\2`), so an exclusion
+  stored as `%TEMP%\…` named another file from another session. It is now
+  stored under `%LOCALAPPDATA%\Temp\…`, which names the same file from every
+  session. Exclusions saved by earlier versions keep working as before.
+- **A failed Analyze or Clean no longer says the rules could not load.** It
+  used to replace the screen with that message and throw away the results.
+  The reason now appears above the rule list, which stays as it was; after a
+  failed clean it warns that some files may already be gone, and a clean
+  refused because another operation was running says nothing was deleted.
+- **The rule list is locked during an operation, keyboard included.** The
+  mouse was blocked, but Tab still reached the checkboxes and the Exclude
+  buttons, and an Exclude pressed as a scan finished could name another file.
+- **Totals no longer overstate silently after an exclusion.** The hero, the
+  Clean button, the confirmation and the gauge kept counting an excluded
+  file. A scan has no per-file size, so they now say "up to" until the next
+  Analyze, and drop the rule entirely when all its files are excluded.
+- **One window per session.** A second launch focuses the window already
+  open instead of starting another process beside it, whose cleans the first
+  one's lock could not see.
+- **Smaller fixes.** A sandbox's paths are forgotten when you enter or leave
+  it, so an exclusion cannot carry one into your real list. The empty-folder
+  sweep no longer goes inside cloud placeholders. The browser check runs off
+  the window thread. `wincleaner --analyze` piped into a command that stops
+  reading no longer crashes. Toasts follow the app's theme rather than
+  Windows'. A double click on Measure starts one measurement, Settings
+  formats exclusion dates like the rest of the window, and clicking "Sort by
+  size" toggles its box.
+
+### Security
+
+- Update the Rust dependencies: Tauri 2.13, and the rustls, rustls-webpki
+  and webpki-roots releases that close the advisories reported on the TLS
+  stack of the update check. `cargo audit` and `npm audit` report no
+  vulnerability.
 
 ## [0.10.1] - 2026-09-13
 
@@ -595,8 +646,8 @@ Initial MVP release.
 - Fixes from an internal security audit of the cleanup and startup paths
   (path containment, reparse-point handling, and CSP tightening).
 
-[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.10.2...HEAD
-[0.10.2]: https://github.com/CaseReed/wincleaner/compare/v0.10.1...v0.10.2
+[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.10.3...HEAD
+[0.10.3]: https://github.com/CaseReed/wincleaner/compare/v0.10.1...v0.10.3
 [0.10.1]: https://github.com/CaseReed/wincleaner/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/CaseReed/wincleaner/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/CaseReed/wincleaner/compare/v0.9.1...v0.9.2
