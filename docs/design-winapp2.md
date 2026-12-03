@@ -17,13 +17,16 @@ user data folders, downloading anything at runtime, a user-facing import button
 
 - `src-tauri/third_party/winapp2/Winapp2.ini` (the "Non-CCleaner" flavor) is
   embedded with `include_str!`, next to its `LICENSE` (CC-BY-SA-4.0) and a
-  `NOTICE` naming the source and version date. `THIRD_PARTY_NOTICES.md` at the
-  repo root and the README credit it. The converted rules are data under
+  `NOTICE` naming the source, the upstream commit, the SHA-256 of the file as
+  stored in git and the download date. `THIRD_PARTY_NOTICES.md` at the repo
+  root and the README credit it. The converted rules are data under
   CC-BY-SA-4.0; the application code stays MIT.
-- `scripts/update-winapp2.mjs` (developer tool, Node, no dependency) downloads
-  the latest file from the upstream repository, writes the `NOTICE` date and
-  reminds to add a CHANGELOG line. The application itself never touches the
-  network.
+- `scripts/update-winapp2.mjs` (developer tool, Node, no dependency) resolves
+  the upstream `master` to a commit SHA, downloads the file at that commit,
+  records the commit and the SHA-256 in the `NOTICE`, prints the sections
+  added, removed and changed, and reminds to add a CHANGELOG line. The ini is
+  no longer marked `-diff` in `.gitattributes`, so a refresh shows up in review
+  like any other change. The application itself never touches the network.
 
 ## Conversion (`src-tauri/src/winapp2.rs`)
 
@@ -41,6 +44,26 @@ Per entry `[Name *]`:
   `%Public%` (user data). `RECURSE` → `\**\`, `*.*` → `*`, `;`-separated specs →
   one glob each. `REMOVESELF` needs nothing extra (emptied directories are
   already removed).
+- Every segment of the path must name one directory under its own spelling,
+  or the key is dropped: no empty segment (`A\\B`), no `.` or `..`, no segment
+  ending in a dot or a space (Win32 strips them on open, so
+  `%UserProfile%\Documents.` walks Documents), no `~` followed by a digit (an
+  8.3 short name such as `DOCUME~1` is the alias of a long one), and no `/`
+  (a second separator the scan honours, which would hide a segment from the
+  checks below). A spec is a file name: one carrying `\`, `/` or `**` is
+  dropped from its key, since appended to the base it would reach directories
+  no check saw.
+- At the bare profile root, a spec made of wildcards and dots only (`*.*`, `*`,
+  `.*`, or no spec at all) is dropped: it is NTUSER.DAT, credential dotfiles
+  and whatever the user saved there. A named leftover (`_viminfo`, `*.log`)
+  stays. `RECURSE` is refused from `%UserProfile%`, `%UserProfile%\AppData`,
+  `%LocalAppData%` and `%AppData%` (`winapp2.rs::NO_RECURSE_FROM`): a
+  recursive sweep from there takes every application's data at once.
+  `%Temp%` is left to the overlap check with `windows.temp`. Both refusals
+  count as user data. None of these shapes occurs in the embedded file today:
+  the guards hold the line for the next refresh, and
+  `no_converted_glob_reaches_user_data_or_an_unsafe_segment` re-checks the
+  whole converted catalogue against them.
 - User data is denied **by segment**, not only by variable: the allow-list lets
   `%UserProfile%` through, and the very folders `%Documents%` names are also
   reachable spelled out (`%UserProfile%\Documents\Foo\Screenshots`). The first
@@ -71,11 +94,13 @@ Per entry `[Name *]`:
   FileKey9, `[Discord *]` FileKey12), 0 entries dropped — both entries keep
   their real cache keys.
 - Before that check, the spelled-out form of a variable is normalised onto the
-  variable: `%UserProfile%\AppData\Local\` → `%LOCALAPPDATA%\`,
-  `%UserProfile%\AppData\Roaming\` → `%APPDATA%\`, `%LocalAppData%\Temp\` →
-  `%TEMP%\`. Overlap detection compares unexpanded strings, so one directory
-  must have one spelling; this makes it alias-proof by construction instead of
-  by a list of special cases.
+  variable: `%UserProfile%\AppData\Local` → `%LOCALAPPDATA%`,
+  `%UserProfile%\AppData\Roaming` → `%APPDATA%`, `%LocalAppData%\Temp` →
+  `%TEMP%`, the directory itself as well as anything under it (but not a
+  sibling such as `LocalLow` or `Temporary`). Overlap detection compares
+  unexpanded strings, so one directory must have one spelling; this makes it
+  alias-proof by construction instead of by a list of special cases —
+  `%LocalAppData%\Temp|*.tmp` meets `windows.temp` as `%TEMP%\*.tmp`.
 - `ExcludeKeyN=FILE|path|spec` / `PATH|path|spec` → exclude globs, same variable
   rules. `ExcludeKeyN=REG|key` is accepted and ignored: WinCleaner never cleans
   the registry, so skipping it changes nothing about which files are deleted.

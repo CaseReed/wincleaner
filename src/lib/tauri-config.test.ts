@@ -11,6 +11,23 @@ const capabilities = defaultCapability as { permissions: string[] };
 describe("CSP", () => {
   const csp = conf.app.security.csp;
 
+  /// The checks below say why each directive is there, but a pattern cannot
+  /// list every way to loosen a policy (`https:`, `data:`, `*`, an
+  /// `'unsafe-inline'` added to `default-src`...). Any change to the release
+  /// policy has to be made here too, on purpose.
+  it("is exactly the reviewed policy", () => {
+    expect(csp).toBe(
+      "default-src 'self'; " +
+        "connect-src 'self' ipc: http://ipc.localhost; " +
+        "style-src 'self'; " +
+        "style-src-attr 'unsafe-inline'; " +
+        "object-src 'none'; " +
+        "base-uri 'none'; " +
+        "frame-ancestors 'none'; " +
+        "form-action 'none'",
+    );
+  });
+
   it("forbids the network and remote resources", () => {
     expect(csp).toContain("default-src 'self'");
     expect(csp).toContain("connect-src 'self' ipc: http://ipc.localhost");
@@ -64,6 +81,22 @@ describe("CSP", () => {
 });
 
 describe("capabilities", () => {
+  /// Every capability file in the folder applies: one added next to
+  /// `default.json` would grant permissions this test never reads.
+  it("has a single capability file", () => {
+    const files = Object.keys(import.meta.glob("../../src-tauri/capabilities/*"));
+    expect(files).toEqual(["../../src-tauri/capabilities/default.json"]);
+  });
+
+  /// Any other `core:` permission, `core:default` included, would pass a
+  /// prefix check: the list is compared whole.
+  it("grants exactly the reviewed permissions", () => {
+    expect(capabilities.permissions).toEqual([
+      "core:event:default",
+      "core:window:allow-set-theme",
+    ]);
+  });
+
   it("grants only what the front end uses", () => {
     // `core:default` expands into path, event, window, webview, app, image,
     // resources, menu and tray — including arbitrary path resolution and

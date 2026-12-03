@@ -1,0 +1,220 @@
+// @vitest-environment node
+import { afterEach, describe, expect, it } from "vitest";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { assetNames, assertDraft, assertOnMain, publishRelease, readRelease, signingConfigured, stageArtifacts, stageSignedInstallers, verifyAssets, writeChecksums } from "./release-assets.mjs";
+
+const version = "1.2.3";
+const tag = `v${version}`;
+const directories = [];
+function temporaryDirectory() {
+  const directory = mkdtempSync(join(tmpdir(), "wincleaner-release-test-"));
+  directories.push(directory);
+  return directory;
+}
+afterEach(() => directories.splice(0).forEach((directory) => rmSync(directory, { recursive: true, force: true })));
+function fixtures() {
+  const directory = temporaryDirectory();
+  for (const name of assetNames(version)) writeFileSync(join(directory, name), `binary fixture ${name}`);
+  writeChecksums(directory, version);
+  return directory;
+}
+
+describe("release preflight", () => {
+  it("allows no signing secrets or all four, and refuses every partial configuration without printing values", () => {
+    const keys = ["SIGNPATH_API_TOKEN", "SIGNPATH_ORGANIZATION_ID", "SIGNPATH_PROJECT_SLUG", "SIGNPATH_SIGNING_POLICY_SLUG"];
+    for (let mask = 0; mask < 16; mask++) {
+      const env = Object.fromEntries(keys.filter((_, index) => mask & (1 << index)).map((key) => [key, "secret-with-$(code)-and-'quotes'"]));
+      if (mask === 0 || mask === 15) expect(signingConfigured(env)).toBe(mask === 15);
+      else {
+        expect(() => signingConfigured(env)).toThrow(/Incomplete SignPath configuration/);
+        try { signingConfigured(env); } catch (error) { expect(error.message).not.toContain("secret-with"); }
+      }
+    }
+  });
+
+  it("does not treat missing or malformed release state as a published draft", () => {
+    expect(() => assertDraft(null, tag)).not.toThrow();
+    expect(() => assertDraft({ draft: true, tag_name: tag }, tag)).not.toThrow();
+    for (const release of [{ draft: false, tag_name: tag }, { tag_name: tag }, { draft: true, tag_name: "v9.9.9" }]) {
+      expect(() => assertDraft(release, tag)).toThrow(/Refusing to modify/);
+    }
+  });
+
+  it("finds a draft or published release in the paginated listing, and reports none as null", () => {
+    const draft = { draft: true, tag_name: tag };
+    const listing = (pages) => () => JSON.stringify(pages);
+    expect(readRelease("owner/repo", tag, listing([[{ draft: false, tag_name: "v1.0.0" }], [draft]]))).toEqual(draft);
+    expect(readRelease("owner/repo", tag, listing([[{ draft: false, tag_name: "v1.0.0" }]]))).toBeNull();
+    expect(readRelease("owner/repo", tag, listing([[]]))).toBeNull();
+    let args;
+    readRelease("owner/repo", tag, (...call) => { args = call; return "[[]]"; });
+    expect(args).toEqual(["api", "--paginate", "--slurp", "repos/owner/repo/releases?per_page=100"]);
+  });
+
+  it("never reads a failure, an odd answer or a duplicate tag as permission to create a release", () => {
+    expect(() => readRelease("owner/repo", tag, () => { throw { stdout: "HTTP/2.0 401 Unauthorized\n\n{}" }; })).toThrow(/Could not inspect/);
+    expect(() => readRelease("owner/repo", tag, () => { throw new Error("network error"); })).toThrow(/Could not inspect/);
+    expect(() => readRelease("owner/repo", tag, () => "not json")).toThrow(/Unexpected/);
+    expect(() => readRelease("owner/repo", tag, () => JSON.stringify({ message: "Not Found" }))).toThrow(/Unexpected/);
+    const twice = JSON.stringify([[{ draft: true, tag_name: tag }, { draft: true, tag_name: tag }]]);
+    expect(() => readRelease("owner/repo", tag, () => twice)).toThrow(/Several releases/);
+  });
+
+  it("refuses a tagged commit that main does not contain", () => {
+    expect(() => assertOnMain(() => "")).not.toThrow();
+    let args;
+    assertOnMain((...call) => { args = call; return ""; });
+    expect(args).toEqual(["merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"]);
+    expect(() => assertOnMain(() => { throw Object.assign(new Error("exit 1"), { status: 1 }); })).toThrow(/not on main/);
+    expect(() => assertOnMain(() => { throw Object.assign(new Error("bad ref"), { status: 128 }); })).toThrow(/Could not check/);
+  });
+});
+
+describe("release artifacts", () => {
+  it("requires MSI, NSIS and portable build outputs before staging", () => {
+    const source = temporaryDirectory();
+    const destination = join(temporaryDirectory(), "stage");
+    const names = assetNames(version);
+    mkdirSync(join(source, "bundle/msi"), { recursive: true });
+    mkdirSync(join(source, "bundle/nsis"), { recursive: true });
+    writeFileSync(join(source, "bundle/msi", names[0]), "msi");
+    writeFileSync(join(source, "bundle/nsis", names[1]), "nsis");
+    expect(() => stageArtifacts(source, destination, version)).toThrow();
+    writeFileSync(join(source, "wincleaner.exe"), "");
+    expect(() => stageArtifacts(source, destination, version)).toThrow(/empty/);
+    writeFileSync(join(source, "wincleaner.exe"), "portable");
+    stageArtifacts(source, destination, version);
+    expect(readFileSync(join(destination, names[2]), "utf8")).toBe("portable");
+  });
+
+  it("accepts nested SignPath output but requires both expected installers exactly once", () => {
+    const source = temporaryDirectory();
+    const destination = fixtures();
+    const names = assetNames(version);
+    mkdirSync(join(source, "msi"));
+    mkdirSync(join(source, "nsis"));
+    writeFileSync(join(source, "msi", names[0]), "signed msi");
+    expect(() => stageSignedInstallers(source, destination, version)).toThrow(/exactly/);
+    writeFileSync(join(source, "nsis", names[1]), "signed nsis");
+    stageSignedInstallers(source, destination, version);
+    expect(readFileSync(join(destination, names[0]), "utf8")).toBe("signed msi");
+    expect(readFileSync(join(destination, names[2]), "utf8")).toContain("binary fixture");
+    writeFileSync(join(source, names[0]), "duplicate");
+    expect(() => stageSignedInstallers(source, destination, version)).toThrow(/exactly/);
+  });
+
+  it("rejects a missing asset, an extra asset, or bytes inconsistent with the manifest", () => {
+    const directory = fixtures();
+    expect(() => verifyAssets(directory, version)).not.toThrow();
+    writeFileSync(join(directory, "unexpected.exe"), "extra");
+    expect(() => verifyAssets(directory, version)).toThrow(/exactly/);
+    rmSync(join(directory, "unexpected.exe"));
+    writeFileSync(join(directory, assetNames(version)[0]), "tampered");
+    expect(() => verifyAssets(directory, version)).toThrow(/checksum/);
+    rmSync(join(directory, assetNames(version)[0]));
+    expect(() => verifyAssets(directory, version)).toThrow(/exactly/);
+  });
+
+  it.skipIf(process.platform !== "win32")("Authenticode verification refuses unsigned installer bytes", () => {
+    const directory = temporaryDirectory();
+    const packageVersion = JSON.parse(readFileSync("package.json", "utf8")).version;
+    for (const name of assetNames(packageVersion).slice(0, 2)) writeFileSync(join(directory, name), "unsigned test fixture");
+    // CI runners have PowerShell 7; a Windows machine may only have Windows
+    // PowerShell 5.1, which runs the script the same way.
+    const shell = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"]).error ? "powershell.exe" : "pwsh";
+    const result = spawnSync(shell, ["-NoProfile", "-File", "scripts/verify-signatures.ps1", "-Directory", directory], { encoding: "utf8" });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("does not have a valid trusted Authenticode signature");
+  });
+});
+
+function publication({ published = false, existingDraft = false, publishDuringUpload = false, corrupt = false, extraAsset = false } = {}) {
+  const directory = fixtures();
+  const downloadDirectory = temporaryDirectory();
+  const calls = [];
+  let release = published ? { draft: false, tag_name: tag } : existingDraft ? { draft: true, tag_name: tag, assets: [] } : null;
+  const run = (...args) => {
+    calls.push(args);
+    if (args[1] === "create") release = { draft: true, tag_name: tag, assets: [] };
+    if (args[1] === "upload") {
+      release.assets.push({ name: args[3].split(/[\\/]/).pop(), size: 10, state: "uploaded" });
+      if (publishDuringUpload) release.draft = false;
+    }
+    if (args[1] === "download") {
+      for (const name of [...assetNames(version), "SHA256SUMS.txt"]) copyFileSync(join(directory, name), join(downloadDirectory, name));
+      if (corrupt) writeFileSync(join(downloadDirectory, assetNames(version)[2]), "corrupt download");
+      if (extraAsset) writeFileSync(join(downloadDirectory, "old.exe"), "extra");
+    }
+    return "";
+  };
+  const invoke = () => publishRelease({ repository: "owner/repo", tag, version, directory, notesFile: "notes.md", run, getRelease: () => release, downloadDirectory });
+  return { calls, invoke };
+}
+
+describe("publication ordering", () => {
+  /// GitHub as `gh` sees it with a push token: the listing includes drafts,
+  /// `releases/tags/{tag}` would not. The helper must find the draft it has
+  /// just created, through its own `readRelease`.
+  it("finds the draft it created through the release listing, then publishes it", () => {
+    const directory = fixtures();
+    const downloadDirectory = temporaryDirectory();
+    const releases = [{ draft: false, tag_name: "v1.0.0", assets: [] }];
+    const calls = [];
+    const run = (...args) => {
+      calls.push(args);
+      const [command, action] = args;
+      if (command === "api") {
+        // What `gh api --include` prints for a tag whose release is a draft.
+        if (args.some((arg) => arg.includes("/releases/tags/"))) throw { stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}' };
+        return JSON.stringify([releases]);
+      }
+      const draft = releases.find((release) => release.tag_name === tag);
+      if (action === "create") releases.push({ draft: true, tag_name: tag, assets: [] });
+      if (action === "upload") draft.assets.push({ name: args[3].split(/[\\/]/).pop(), size: 10, state: "uploaded" });
+      if (action === "download") {
+        for (const name of [...assetNames(version), "SHA256SUMS.txt"]) copyFileSync(join(directory, name), join(downloadDirectory, name));
+      }
+      if (action === "edit" && args.includes("--draft=false")) draft.draft = false;
+      return "";
+    };
+    publishRelease({ repository: "owner/repo", tag, version, directory, notesFile: "notes.md", run, downloadDirectory });
+    expect(calls.filter((call) => call[1] === "create")).toHaveLength(1);
+    expect(releases.filter((release) => release.tag_name === tag)).toEqual([
+      expect.objectContaining({ draft: false }),
+    ]);
+  });
+
+  it("performs no mutation when the release has already been published", () => {
+    const test = publication({ published: true });
+    expect(test.invoke).toThrow(/already published/);
+    expect(test.calls).toHaveLength(0);
+  });
+  it("creates a draft, attaches all artifacts, downloads them and only then publishes", () => {
+    const test = publication();
+    test.invoke();
+    expect(test.calls[0]).toContain("--draft");
+    expect(test.calls.filter((call) => call[1] === "upload")).toHaveLength(4);
+    expect(test.calls.at(-2)[1]).toBe("download");
+    expect(test.calls.at(-1)).toContain("--draft=false");
+  });
+  it("resumes a failed draft without recreating the release", () => {
+    const test = publication({ existingDraft: true });
+    test.invoke();
+    expect(test.calls.some((call) => call[1] === "create")).toBe(false);
+    expect(test.calls.at(-1)).toContain("--draft=false");
+  });
+  it("stops further mutations if the draft is published by someone else mid-run", () => {
+    const test = publication({ publishDuringUpload: true });
+    expect(test.invoke).toThrow(/already published/);
+    expect(test.calls.filter((call) => call[1] === "upload")).toHaveLength(1);
+    expect(test.calls.some((call) => call[1] === "edit")).toBe(false);
+  });
+  it.each([{ corrupt: true }, { extraAsset: true }])("leaves the draft unpublished when download verification fails: %j", (options) => {
+    const test = publication(options);
+    expect(test.invoke).toThrow(/hash mismatch|exactly/);
+    expect(test.calls.some((call) => call.includes("--draft=false"))).toBe(false);
+  });
+});

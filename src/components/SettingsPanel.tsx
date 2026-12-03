@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Check, Copy, Loader2, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,7 @@ import {
   type UpdateCheck,
 } from "@/lib/api";
 import { useI18n, type LanguagePreference, type TranslationKey } from "@/i18n";
+import { toastError } from "@/lib/errors";
 import { ruleLabel } from "@/lib/rule-i18n";
 import {
   readAutoCheck,
@@ -215,7 +216,7 @@ function SandboxSection({
   onEnterSandbox?: () => void;
   onLeaveSandbox?: () => void;
 }) {
-  const { t, tx, formatCount } = useI18n();
+  const { t, tx, txn, formatCount } = useI18n();
   return (
     <>
       <p className="text-muted-foreground">{t("sandboxSection.what")}</p>
@@ -228,15 +229,19 @@ function SandboxSection({
           </p>
           <p className="text-muted-foreground">
             {tx("sandboxSection.counts", {
-              junk: <span className="font-mono tnum">{formatCount(sandbox.junk)}</span>,
-              sentinels: (
-                <span className="font-mono tnum">{formatCount(sandbox.sentinels)}</span>
-              ),
-              rules: (
-                <span className="font-mono tnum">
-                  {formatCount(sandbox.winapp2_rules)}
-                </span>
-              ),
+              junk: txn("sandboxSection.countJunk", sandbox.junk, {
+                count: <span className="font-mono tnum">{formatCount(sandbox.junk)}</span>,
+              }),
+              sentinels: txn("sandboxSection.countSentinels", sandbox.sentinels, {
+                count: <span className="font-mono tnum">{formatCount(sandbox.sentinels)}</span>,
+              }),
+              rules: txn("sandboxSection.countRules", sandbox.winapp2_rules, {
+                count: (
+                  <span className="font-mono tnum">
+                    {formatCount(sandbox.winapp2_rules)}
+                  </span>
+                ),
+              }),
             })}
           </p>
           <div className="mt-1 flex items-center gap-3">
@@ -290,12 +295,17 @@ function parseLocalDate(isoDate: string): Date {
   return new Date(year, month - 1, day);
 }
 
-function ExclusionsSection() {
+function ExclusionsSection({ disabled, onChange, onBusyChange }: {
+  disabled: boolean;
+  onChange?: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}) {
   const { t, language, locale } = useI18n();
   const [exclusions, setExclusions] = useState<Exclusion[] | null>(null);
   const [rules, setRules] = useState<RuleSummary[]>([]);
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
+  const pending = useRef(false);
 
   useEffect(() => {
     void listExclusions()
@@ -309,17 +319,24 @@ function ExclusionsSection() {
   }, []);
 
   async function onRemove(exclusion: Exclusion) {
+    if (pending.current || disabled) return;
+    pending.current = true;
     setBusy(exclusion.pattern);
+    onBusyChange?.(true);
     try {
       await removeExclusion(exclusion.rule_id, exclusion.pattern);
+      // The change is durable even if refreshing this list fails afterward.
+      onChange?.();
       // Re-read rather than splice: the store on disk is the truth, and a
       // removal the back end refused must stay on screen.
       setExclusions(await listExclusions());
       toast.success(t("exclusions.removed"));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "exclusions.removeFailed");
     } finally {
+      pending.current = false;
       setBusy(null);
+      onBusyChange?.(false);
     }
   }
 
@@ -341,7 +358,7 @@ function ExclusionsSection() {
         // The rule catalogue may not have loaded, or no longer lists this
         // id: the back end’s own (English) label is the honest fallback.
         const rule = rules.find((r) => r.id === exclusion.rule_id);
-        const label = rule ? ruleLabel(rule, language) : exclusion.rule_label;
+        const label = exclusion.rule_id === "*" ? t("exclusions.global") : rule ? ruleLabel(rule, language) : exclusion.rule_label;
         // The full locale (`en-US`, `fr-FR`), as every other date and number
         // on screen is formatted, not the bare language.
         const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(
@@ -363,7 +380,7 @@ function ExclusionsSection() {
             size="sm"
             aria-label={t("exclusions.remove", { pattern: exclusion.pattern })}
             aria-busy={busy === exclusion.pattern}
-            disabled={busy !== null}
+            disabled={busy !== null || disabled}
             onClick={() => void onRemove(exclusion)}
           >
             <X aria-hidden="true" className="size-4" />
@@ -419,7 +436,7 @@ function SandboxOrphansLine() {
       setOrphans(await sandboxOrphans());
       toast.success(tn("sandboxSection.orphansRemoved", removed));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "sandboxSection.orphansFailed");
     } finally {
       setBusy(false);
     }
@@ -491,12 +508,18 @@ export function SettingsPanel({
   sandboxDisabled = false,
   onEnterSandbox,
   onLeaveSandbox,
+  operationDisabled = false,
+  onExclusionsChange,
+  onExclusionBusyChange,
 }: {
   sandbox?: SandboxSummary | null;
   sandboxBusy?: boolean;
   sandboxDisabled?: boolean;
   onEnterSandbox?: () => void;
   onLeaveSandbox?: () => void;
+  operationDisabled?: boolean;
+  onExclusionsChange?: () => void;
+  onExclusionBusyChange?: (busy: boolean) => void;
 } = {}) {
   const { t, tx } = useI18n();
   return (
@@ -519,7 +542,8 @@ export function SettingsPanel({
           <Section title={t("settings.whatsNew", { version: whatsNew.version })}>
             {/* Plain text, deliberately: no markdown renderer and no HTML, so
                 release notes can never become an injection surface (see
-                docs/design-updater.md §3). Bullets stay as "- " text. */}
+                docs/design-updater.md §3). List items arrive as "• " text
+                (scripts/extract-whats-new.mjs). */}
             <p
               data-testid="whats-new"
               className="text-sm whitespace-pre-wrap text-muted-foreground"
@@ -548,7 +572,15 @@ export function SettingsPanel({
           </Section>
 
           <Section title={t("settings.exclusions")} testId="exclusions">
-            <ExclusionsSection />
+            {/* Keyed by the profile: entering or leaving the sandbox from this
+                screen switches the exclusions store and the rule catalogue,
+                so the section reads both again from scratch. */}
+            <ExclusionsSection
+              key={sandbox?.root ?? "real-profile"}
+              disabled={operationDisabled}
+              onChange={onExclusionsChange}
+              onBusyChange={onExclusionBusyChange}
+            />
           </Section>
 
           <Section title={t("settings.notices")} testId="notices">

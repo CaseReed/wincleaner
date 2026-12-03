@@ -95,6 +95,50 @@ describe("extractSection", () => {
     );
   });
 
+  it("accepts a suffix such as [YANKED] after the heading", () => {
+    const dated = extractSection("## [0.2.0] - 2026-09-10 [YANKED]\n\n- Pulled.\n", "0.2.0");
+    expect(dated.date).toBe("2026-09-10");
+    expect(dated.body).toBe("- Pulled.");
+    const dateless = extractSection("## [0.2.0] [YANKED]\n\n- Pulled.\n", "0.2.0");
+    expect(dateless.date).toBe("");
+    expect(dateless.body).toBe("- Pulled.");
+  });
+
+  it("does not end the section at a `## ` line inside a code fence", () => {
+    const changelog = [
+      "## [0.2.0] - 2026-09-10",
+      "",
+      "- Reads this file:",
+      "",
+      "  ```markdown",
+      "## Not a version",
+      "[link]: https://example.invalid/kept",
+      "  ```",
+      "",
+      "- Still 0.2.0.",
+      "",
+      "~~~~",
+      "## Nor this",
+      "~~~",
+      "~~~~",
+      "",
+      "## [0.1.0] - 2026-09-01",
+      "",
+      "- Older.",
+    ].join("\n");
+    const body = extractSection(changelog, "0.2.0").body;
+    expect(body).toContain("## Not a version");
+    expect(body).toContain("[link]: https://example.invalid/kept");
+    expect(body).toContain("- Still 0.2.0.");
+    expect(body).toContain("## Nor this");
+    expect(body).not.toContain("Older");
+  });
+
+  it("does not take a heading inside a code fence for the section", () => {
+    const changelog = ["```", "## [0.2.0] - fake", "```", "", "## [0.2.0] - 2026-09-10", "", "- Real."].join("\n");
+    expect(extractSection(changelog, "0.2.0")).toEqual({ version: "0.2.0", date: "2026-09-10", body: "- Real." });
+  });
+
   it("does not treat the version as a regular expression", () => {
     expect(() => extractSection(CHANGELOG, "0.2.0|0.1.0")).toThrow();
     expect(() => extractSection(CHANGELOG, "0x2x0")).toThrow();
@@ -117,6 +161,26 @@ describe("toPlainText", () => {
 
   it("removes inline code backticks, keeping the content", () => {
     expect(toPlainText("Reads `rules.toml` at startup.")).toBe("Reads rules.toml at startup.");
+  });
+
+  it("keeps a code span's content verbatim, asterisks included", () => {
+    expect(toPlainText("Deletes `*.log` and `*.tmp` files.")).toBe("Deletes *.log and *.tmp files.");
+    expect(toPlainText("Matches `**/cache` and `**/temp`.")).toBe("Matches **/cache and **/temp.");
+    expect(toPlainText("A `` `quoted` `` tick.")).toBe("A `quoted` tick.");
+  });
+
+  it("keeps the text of a link written as code", () => {
+    expect(toPlainText("See [`rules.toml`](https://example.invalid/r).")).toBe("See rules.toml.");
+  });
+
+  it("leaves alone asterisks that mark no emphasis", () => {
+    expect(toPlainText("Matches *.log and *.tmp files.")).toBe("Matches *.log and *.tmp files.");
+    expect(toPlainText("2 * 3 * 4")).toBe("2 * 3 * 4");
+  });
+
+  it("copies fenced code verbatim", () => {
+    const fence = ["```", "- not a bullet **kept**", "### not a heading", "`not code`", "```"].join("\n");
+    expect(toPlainText(`- before\n${fence}\n- after`)).toBe(`• before\n${fence}\n• after`);
   });
 
   it("removes bold and italic markers, keeping the text", () => {

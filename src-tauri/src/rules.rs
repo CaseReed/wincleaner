@@ -9,6 +9,28 @@ pub const RULES_TOML: &str = include_str!("../rules.toml");
 /// Exhaustive allow-list of the environment variables a rule path may use.
 pub const ALLOWED_VARS: [&str; 4] = ["TEMP", "LOCALAPPDATA", "APPDATA", "USERPROFILE"];
 
+/// Directories directly under `%USERPROFILE%` that hold user data, never
+/// caches. The Winapp2 converter refuses a key whose first segment under the
+/// profile is one of them (`%Documents%` is refused by its variable
+/// allow-list, but the very same folder is also reachable spelled out,
+/// `%UserProfile%\Documents\Foo\Screenshots`), and a rule variable resolving
+/// into one of them disables the rules using it (`check_anchor`). `OneDrive`
+/// covers the redirected shape of all of them.
+pub(crate) const USER_DATA_SEGMENTS: [&str; 12] = [
+    "Documents",
+    "Desktop",
+    "Pictures",
+    "Videos",
+    "Music",
+    "Downloads",
+    "OneDrive",
+    "Favorites",
+    "Links",
+    "Contacts",
+    "Saved Games",
+    "Searches",
+];
+
 /// Environment variable resolver. Injected so that tests never need the real
 /// user profile.
 pub type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -37,6 +59,10 @@ pub struct Rule {
     pub paths: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Keep files whose modification time is less than this many hours old.
+    /// Zero disables retention; unknown and future timestamps are kept when set.
+    #[serde(default)]
+    pub min_age_hours: u32,
     pub risk: Risk,
     #[serde(default)]
     pub kind: RuleKind,
@@ -72,6 +98,21 @@ fn checked_by_default() -> bool {
     true
 }
 
+/// Shared by the scan and the final deletion guard. A clock rollback or an
+/// unreadable modification time must never make a recent file look disposable.
+pub(crate) fn meets_min_age(
+    min_age_hours: u32,
+    modified: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> bool {
+    min_age_hours == 0
+        || modified
+            .and_then(|time| now.duration_since(time).ok())
+            .is_some_and(|age| {
+                age >= std::time::Duration::from_secs(u64::from(min_age_hours) * 3600)
+            })
+}
+
 #[derive(Debug, Deserialize)]
 struct RuleFile {
     #[serde(default)]
@@ -80,6 +121,8 @@ struct RuleFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleError {
+    /// Cooperative interruption: an incomplete scan cannot become a preview.
+    Cancelled,
     /// The path does not start with `%VAR%\`.
     NotVarPrefixed(String),
     /// Variable missing from the allow-list.
@@ -90,6 +133,11 @@ pub enum RuleError {
     ParentSegment(String),
     /// The resolved path escapes `%USERPROFILE%`.
     OutsideProfile(String),
+    /// The variable resolves inside the profile, but onto a directory no
+    /// deletion pattern may be anchored to (`check_anchor`): the profile
+    /// itself, a directory holding another rule variable, a user-data folder,
+    /// or a spelling (`.`, `..`) the textual checks cannot judge.
+    UnsafeVar { var: String, reason: String },
     /// `%USERPROFILE%` does not resolve on disk: without a real reference no
     /// containment can be checked, so nothing is walked.
     UnresolvableProfile(String),
@@ -107,6 +155,7 @@ pub enum RuleError {
 impl fmt::Display for RuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            RuleError::Cancelled => write!(f, "operation-cancelled"),
             RuleError::NotVarPrefixed(p) => write!(
                 f,
                 "path \"{p}\" must start with a variable, for example %TEMP%\\"
@@ -123,6 +172,9 @@ impl fmt::Display for RuleError {
             }
             RuleError::OutsideProfile(p) => {
                 write!(f, "path \"{p}\" is outside the user profile")
+            }
+            RuleError::UnsafeVar { var, reason } => {
+                write!(f, "environment variable %{var}% {reason}")
             }
             RuleError::UnresolvableProfile(m) => {
                 write!(f, "the user profile does not resolve on disk: {m}")
@@ -246,13 +298,31 @@ pub(crate) fn under_profile(path: &str, profile: &str) -> bool {
     p == root || p.starts_with(&format!("{root}\\"))
 }
 
+/// The name of the leading `%VAR%` of a rule path. Only called once
+/// `expand_env_with` has accepted the path, so the variable is there.
+fn var_of(raw: &str) -> &str {
+    raw[1..].split('%').next().unwrap_or_default()
+}
+
+/// A `..` that only appears once a variable is expanded: the machine's
+/// environment, not the catalogue, so it disables the rules using the
+/// variable instead of stopping the application.
+fn parent_in_value(var: &str) -> RuleError {
+    RuleError::UnsafeVar {
+        var: var.to_string(),
+        reason: "contains a \"..\" segment".to_string(),
+    }
+}
+
 fn resolve_one(raw: &str, lookup: EnvLookup) -> Result<String, RuleError> {
     let expanded = expand_env_with(raw, lookup)?;
-    let normalized = normalize(&expanded)?;
+    // A `..` written in the rule itself is a bug in the catalogue: fatal.
+    normalize(raw)?;
+    let normalized = normalize(&expanded).map_err(|_| parent_in_value(var_of(raw)))?;
     // The profile goes through `expand_env_with` so that it undergoes exactly
     // the same escaping as the path it is compared against.
     let profile = expand_env_with("%USERPROFILE%", lookup)?;
-    let profile = normalize(&profile)?;
+    let profile = normalize(&profile).map_err(|_| parent_in_value("USERPROFILE"))?;
     if !under_profile(&normalized, &profile) {
         return Err(RuleError::OutsideProfile(raw.to_string()));
     }
@@ -270,8 +340,104 @@ pub fn canonical_profile_with(lookup: EnvLookup) -> Result<std::path::PathBuf, R
     std::fs::canonicalize(&raw).map_err(|e| RuleError::UnresolvableProfile(format!("{raw}: {e}")))
 }
 
+/// Comparison form of a directory: `\` separators, no trailing one, lower
+/// case — the same folding `under_profile` applies.
+fn dir_key(value: &str) -> String {
+    value
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// Refuses a variable value no deletion pattern may be anchored to.
+///
+/// `resolve_one` proves a path lies under the profile, and a `%TEMP%` set to
+/// the profile itself, to `AppData`, to `%LOCALAPPDATA%` or to Documents
+/// passes that test — `windows.temp` (`%TEMP%\**\*`) would then sweep every
+/// file there older than a day. So for the variable a rule path starts
+/// with, `%USERPROFILE%` excepted:
+/// - below the profile its value must be written one way: an empty, `.` or
+///   `..` segment, or one ending in a dot or a space, names another
+///   directory than the text once Win32 opens it, and the comparisons below
+///   would be fooled;
+/// - it may not be the profile itself, nor a user-data folder
+///   (`USER_DATA_SEGMENTS`) or anything under one;
+/// - it may not be the directory of another allowed variable, nor a parent
+///   of one — `%LOCALAPPDATA%` holding `%TEMP%` excepted, the default
+///   layout.
+///
+/// Include paths only: an exclude never widens a deletion, and a stored
+/// exclusion applied to every rule would otherwise fail every scan.
+fn check_anchor(raw: &str, lookup: EnvLookup) -> Result<(), RuleError> {
+    let var = var_of(raw);
+    if var == "USERPROFILE" {
+        return Ok(());
+    }
+    let refuse = |reason: String| RuleError::UnsafeVar {
+        var: var.to_string(),
+        reason,
+    };
+    let (Some(value), Some(profile)) = (lookup(var), lookup("USERPROFILE")) else {
+        // `resolve_one` has already reported the missing variable.
+        return Ok(());
+    };
+    let (value, profile) = (dir_key(&value), dir_key(&profile));
+    if value == profile {
+        return Err(refuse("resolves to the user profile itself".to_string()));
+    }
+    let Some(tail) = value
+        .strip_prefix(&profile)
+        .and_then(|tail| tail.strip_prefix('\\'))
+    else {
+        // Outside the profile: `resolve_one` has already refused it.
+        return Ok(());
+    };
+    let segments: Vec<&str> = tail.split('\\').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || seg.ends_with(['.', ' ']))
+    {
+        return Err(refuse(
+            "is not written in one canonical form below the user profile".to_string(),
+        ));
+    }
+    if let Some(folder) = USER_DATA_SEGMENTS
+        .iter()
+        .find(|folder| folder.to_lowercase() == segments[0])
+    {
+        return Err(refuse(format!("resolves into the user folder {folder}")));
+    }
+    for other in ALLOWED_VARS
+        .iter()
+        .filter(|other| **other != var && **other != "USERPROFILE")
+    {
+        let Some(other_value) = lookup(other).map(|v| dir_key(&v)) else {
+            continue;
+        };
+        let holds = other_value == value || other_value.starts_with(&format!("{value}\\"));
+        // `%TEMP%` lives under `%LOCALAPPDATA%` by default. Even when the two
+        // are one folder a `%LOCALAPPDATA%` pattern names the same files as
+        // anywhere else; it is `%TEMP%` that has become too wide, and its
+        // own check refuses it.
+        let default_layout = var == "LOCALAPPDATA" && *other == "TEMP";
+        if holds && !default_layout {
+            return Err(refuse(format!(
+                "resolves to the folder of %{other}% or one of its parents"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn resolved_paths_with(rule: &Rule, lookup: EnvLookup) -> Result<Vec<String>, RuleError> {
-    rule.paths.iter().map(|p| resolve_one(p, lookup)).collect()
+    rule.paths
+        .iter()
+        .map(|p| {
+            let resolved = resolve_one(p, lookup)?;
+            check_anchor(p, lookup)?;
+            Ok(resolved)
+        })
+        .collect()
 }
 
 pub fn resolved_excludes_with(rule: &Rule, lookup: EnvLookup) -> Result<Vec<String>, RuleError> {
@@ -293,9 +459,9 @@ pub struct ResolvedRule {
 
 /// Resolution and confinement of a single rule, whether it comes from
 /// `rules.toml` or was built in memory by the Winapp2 converter. The caller
-/// decides what to do with the error: `load_rules_with` turns `MissingVar` and
-/// `OutsideProfile` into an `unavailable_reason`, the converter drops the
-/// entry.
+/// decides what to do with the error: `load_rules_with` turns `MissingVar`,
+/// `OutsideProfile` and `UnsafeVar` into an `unavailable_reason`, the
+/// converter drops the entry.
 pub fn check_rule_with(rule: &Rule, lookup: EnvLookup) -> Result<ResolvedRule, RuleError> {
     if rule.kind == RuleKind::Files && rule.paths.is_empty() {
         return Err(RuleError::EmptyPaths(rule.id.clone()));
@@ -321,7 +487,11 @@ pub fn load_rules_with(src: &str, lookup: EnvLookup) -> Result<Vec<Rule>, RuleEr
         }
         match check_rule_with(&rule, lookup) {
             Ok(_) => {}
-            Err(e @ (RuleError::MissingVar(_) | RuleError::OutsideProfile(_))) => {
+            Err(
+                e @ (RuleError::MissingVar(_)
+                | RuleError::OutsideProfile(_)
+                | RuleError::UnsafeVar { .. }),
+            ) => {
                 rule.unavailable_reason = Some(e.to_string());
             }
             Err(e) => return Err(e),
@@ -344,6 +514,25 @@ pub fn embedded_rules() -> Result<Vec<Rule>, RuleError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_keeps_unknown_future_and_recent_timestamps() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10 * 86400);
+        assert!(!meets_min_age(24, None, now));
+        assert!(!meets_min_age(24, Some(now + Duration::from_secs(1)), now));
+        assert!(!meets_min_age(
+            24,
+            Some(now - Duration::from_secs(86399)),
+            now
+        ));
+        assert!(meets_min_age(
+            24,
+            Some(now - Duration::from_secs(86400)),
+            now
+        ));
+        assert!(meets_min_age(0, None, now));
+    }
 
     fn fake_env(name: &str) -> Option<String> {
         match name {
@@ -400,10 +589,150 @@ exclude = []
 risk = "low""#,
         );
         let bracket_profile = |name: &str| match name {
-            "USERPROFILE" | "TEMP" => Some(r"C:\Users\a[b]c".to_string()),
+            "USERPROFILE" => Some(r"C:\Users\a[b]c".to_string()),
+            "TEMP" => Some(r"C:\Users\a[b]c\AppData\Local\Temp".to_string()),
             _ => None,
         };
-        assert!(load_rules_with(&src, &bracket_profile).is_ok());
+        let rules = load_rules_with(&src, &bracket_profile).unwrap();
+        assert_eq!(rules[0].unavailable_reason, None);
+    }
+
+    /// A rule over the four variables, so one `%VAR%` at a time can be
+    /// pointed somewhere it must not be.
+    fn rule_on(var: &str) -> String {
+        toml_one(&format!(
+            "id = \"x.y\"\ncategory = \"System\"\nlabel = \"Test\"\n\
+             paths = [\"%{var}%\\\\**\\\\*\"]\nrisk = \"low\""
+        ))
+    }
+
+    fn reason_with(var: &str, value: &str) -> Option<String> {
+        let value = value.to_string();
+        let lookup = move |name: &str| {
+            if name == var {
+                Some(value.clone())
+            } else {
+                fake_env(name)
+            }
+        };
+        load_rules_with(&rule_on(var), &lookup).unwrap()[0]
+            .unavailable_reason
+            .clone()
+    }
+
+    /// Inside the profile is not enough: `%TEMP%\**\*` anchored to the
+    /// profile, to AppData or to Documents sweeps the user's own files.
+    #[test]
+    fn a_variable_anchored_to_the_profile_or_a_folder_of_another_variable_disables_the_rule() {
+        for (var, value, expected) in [
+            ("TEMP", r"C:\Users\Test", "the user profile itself"),
+            ("TEMP", r"C:\Users\Test\", "the user profile itself"),
+            ("TEMP", r"c:/users/TEST", "the user profile itself"),
+            ("TEMP", r"C:\Users\Test\AppData", "%LOCALAPPDATA%"),
+            ("TEMP", r"C:\Users\Test\AppData\Local", "%LOCALAPPDATA%"),
+            ("TEMP", r"C:\Users\Test\AppData\Roaming", "%APPDATA%"),
+            ("APPDATA", r"C:\Users\Test\AppData\Local", "%TEMP%"),
+            ("LOCALAPPDATA", r"C:\Users\Test\AppData", "%APPDATA%"),
+            (
+                "LOCALAPPDATA",
+                r"C:\Users\Test\AppData\Roaming",
+                "%APPDATA%",
+            ),
+            ("TEMP", r"C:\Users\Test\Documents", "user folder Documents"),
+            (
+                "TEMP",
+                r"C:\Users\Test\onedrive\Temp",
+                "user folder OneDrive",
+            ),
+            ("TEMP", r"C:\Users\Test\.", "canonical form"),
+            (
+                "TEMP",
+                r"C:\Users\Test\AppData\.\Local\Temp",
+                "canonical form",
+            ),
+            (
+                "TEMP",
+                r"C:\Users\Test\AppData\Local\Temp.",
+                "canonical form",
+            ),
+            ("TEMP", r"C:\Users\Test\\AppData\Local", "canonical form"),
+        ] {
+            let reason = reason_with(var, value).unwrap_or_else(|| panic!("{var}={value}"));
+            assert!(reason.contains(expected), "{var}={value}: {reason}");
+            assert!(
+                reason.contains(&format!("%{var}%")),
+                "{var}={value}: {reason}"
+            );
+        }
+    }
+
+    /// The default layout stays available: `%LOCALAPPDATA%` holds `%TEMP%`,
+    /// and a session `%TEMP%` (`Temp\2`) is a child, not a parent, of it.
+    #[test]
+    fn the_default_layout_and_a_session_temp_stay_available() {
+        for var in ["TEMP", "LOCALAPPDATA", "APPDATA", "USERPROFILE"] {
+            let src = rule_on(var);
+            assert_eq!(
+                load_rules_with(&src, &fake_env).unwrap()[0].unavailable_reason,
+                None,
+                "{var}"
+            );
+        }
+        assert_eq!(
+            reason_with("TEMP", r"C:\Users\Test\AppData\Local\Temp\2"),
+            None
+        );
+        assert_eq!(
+            reason_with("TEMP", r"C:\Users\Test\AppData\Local\MyTemp"),
+            None
+        );
+        // `%TEMP%` set to `%LOCALAPPDATA%` is refused on its own side (above);
+        // a `%LOCALAPPDATA%` pattern still names the same files.
+        let temp_is_local = |name: &str| match name {
+            "TEMP" => fake_env("LOCALAPPDATA"),
+            _ => fake_env(name),
+        };
+        let rules = load_rules_with(&rule_on("LOCALAPPDATA"), &temp_is_local).unwrap();
+        assert_eq!(rules[0].unavailable_reason, None);
+    }
+
+    /// The embedded catalogue on a machine whose `%TEMP%` is `%LOCALAPPDATA%`:
+    /// `windows.temp` goes unavailable, the rules anchored elsewhere do not.
+    #[test]
+    fn only_the_rules_using_the_unsafe_variable_are_disabled() {
+        let temp_is_local = |name: &str| match name {
+            "TEMP" => fake_env("LOCALAPPDATA"),
+            _ => fake_env(name),
+        };
+        let rules = load_rules_with(RULES_TOML, &temp_is_local).unwrap();
+        let reason = |id: &str| {
+            rules
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .unavailable_reason
+                .clone()
+        };
+        assert!(reason("windows.temp").is_some());
+        assert_eq!(reason("windows.crash-dumps"), None);
+        assert_eq!(reason("npm.cache"), None);
+    }
+
+    /// A `..` that only the environment brings is the machine, not the
+    /// catalogue: the rule is disabled and the application still starts.
+    #[test]
+    fn a_parent_segment_in_a_variable_value_disables_the_rule() {
+        let reason =
+            reason_with("TEMP", r"C:\Users\Test\AppData\Local\Temp\..\..").expect("unavailable");
+        assert!(reason.contains(".."), "{reason}");
+
+        let dotted_profile = |name: &str| match name {
+            "USERPROFILE" => Some(r"C:\Users\Test\..\Test".to_string()),
+            _ => fake_env(name),
+        };
+        let rules = load_rules_with(&rule_on("LOCALAPPDATA"), &dotted_profile).unwrap();
+        let reason = rules[0].unavailable_reason.as_deref().expect("unavailable");
+        assert!(reason.contains("%USERPROFILE%"), "{reason}");
     }
 
     #[test]
@@ -799,6 +1128,7 @@ default_checked = false"#,
             label: "Test".into(),
             paths: vec![r"%LOCALAPPDATA%\TestApp\**\*".into()],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Medium,
             kind: RuleKind::Files,
             default_checked: false,
@@ -847,7 +1177,12 @@ note = "Closes the saved sessions.""#,
             Some("Closes the saved sessions.")
         );
         assert_eq!(
-            load_rules_with(RULES_TOML, &fake_env).unwrap()[0].note,
+            load_rules_with(
+                &src.replace("\nnote = \"Closes the saved sessions.\"", ""),
+                &fake_env
+            )
+            .unwrap()[0]
+                .note,
             None
         );
     }
@@ -876,6 +1211,7 @@ note = "Closes the saved sessions.""#,
             label: "Test".into(),
             paths: vec![r"%TEMP%\**\*".into()],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::Files,
             default_checked: true,

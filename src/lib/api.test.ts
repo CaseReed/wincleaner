@@ -6,6 +6,10 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(
 import {
   scan,
   clean,
+  cancelOperation,
+  scanPaths,
+  scanSelection,
+  addExclusion,
   listRules,
   listStartup,
   setStartupEnabled,
@@ -13,27 +17,48 @@ import {
   groupByCategory,
   filterRules,
   sortGrouped,
-  remainingAfterExclusions,
-  sumRemaining,
   type RuleSummary,
-  type ScanResult,
 } from "./api";
 
 describe("api", () => {
-  beforeEach(() => invoke.mockReset());
+  beforeEach(() => { invoke.mockReset(); });
 
   it("scan sends ruleIds in camelCase", async () => {
     invoke.mockResolvedValue([]);
-    await scan(["windows.temp"]);
-    expect(invoke).toHaveBeenCalledWith("scan", { ruleIds: ["windows.temp"] });
+    await scan(["windows.temp"], "scan-run");
+    expect(invoke).toHaveBeenCalledWith("scan", { ruleIds: ["windows.temp"], operationId: "scan-run" });
   });
 
-  it("clean sends ruleIds and mode", async () => {
+  it("clean sends ruleIds, mode and the reviewed generation", async () => {
     invoke.mockResolvedValue({ freed_bytes: 0, deleted: 0, skipped: [] });
-    await clean(["edge.cache"], "auto");
+    await clean(["edge.cache"], "auto", 42, "clean-run");
     expect(invoke).toHaveBeenCalledWith("clean", {
       ruleIds: ["edge.cache"],
       mode: "auto",
+      scanId: 42,
+      operationId: "clean-run",
+    });
+  });
+
+  it("cancels only the named operation", async () => {
+    invoke.mockResolvedValue(true);
+    expect(await cancelOperation("scan-run")).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("cancel_operation", { operationId: "scan-run" });
+  });
+
+  it("requests totals and path pages from the reviewed generation", async () => {
+    invoke.mockResolvedValue({});
+    await scanSelection(42, ["edge.cache"]);
+    expect(invoke).toHaveBeenLastCalledWith("scan_selection", { scanId: 42, ruleIds: ["edge.cache"] });
+    await scanPaths(42, "edge.cache", 100);
+    expect(invoke).toHaveBeenLastCalledWith("scan_paths", { scanId: 42, ruleId: "edge.cache", offset: 100 });
+  });
+
+  it.each([false, true])("adds scoped protection using an index and generation (global: %s)", async (global) => {
+    invoke.mockResolvedValue({});
+    await addExclusion("edge.cache", 105, "folder", 42, global);
+    expect(invoke).toHaveBeenLastCalledWith("add_exclusion", {
+      ruleId: "edge.cache", index: 105, scope: "folder", scanId: 42, global,
     });
   });
 
@@ -130,72 +155,4 @@ describe("api", () => {
     });
   });
 
-  describe("remainingAfterExclusions", () => {
-    const TEMP: ScanResult = {
-      rule_id: "windows.temp",
-      file_count: 3,
-      total_bytes: 3072,
-      paths: ["a", "b", "c"],
-      skipped: 0,
-    };
-
-    it("is the measured figure, exact, when nothing is hidden", () => {
-      expect(remainingAfterExclusions(TEMP, undefined)).toEqual({
-        bytes: 3072,
-        files: 3,
-        exact: true,
-      });
-      expect(remainingAfterExclusions(TEMP, new Set())).toEqual({
-        bytes: 3072,
-        files: 3,
-        exact: true,
-      });
-    });
-
-    /// No per-file size: the bytes stay as an upper bound, never an estimate
-    /// that could understate what an irreversible clean deletes.
-    it("drops the files exactly and keeps the bytes as an upper bound", () => {
-      expect(remainingAfterExclusions(TEMP, new Set([1]))).toEqual({
-        bytes: 3072,
-        files: 2,
-        exact: false,
-      });
-    });
-
-    it("is exactly empty once every listed file is hidden", () => {
-      expect(remainingAfterExclusions(TEMP, new Set([0, 1, 2]))).toEqual({
-        bytes: 0,
-        files: 0,
-        exact: true,
-      });
-    });
-
-    /// Were the path list ever capped, hiding every row on screen would not
-    /// mean the rule is empty: the figure stays an upper bound.
-    it("does not call a capped list empty", () => {
-      const capped = { ...TEMP, file_count: 10, total_bytes: 10240 };
-      expect(remainingAfterExclusions(capped, new Set([0, 1, 2]))).toEqual({
-        bytes: 10240,
-        files: 7,
-        exact: false,
-      });
-    });
-
-    it("sums several rules, exact only if all of them are", () => {
-      const edge: ScanResult = {
-        rule_id: "edge.cache",
-        file_count: 1,
-        total_bytes: 1024,
-        paths: ["d"],
-        skipped: 0,
-      };
-      expect(sumRemaining([TEMP, edge], new Map())).toEqual({ bytes: 4096, exact: true });
-      expect(
-        sumRemaining([TEMP, edge], new Map([["edge.cache", new Set([0])]])),
-      ).toEqual({ bytes: 3072, exact: true });
-      expect(
-        sumRemaining([TEMP, edge], new Map([["windows.temp", new Set([0])]])),
-      ).toEqual({ bytes: 4096, exact: false });
-    });
-  });
 });

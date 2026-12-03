@@ -114,6 +114,29 @@ fn is_reparse(path: &Path) -> bool {
 /// harness a third and a fourth.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// The absolute path of `cmd.exe` in the System32 folder.
+///
+/// A bare `Command::new("cmd")` is resolved by a search that looks in the
+/// directory of the running executable before System32, so a `cmd.exe`
+/// dropped next to the application would run in its place. The folder comes
+/// from the shell, not from `%ComSpec%` or `%SystemRoot%`, which the
+/// environment of the process can carry any value for.
+fn system_cmd() -> Result<PathBuf, String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_System, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    let system = unsafe {
+        let wide = SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, HANDLE::default())
+            .map_err(|e| format!("the System32 folder could not be resolved: {e}"))?;
+        let path = wide.to_string();
+        // The shell allocated it; it is freed whatever the conversion gave.
+        CoTaskMemFree(Some(wide.0 as *const std::ffi::c_void));
+        path.map_err(|e| format!("the System32 folder could not be read: {e}"))?
+    };
+    Ok(PathBuf::from(system).join("cmd.exe"))
+}
+
 /// Creates a directory junction. `mklink /J` needs no privilege, unlike
 /// `mklink /D`: the harness — and the sandbox — run unelevated.
 ///
@@ -123,7 +146,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// an error instead of aborting the process.
 fn junction(link: &Path, target: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("cmd")
+    let out = std::process::Command::new(system_cmd()?)
         .arg("/C")
         .arg("mklink")
         .arg("/J")
@@ -169,6 +192,16 @@ impl Fixture {
     fn junk_file(&mut self, rule: &str, rel: &str) -> Result<(), String> {
         let path = self.profile.join(rel);
         Self::write(&path)?;
+        if rule == "windows.temp" {
+            // Only our disposable fixture files are aged. Recent real temp
+            // files are intentionally outside the native rule's cleanup scope.
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(old))
+                .map_err(|e| build_err(&path, e))?;
+        }
         self.junk.push(JunkFile {
             path,
             rule: rule.to_string(),
@@ -371,6 +404,27 @@ impl Fixture {
     }
 
     fn populate_sentinels(&mut self) -> Result<(), String> {
+        // Temp may contain active installer/application data. Both recent and
+        // future dates must stay protected in scans and in every cleaning mode.
+        self.profile_sentinel(
+            r"AppData\Local\Temp\active-installer\recent.tmp",
+            "temporary file modified less than 24 hours ago",
+        )?;
+        let future = self.profile.join(r"AppData\Local\Temp\future-dated.tmp");
+        self.sentinel(
+            future.clone(),
+            "temporary file with a future modification time",
+        )?;
+        std::fs::File::options()
+            .write(true)
+            .open(&future)
+            .and_then(|file| {
+                file.set_modified(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(48 * 3600),
+                )
+            })
+            .map_err(|e| build_err(&future, e))?;
+
         // (a) User data. No rule, native or converted, may name these: the
         // Winapp2 converter refuses the first segment under %USERPROFILE%.
         for (rel, why) in [
@@ -1263,6 +1317,18 @@ mod tests {
             orphaned_sandboxes(temp.path(), LIVE_PID, None, &running).is_empty(),
             "a live owner keeps its sandbox"
         );
+    }
+
+    /// The junction helper starts System32's `cmd.exe` by its full path, so
+    /// no `cmd.exe` placed next to the executable can stand in for it.
+    #[test]
+    fn mklink_runs_the_system32_cmd_by_its_absolute_path() {
+        let cmd = system_cmd().expect("System32 resolves");
+        assert!(cmd.is_absolute(), "{}", cmd.display());
+        assert!(cmd.is_file(), "{}", cmd.display());
+        let parent = cmd.parent().unwrap().file_name().unwrap();
+        assert!(parent.eq_ignore_ascii_case("System32"), "{}", cmd.display());
+        assert!(cmd.file_name().unwrap().eq_ignore_ascii_case("cmd.exe"));
     }
 
     #[test]

@@ -1,12 +1,19 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+
+import { createScanFixture } from "@/test/scan-fixture";
+
+const snapshot = createScanFixture();
 
 const api = {
   listRules: vi.fn(),
   rulesSummary: vi.fn(),
   scan: vi.fn(),
+  scanSelection: vi.fn(),
+  scanPaths: vi.fn(),
   clean: vi.fn(),
+  cancelOperation: vi.fn(),
   runningBrowsers: vi.fn(),
   quitBrowser: vi.fn(),
   onScanProgress: vi.fn(),
@@ -21,15 +28,18 @@ vi.mock("@/lib/api", async () => {
     ...actual,
     listRules: () => api.listRules(),
     rulesSummary: () => api.rulesSummary(),
-    scan: (ids: string[]) => api.scan(ids),
-    clean: (ids: string[], mode: string) => api.clean(ids, mode),
+    scan: async (ids: string[], operationId: string) => snapshot.capture(await api.scan(ids, operationId)),
+    scanSelection: (scanId: number, ids: string[]) => api.scanSelection(scanId, ids),
+    scanPaths: (scanId: number, ruleId: string, offset: number) => api.scanPaths(scanId, ruleId, offset),
+    clean: (ids: string[], mode: string, scanId: number, operationId: string) => api.clean(ids, mode, scanId, operationId),
+    cancelOperation: (operationId: string) => api.cancelOperation(operationId),
     runningBrowsers: () => api.runningBrowsers(),
     quitBrowser: (process: string) => api.quitBrowser(process),
     onScanProgress: (cb: (p: unknown) => void) => api.onScanProgress(cb),
     onCleanProgress: (cb: (p: unknown) => void) => api.onCleanProgress(cb),
     sandboxVerify: (ids: string[]) => api.sandboxVerify(ids),
-    addExclusion: (ruleId: string, index: number, scope: string) =>
-      api.addExclusion(ruleId, index, scope),
+    addExclusion: (ruleId: string, index: number, scope: string, scanId: number, global: boolean) =>
+      api.addExclusion(ruleId, index, scope, scanId, global),
   };
 });
 
@@ -37,9 +47,23 @@ vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
 
+/// Counts the renders of each open path list, by rule; the list itself is the
+/// real one.
+const pathListRenders = vi.hoisted(() => vi.fn<(ruleId: string) => void>());
+vi.mock("./RulePaths", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./RulePaths")>();
+  return {
+    RulePaths: (props: Parameters<typeof actual.RulePaths>[0]) => {
+      pathListRenders(props.result.rule_id);
+      return <actual.RulePaths {...props} />;
+    },
+  };
+});
+
 import { toast } from "sonner";
-import { CleanPanel } from "./CleanPanel";
-import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
+import { ANALYSIS_MAX_AGE_MS, CONFIRM_ARM_MS, CleanPanel } from "./CleanPanel";
+import { clickConfirm } from "@/test/confirm";
+import { I18nProvider, LANGUAGE_KEY, useI18n } from "@/i18n";
 
 const RULES = [
   {
@@ -79,6 +103,7 @@ type CleanStep = {
   label: string;
   files_deleted: number;
   bytes_freed: number;
+  bytes_recycled?: number;
 };
 
 /// Set by the `onScanProgress` mock: lets a test play the events the Rust side
@@ -91,6 +116,9 @@ let cleanUnlisten = vi.fn();
 
 describe("CleanPanel", () => {
   beforeEach(() => {
+    snapshot.reset();
+    api.scanSelection.mockReset().mockImplementation(snapshot.selection);
+    api.scanPaths.mockReset().mockImplementation(snapshot.page);
     emitProgress = () => {};
     unlisten = vi.fn();
     api.onScanProgress.mockReset().mockImplementation((cb: (p: Progress) => void) => {
@@ -105,6 +133,7 @@ describe("CleanPanel", () => {
     });
     api.listRules.mockReset().mockResolvedValue(RULES);
     api.scan.mockReset().mockResolvedValue([]);
+    api.cancelOperation.mockReset().mockResolvedValue(true);
     api.clean.mockReset().mockResolvedValue({ freed_bytes: 0, deleted: 0, skipped: [] });
     api.runningBrowsers.mockReset().mockResolvedValue([]);
     api.quitBrowser.mockReset().mockResolvedValue(9);
@@ -150,7 +179,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByLabelText("Microsoft Edge cache"));
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await waitFor(() =>
-      expect(api.scan).toHaveBeenCalledWith(["windows.temp", "edge.cache"])
+      expect(api.scan).toHaveBeenCalledWith(["windows.temp", "edge.cache"], expect.any(String))
     );
   });
 
@@ -187,6 +216,58 @@ describe("CleanPanel", () => {
     expect(screen.getByRole("button", { name: /^Clean/ })).toHaveTextContent("2 KB");
     // The gauge draws the checked rules only.
     expect(screen.getAllByTestId("gauge-segment")).toHaveLength(1);
+  });
+
+  it("uses unique backend totals for shared files in the hero, gauge and confirmation", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 },
+      { rule_id: "edge.cache", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 },
+    ]);
+    api.scanSelection.mockResolvedValue({ file_count: 1, total_bytes: 1024,
+      by_rule: { "windows.temp": 1024, "edge.cache": 0 } });
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await waitFor(() => expect(screen.getByTestId("total-bytes")).toHaveTextContent("1 KB"));
+    expect(screen.getByRole("img", { name: /Reclaimable/ })).toHaveAccessibleName("Reclaimable 1 KB: Temporary files 1 KB");
+    expect(screen.queryByTestId("unchecked-bytes")).toBeNull();
+    await user.click(screen.getByRole("button", { name: /^Clean/ }));
+    expect(await screen.findByTestId("confirm-clean")).toHaveTextContent("1 KB");
+    expect(screen.getByTestId("confirm-clean")).not.toHaveTextContent("2 KB");
+  });
+
+  it("cannot confirm cleanup before the snapshot totals have been validated", async () => {
+    const user = userEvent.setup();
+    let finish!: (totals: { file_count: number; total_bytes: number; by_rule: Record<string, number> }) => void;
+    const pending = new Promise((resolve) => { finish = resolve; });
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 }]);
+    api.scanSelection.mockReturnValue(pending);
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("result-windows.temp");
+    const cleanButton = screen.getByRole("button", { name: /^Clean/ });
+    expect(cleanButton).toBeDisabled();
+    await user.click(cleanButton);
+    expect(screen.queryByTestId("confirm-clean")).toBeNull();
+    expect(api.clean).not.toHaveBeenCalled();
+    await act(async () => finish({ file_count: 1, total_bytes: 1024, by_rule: { "windows.temp": 1024 } }));
+    expect(cleanButton).toBeEnabled();
+  });
+
+  it("does not load paths until a rule is expanded", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024,
+      paths: ["C:\\sandbox\\one.tmp"], skipped: 0 }]);
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    const toggle = await screen.findByTestId("toggle-paths-windows.temp");
+    expect(api.scanPaths).not.toHaveBeenCalled();
+    await user.click(toggle);
+    await screen.findByTestId("exclude-file-windows.temp-0");
+    expect(api.scanPaths).toHaveBeenCalledExactlyOnceWith(1, "windows.temp", 0);
   });
 
   it("hides the unchecked line when every measured rule is checked", async () => {
@@ -243,9 +324,9 @@ describe("CleanPanel", () => {
     expect(confirmation).toHaveTextContent("2 KB");
     expect(confirmation).not.toHaveTextContent("Microsoft Edge cache");
 
-    await user.click(screen.getByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await waitFor(() =>
-      expect(api.clean).toHaveBeenCalledWith(["windows.temp"], "auto")
+      expect(api.clean).toHaveBeenCalledWith(["windows.temp"], "auto", 1, expect.any(String))
     );
   });
 
@@ -358,7 +439,7 @@ describe("CleanPanel", () => {
       const user = await openPaths();
       await user.click(screen.getByTestId("exclude-file-windows.temp-1"));
 
-      expect(api.addExclusion).toHaveBeenCalledWith("windows.temp", 1, "file");
+      expect(api.addExclusion).toHaveBeenCalledWith("windows.temp", 1, "file", 1, false);
       const sent = api.addExclusion.mock.calls[0];
       expect(sent.some((arg: unknown) => String(arg).includes("C:"))).toBe(false);
     });
@@ -366,86 +447,52 @@ describe("CleanPanel", () => {
     it("passes the folder scope when the folder action is used", async () => {
       const user = await openPaths();
       await user.click(screen.getByTestId("exclude-folder-windows.temp-0"));
-      expect(api.addExclusion).toHaveBeenCalledWith("windows.temp", 0, "folder");
+      expect(api.addExclusion).toHaveBeenCalledWith("windows.temp", 0, "folder", 1, false);
     });
 
-    /// Hiding the row must not renumber the ones after it: the index IS the
-    /// handle the back end resolves to a path, so a shifted index would
-    /// exclude the wrong file on the next click.
-    it("hides the excluded row while keeping the other indices stable", async () => {
-      const user = await openPaths();
-      await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
-
-      await waitFor(() =>
-        expect(screen.queryByTestId("exclude-file-windows.temp-0")).toBeNull(),
-      );
-      expect(
-        screen.queryByText(String.raw`C:\Users\T\AppData\Local\Temp\a.txt`),
-      ).toBeNull();
-
-      // The surviving row kept its original index.
-      expect(screen.getByTestId("exclude-file-windows.temp-1")).toBeInTheDocument();
-      await user.click(screen.getByTestId("exclude-file-windows.temp-1"));
-      expect(api.addExclusion).toHaveBeenLastCalledWith("windows.temp", 1, "file");
-    });
-
-    /// A scan result carries no per-file size, so the byte figure cannot be
-    /// corrected. An "up to" with its reason beats inventing a number.
-    it("drops the file count by one and flags the figures as stale", async () => {
+    it.each(["file", "folder"])("invalidates the complete preview after a %s exclusion and preserves selection", async (scope) => {
       const user = await openPaths();
       expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("2 files");
-
-      await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
-
-      // The accessible count is pluralised: down to 1 remaining file, the
-      // sr-only text reads the English singular rather than always " files".
-      await waitFor(() =>
-        expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("1 file"),
-      );
-      expect(screen.getByTestId("stale-windows.temp")).toHaveTextContent(
-        "Still counts the excluded files: analyze again for the exact size.",
-      );
-      // The byte total is left as measured, and read as the upper bound it is.
-      expect(screen.getByTestId("bytes-windows.temp")).toHaveTextContent("up to 2 KB");
+      await user.click(screen.getByTestId(`exclude-${scope}-windows.temp-0`));
+      await waitFor(() => expect(screen.queryByTestId("result-windows.temp")).toBeNull());
+      expect(screen.queryByTestId("total-bytes")).toBeNull();
+      expect(screen.queryByTestId("exclude-file-windows.temp-1")).toBeNull();
+      expect(screen.getByLabelText("Temporary files")).toBeChecked();
+      expect(screen.getByRole("button", { name: /^Clean/ })).toBeDisabled();
+      expect(api.clean).not.toHaveBeenCalled();
     });
 
-    /// A folder exclusion stores `%VAR%\folder\**`: everything under that
-    /// folder is out. Hiding only the clicked row left its siblings on screen,
-    /// each still offering an Exclude button for a file already excluded.
-    it("hides every row under the folder, not just the one clicked", async () => {
-      const user = userEvent.setup();
-      api.scan.mockResolvedValue([
-        {
-          rule_id: "windows.temp",
-          file_count: 3,
-          total_bytes: 3072,
-          paths: [
-            String.raw`C:\Users\T\AppData\Local\Temp\cache\a.txt`,
-            String.raw`C:\Users\T\AppData\Local\Temp\CACHE\b.txt`,
-            String.raw`C:\Users\T\AppData\Local\Temp\other\c.txt`,
-          ],
-          skipped: 0,
-        },
-      ]);
-      render(<CleanPanel />);
-      await screen.findByLabelText("Temporary files");
-      await user.click(screen.getByRole("button", { name: /Analyze/ }));
-      await user.click(await screen.findByTestId("toggle-paths-windows.temp"));
-      expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("3 files");
+    it("sends the global protection choice with the same snapshot handle", async () => {
+      const user = await openPaths();
+      await user.click(screen.getByRole("checkbox", { name: "Protect across all cleaning rules" }));
+      await user.click(screen.getByTestId("exclude-file-windows.temp-1"));
+      expect(api.addExclusion).toHaveBeenCalledWith("windows.temp", 1, "file", 1, true);
+      await waitFor(() => expect(screen.queryByTestId("total-bytes")).toBeNull());
+    });
 
-      await user.click(screen.getByTestId("exclude-folder-windows.temp-0"));
+    /// The pressed button goes with the analysis: without a target, the focus
+    /// falls back to the top of the page.
+    it("moves the focus to the rule once its path is excluded", async () => {
+      const user = await openPaths();
+      await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
+      await waitFor(() => expect(screen.queryByTestId("result-windows.temp")).toBeNull());
+      await waitFor(() => expect(screen.getByLabelText("Temporary files")).toHaveFocus());
+    });
 
-      // Both rows of that folder go, whatever their casing; the file in the
-      // sibling folder stays, and keeps its own index.
-      await waitFor(() =>
-        expect(screen.queryByTestId("exclude-file-windows.temp-0")).toBeNull(),
-      );
-      expect(screen.queryByTestId("exclude-file-windows.temp-1")).toBeNull();
-      expect(screen.getByTestId("exclude-file-windows.temp-2")).toBeInTheDocument();
-      // The count drops by the two rows actually hidden, and the figures are
-      // flagged stale rather than recomputed.
-      expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("1 file");
-      expect(screen.getByTestId("stale-windows.temp")).toBeInTheDocument();
+    it("gives the pressed button its focus back when the back end refuses", async () => {
+      let refuse!: (reason: string) => void;
+      api.addExclusion.mockImplementation(() => new Promise((_, reject) => { refuse = reject; }));
+      const user = await openPaths();
+      const button = screen.getByTestId("exclude-folder-windows.temp-1");
+      await user.click(button);
+      await waitFor(() => expect(button).toBeDisabled());
+      // A browser moves the focus off a control that becomes disabled (to the
+      // page itself). jsdom keeps it there, so another control stands in.
+      act(() => screen.getByTestId("rule-search").focus());
+      expect(button).not.toHaveFocus();
+      await act(async () => refuse("not under %TEMP%"));
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(button).toHaveFocus();
     });
 
     it("keeps the row when the back end refuses", async () => {
@@ -455,7 +502,6 @@ describe("CleanPanel", () => {
 
       await waitFor(() => expect(api.addExclusion).toHaveBeenCalled());
       expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeInTheDocument();
-      expect(screen.queryByTestId("stale-windows.temp")).toBeNull();
     });
 
     /// Excluding a rule's own root would empty the rule while its checkbox
@@ -475,99 +521,19 @@ describe("CleanPanel", () => {
       expect(screen.getByTestId("exclude-folder-windows.temp-0")).toBeInTheDocument();
     });
 
-    /// A fresh analysis already has the exclusions applied, and the old
-    /// indices point into a list that no longer exists.
-    it("forgets the hidden rows on the next analysis", async () => {
+    it("uses the fresh generation and new index after analyzing again", async () => {
       const user = await openPaths();
       await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
-      await waitFor(() =>
-        expect(screen.queryByTestId("exclude-file-windows.temp-0")).toBeNull(),
-      );
-
-      await user.click(screen.getByRole("button", { name: /Analyze/ }));
-      await waitFor(() => expect(screen.queryByTestId("stale-windows.temp")).toBeNull());
-      expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("2 files");
-    });
-
-    /// Clean re-walks the rule with the exclusion merged in, so the excluded
-    /// file is not part of what it frees. Its size is unknown: every figure
-    /// Clean is announced with says "up to" rather than a total known to be
-    /// too high.
-    it("reads every total as an upper bound once a file is excluded", async () => {
-      const user = await openPaths();
-      expect(screen.getByTestId("total-bytes")).toHaveTextContent(/^2 KB$/);
-      expect(screen.queryByTestId("total-approximate")).toBeNull();
-
-      await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
-
-      await waitFor(() =>
-        expect(screen.getByTestId("total-bytes")).toHaveTextContent("up to 2 KB"),
-      );
-      expect(screen.getByTestId("total-approximate")).toHaveTextContent(
-        "Still counts files excluded since the last Analyze",
-      );
-      // The gauge, the row and the category header agree with the hero.
-      expect(screen.getByRole("img")).toHaveAccessibleName(
-        "Reclaimable up to 2 KB: Temporary files 2 KB",
-      );
-      expect(screen.getByTestId("bytes-windows.temp")).toHaveTextContent("up to 2 KB");
-      expect(
-        screen.getByTestId("toggle-category-System").closest("div"),
-      ).toHaveTextContent("1 rule · up to 2 KB");
-      expect(screen.getByRole("button", { name: /^Clean/ })).toHaveAccessibleName(
-        "Clean up to 2 KB",
-      );
-      await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      expect(await screen.findByTestId("confirm-clean")).toHaveTextContent(
-        "Clean up to 2 KB in Auto mode?",
-      );
-    });
-
-    /// Every listed file excluded is the one case the figure is exact: the
-    /// rule has nothing left to delete, and the hero drops by all of it.
-    it("takes a rule off the totals exactly when all its files are excluded", async () => {
-      const user = userEvent.setup();
-      api.scan.mockResolvedValue([
-        ...TWO_PATHS,
-        { rule_id: "edge.cache", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 },
-      ]);
-      render(<CleanPanel />);
-      await screen.findByLabelText("Temporary files");
+      await waitFor(() => expect(screen.queryByTestId("total-bytes")).toBeNull());
+      api.scan.mockResolvedValue([{ ...TWO_PATHS[0], file_count: 1, total_bytes: 1024,
+        paths: [TWO_PATHS[0].paths[1]] }]);
       await user.click(screen.getByRole("button", { name: /Analyze/ }));
       await user.click(await screen.findByTestId("toggle-paths-windows.temp"));
-      expect(screen.getByTestId("total-bytes")).toHaveTextContent("3 KB");
-
-      // Both files sit in the same folder.
-      await user.click(screen.getByTestId("exclude-folder-windows.temp-0"));
-
-      await waitFor(() => expect(screen.getByTestId("total-bytes")).toHaveTextContent(/^1 KB$/));
-      expect(screen.queryByTestId("total-approximate")).toBeNull();
-      // The gauge under it loses the emptied rule as well.
-      expect(screen.getAllByTestId("gauge-segment")).toHaveLength(1);
-      expect(screen.getByRole("img")).toHaveAccessibleName(
-        "Reclaimable 1 KB: Microsoft Edge cache 1 KB",
+      expect(await screen.findByTestId("exclude-file-windows.temp-0")).toHaveAccessibleName(
+        String.raw`Exclude C:\Users\T\AppData\Local\Temp\b.txt from Temporary files`,
       );
-      expect(screen.getByTestId("bytes-windows.temp")).toHaveTextContent(/^0 B$/);
-      expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("0 files");
-      expect(screen.queryByTestId("stale-windows.temp")).toBeNull();
-      // The category stays open under the pointer that emptied it.
-      expect(screen.getByTestId("toggle-category-System")).toHaveAttribute(
-        "aria-expanded",
-        "true",
-      );
-      expect(screen.getByRole("button", { name: /^Clean/ })).toHaveAccessibleName("Clean 1 KB");
-    });
-
-    it("marks the unchecked line as an upper bound too", async () => {
-      const user = await openPaths();
       await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
-      await waitFor(() => expect(screen.getByTestId("stale-windows.temp")).toBeInTheDocument());
-
-      await user.click(screen.getByLabelText("Temporary files"));
-
-      expect(screen.getByTestId("unchecked-bytes")).toHaveTextContent(
-        "Up to 2 KB more in unchecked rules",
-      );
+      expect(api.addExclusion).toHaveBeenLastCalledWith("windows.temp", 0, "file", 2, false);
     });
 
     /// The confirmation was raised on the old total: once a row goes, it no
@@ -610,14 +576,18 @@ describe("CleanPanel", () => {
           added: "2026-09-12",
         });
       });
-      await user.click(screen.getByTestId("exclude-file-windows.temp-1"));
-      expect(api.addExclusion).toHaveBeenCalledTimes(2);
+      // The exclusion invalidated the preview: the next one needs a fresh
+      // Analyze, which is available again.
+      expect(screen.queryByTestId("exclude-file-windows.temp-1")).toBeNull();
+      expect(screen.getByRole("button", { name: /Analyze/ })).toBeEnabled();
+      expect(api.addExclusion).toHaveBeenCalledTimes(1);
     });
 
     /// During a scan the back end rewrites the list the indices point into:
     /// an Exclude pressed from the keyboard then could name another file.
-    /// The whole list is disabled, not just out of the pointer's reach.
-    it("disables the checkboxes and the Exclude buttons while an analysis runs", async () => {
+    /// The whole list is disabled, not just out of the pointer's reach, and
+    /// the paths of the previous analysis are gone with its results.
+    it("disables the checkboxes and drops the Exclude buttons while an analysis runs", async () => {
       const user = await openPaths();
       let release: (results: unknown[]) => void = () => {};
       api.scan.mockImplementation(
@@ -631,8 +601,8 @@ describe("CleanPanel", () => {
         "aria-disabled",
         "true",
       );
-      expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeDisabled();
-      expect(screen.getByTestId("exclude-folder-windows.temp-1")).toBeDisabled();
+      expect(screen.queryByTestId("exclude-file-windows.temp-0")).toBeNull();
+      expect(screen.queryByTestId("exclude-folder-windows.temp-1")).toBeNull();
       expect(screen.getByTestId("toggle-category-System")).toBeDisabled();
       // Clicking the label text does not toggle the rule either.
       await user.click(screen.getByText("Temporary files"));
@@ -640,8 +610,118 @@ describe("CleanPanel", () => {
 
       await act(async () => release(TWO_PATHS));
       expect(screen.getByTestId("rule-list")).toHaveAttribute("aria-busy", "false");
-      expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeEnabled();
+      // The list stayed open: it reloads the new analysis's paths, enabled.
+      expect(await screen.findByTestId("exclude-file-windows.temp-0")).toBeEnabled();
     });
+
+  });
+
+  it("applies presets without selecting the recycle bin or unavailable rules", async () => {
+    const user = userEvent.setup();
+    api.listRules.mockResolvedValue([
+      ...RULES, RECYCLE_BIN,
+      { id: "optional.cache", category: "System", label: "Optional cache", kind: "files", risk: "low", default_checked: false },
+      { id: "recent", category: "System", label: "Recent items", kind: "files", risk: "medium", default_checked: false },
+      { id: "unavailable", category: "System", label: "Unavailable cache", kind: "files", risk: "low", default_checked: true, unavailable_reason: "missing" },
+    ]);
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByLabelText("Recycle Bin"));
+    await user.click(screen.getByLabelText("Recent items"));
+    await user.click(screen.getByRole("button", { name: "Low-risk files only" }));
+    expect(screen.getByLabelText("Optional cache")).toBeChecked();
+    expect(screen.getByLabelText("Recycle Bin")).not.toBeChecked();
+    expect(screen.getByLabelText("Recent items")).not.toBeChecked();
+    expect(screen.getByLabelText("Unavailable cache")).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Recommended" }));
+    expect(screen.getByLabelText("Temporary files")).toBeChecked();
+    expect(screen.getByLabelText("Optional cache")).not.toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Deselect all" }));
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("0 rules selected");
+  });
+
+  it("selects only the visible category rules and invalidates an old confirmation", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 },
+      { rule_id: "edge.cache", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 },
+    ]);
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: "Analyze" }));
+    await screen.findByTestId("total-bytes");
+    await user.click(screen.getByRole("button", { name: /^Clean/ }));
+    expect(screen.getByTestId("confirm-clean")).toBeInTheDocument();
+    await user.click(screen.getByLabelText("Select visible rules in System"));
+    expect(screen.getByLabelText("Temporary files")).not.toBeChecked();
+    expect(screen.getByLabelText("Microsoft Edge cache")).toBeChecked();
+    expect(screen.queryByTestId("confirm-clean")).toBeNull();
+    await user.selectOptions(screen.getByLabelText("Show rules"), "selected");
+    expect(screen.queryByLabelText("Temporary files")).toBeNull();
+    expect(screen.getByLabelText("Microsoft Edge cache")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(screen.getByLabelText("Temporary files")).toBeInTheDocument();
+  });
+
+  it("keeps the cleanup selection when filtering to rules with reclaimable bytes", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 0, total_bytes: 0, paths: [], skipped: 0 },
+      { rule_id: "edge.cache", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 },
+    ]);
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: "Analyze" }));
+    await screen.findByTestId("total-bytes");
+    await user.selectOptions(screen.getByLabelText("Show rules"), "reclaimable");
+    expect(screen.queryByLabelText("Temporary files")).toBeNull();
+    expect(screen.getByTestId("selection-count")).toHaveTextContent("2 rules selected");
+    expect(screen.getByTestId("total-bytes")).toHaveTextContent("1 KB");
+  });
+
+  it("blocks analysis and cleanup until a pending exclusion has been saved", async () => {
+    const user = userEvent.setup();
+    const onBusyChange = vi.fn();
+    let finish!: (value: unknown) => void;
+    api.scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 1, total_bytes: 2048, paths: ["C:\\Users\\T\\AppData\\Local\\Temp\\a.txt"], skipped: 0 },
+    ]);
+    api.addExclusion.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    render(<CleanPanel onBusyChange={onBusyChange} />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: "Analyze" }));
+    await user.click(await screen.findByTestId("toggle-paths-windows.temp"));
+    await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
+    expect(screen.getByRole("button", { name: "Analyze" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^Clean/ })).toBeDisabled();
+    expect(screen.getByTestId("exclude-folder-windows.temp-0")).toBeDisabled();
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    await act(async () => { finish({ pattern: "%TEMP%\\a.txt" }); });
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByRole("button", { name: "Analyze" })).toBeEnabled();
+    expect(api.clean).not.toHaveBeenCalled();
+  });
+
+  it("disables rule selection and keyboard exclusion actions during cleanup", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: unknown) => void;
+    api.scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 1, total_bytes: 2048, paths: ["C:\\Users\\T\\AppData\\Local\\Temp\\a.txt"], skipped: 0 },
+    ]);
+    api.clean.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: "Analyze" }));
+    await user.click(await screen.findByTestId("toggle-paths-windows.temp"));
+    await user.click(screen.getByRole("button", { name: /^Clean/ }));
+    await clickConfirm(user);
+    expect(screen.getByLabelText("Temporary files")).toHaveAttribute("aria-disabled", "true");
+    const exclude = screen.getByTestId("exclude-file-windows.temp-0");
+    expect(exclude).toBeDisabled();
+    exclude.focus();
+    await user.keyboard("{Enter} ");
+    expect(api.addExclusion).not.toHaveBeenCalled();
+    await act(async () => { finish({ freed_bytes: 2048, deleted: 1, skipped: [] }); });
   });
 
   it("disables the Clean button before any scan", async () => {
@@ -674,16 +754,79 @@ describe("CleanPanel", () => {
 
     await user.selectOptions(screen.getByLabelText("Deletion mode"), "permanent");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
 
     await waitFor(() =>
-      expect(api.clean).toHaveBeenCalledWith(["windows.temp", "edge.cache"], "permanent")
+      expect(api.clean).toHaveBeenCalledWith(["windows.temp", "edge.cache"], "permanent", 1, expect.any(String))
     );
     const report = await screen.findByTestId("clean-report");
     expect(report).toHaveTextContent("2 KB");
     expect(report).toHaveTextContent("2");
     // The code translated, never the raw message.
     expect(report).toHaveTextContent("File in use or locked");
+  });
+
+  it("reports recycled bytes as still on disk, separate from permanent removal", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 3, total_bytes: 5120, paths: [], skipped: 0 }]);
+    api.clean.mockResolvedValue({ freed_bytes: 1024, recycled_bytes: 4096, deleted: 3, skipped: [] });
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("total-bytes");
+    await user.click(screen.getByRole("button", { name: /^Clean/ }));
+    await clickConfirm(user);
+    const report = await screen.findByTestId("clean-report");
+    expect(report).toHaveTextContent("1 KB permanently removed");
+    expect(report).toHaveTextContent("4 KB sent to the Recycle Bin (still on disk)");
+    expect(report).not.toHaveTextContent("5 KB permanently removed");
+    expect(screen.getByTestId("scan-announcement")).toHaveTextContent("5 KB processed, 3 files processed");
+    expect(toast.success).toHaveBeenCalledWith("Cleaned: 5 KB processed");
+  });
+
+  it("says a cleanup had nothing to process instead of congratulating on 0 B", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 }]);
+    api.clean.mockResolvedValue({ freed_bytes: 0, recycled_bytes: 0, deleted: 0, skipped: [] });
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("total-bytes");
+    await user.click(screen.getByRole("button", { name: /^Clean/ }));
+    await clickConfirm(user);
+    await screen.findByTestId("clean-report");
+    expect(toast.success).toHaveBeenCalledWith("Cleanup complete: no file needed processing.");
+    expect(toast.success).not.toHaveBeenCalledWith(expect.stringContaining("0 B"));
+  });
+
+  it("lists a path skipped twice as two rows", async () => {
+    const user = userEvent.setup();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const path = String.raw`C:\Users\T\AppData\Local\Temp\lock.tmp`;
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 }]);
+    api.clean.mockResolvedValue({
+      freed_bytes: 0,
+      deleted: 0,
+      skipped: [
+        { path, reason: "file in use", code: "in-use" },
+        { path, reason: "access denied", code: "access-denied" },
+      ],
+    });
+    try {
+      render(<CleanPanel />);
+      await screen.findByLabelText("Temporary files");
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+      await screen.findByTestId("total-bytes");
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+      await clickConfirm(user);
+      const report = await screen.findByTestId("clean-report");
+      const rows = within(report).getAllByText((_, node) => node?.tagName === "LI" && node.textContent?.startsWith(path) === true);
+      expect(rows.map((row) => row.getAttribute("title"))).toEqual(["file in use", "access denied"]);
+      // React reports colliding keys through console.error.
+      expect(consoleError.mock.calls.flat().join(" ")).not.toMatch(/same key/);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("copies the report as text to the clipboard", async () => {
@@ -710,7 +853,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await screen.findByTestId("clean-report");
 
     await user.click(screen.getByTestId("copy-report"));
@@ -719,7 +862,7 @@ describe("CleanPanel", () => {
     const text = writeText.mock.calls[0][0] as string;
     expect(text).toContain("WinCleaner");
     expect(text).toContain("Temporary files — 2 files measured, 2 KB");
-    expect(text).toContain("Total: 2 files, 2 KB freed");
+    expect(text).toContain("Total: 2 files processed, 2 KB permanently removed");
     expect(text).toContain("File in use or locked");
   });
 
@@ -930,8 +1073,10 @@ describe("CleanPanel", () => {
     }
 
     /// It used to land in the rules-error screen: "Could not load the rules",
-    /// the list gone, and a Retry that threw the results away.
-    it("keeps the list and the previous results under an alert of its own", async () => {
+    /// the list gone, and a Retry that threw the selection away. The previous
+    /// results are dropped when the new Analyze starts (the back end
+    /// invalidates them too), so the alert does not claim to show them.
+    it("keeps the list and the selection under an alert of its own", async () => {
       const user = await analyzed();
       await user.click(screen.getByLabelText("Microsoft Edge cache"));
       api.scan.mockRejectedValue("exclusions.toml is not a valid exclusions file");
@@ -941,13 +1086,13 @@ describe("CleanPanel", () => {
       const alert = await screen.findByTestId("operation-error");
       expect(alert).toHaveAttribute("role", "alert");
       expect(alert).toHaveTextContent("The analysis could not be completed.");
-      expect(alert).toHaveTextContent("still those of the previous analysis");
+      expect(alert).not.toHaveTextContent("still those of the previous analysis");
       expect(alert).toHaveTextContent("exclusions.toml is not a valid exclusions file");
       expect(screen.queryByTestId("rules-error")).toBeNull();
       expect(screen.queryByText("Could not load the rules.")).toBeNull();
-      // The list, the results and the selection are all still there.
-      expect(screen.getByTestId("total-bytes")).toHaveTextContent("2 KB");
-      expect(screen.getByTestId("result-edge.cache")).toHaveTextContent("1 KB");
+      // The list and the selection are still there; the old figures are not.
+      expect(screen.queryByTestId("total-bytes")).toBeNull();
+      expect(screen.queryByTestId("result-edge.cache")).toBeNull();
       expect(screen.getByLabelText("Microsoft Edge cache")).not.toBeChecked();
       expect(screen.getByLabelText("Temporary files")).toBeChecked();
     });
@@ -965,12 +1110,13 @@ describe("CleanPanel", () => {
     });
 
     /// The front end cannot tell how far a failed clean got: it says files
-    /// may already be gone, and the results stay until the user re-analyzes.
+    /// may already be gone, and drops the results so the next Clean needs a
+    /// new Analyze.
     it("warns that files may already be gone when a clean fails", async () => {
       const user = await analyzed();
       api.clean.mockRejectedValue("the cleanup task panicked");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
 
       const alert = await screen.findByTestId("operation-error");
       expect(alert).toHaveTextContent(
@@ -979,13 +1125,15 @@ describe("CleanPanel", () => {
       expect(alert).toHaveTextContent("the cleanup task panicked");
       expect(screen.queryByTestId("rules-error")).toBeNull();
       expect(screen.queryByTestId("clean-report")).toBeNull();
-      expect(screen.getByTestId("total-bytes")).toHaveTextContent("3 KB");
+      expect(screen.queryByTestId("total-bytes")).toBeNull();
       expect(screen.getByLabelText("Temporary files")).toBeChecked();
 
-      // A new Clean starts afresh.
+      // A new Analyze, then a new Clean, starts afresh.
       api.clean.mockResolvedValue({ freed_bytes: 3072, deleted: 3, skipped: [] });
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+      await screen.findByTestId("total-bytes");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
       await screen.findByTestId("clean-report");
       expect(screen.queryByTestId("operation-error")).toBeNull();
     });
@@ -996,7 +1144,7 @@ describe("CleanPanel", () => {
       const user = await analyzed();
       api.clean.mockRejectedValue("operation-in-progress");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
 
       const alert = await screen.findByTestId("operation-error");
       expect(alert).toHaveTextContent("The cleanup did not start");
@@ -1084,7 +1232,7 @@ describe("CleanPanel", () => {
         "windows.temp",
         "edge.cache",
         "windows.recycle-bin",
-      ])
+      ], expect.any(String))
     );
   });
 
@@ -1096,6 +1244,35 @@ describe("CleanPanel", () => {
     expect(screen.queryByTestId("recycle-order-note")).toBeNull();
     await user.click(screen.getByLabelText("Recycle Bin"));
     expect(screen.getByTestId("recycle-order-note")).toHaveTextContent(/emptied first/);
+  });
+
+  /// The badges and notes of a row are read with its checkbox, not left for
+  /// the eye alone.
+  it("describes each rule checkbox with the notes of its row", async () => {
+    api.listRules.mockResolvedValue([
+      ...RULES,
+      RECYCLE_BIN,
+      { id: "app.cache", category: "Applications", label: "App cache", risk: "medium", kind: "files", default_checked: false, note: "Closes the app's session." },
+      { id: "gone.cache", category: "Browsers", label: "Gone cache", risk: "low", kind: "files", default_checked: false, unavailable_reason: "%GONE% is not set" },
+    ]);
+    const user = userEvent.setup();
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByTestId("toggle-category-Applications"));
+
+    expect(screen.getByLabelText("Recycle Bin")).toHaveAccessibleDescription(
+      /^all volumes Empties the recycle bin of every volume/,
+    );
+    expect(screen.getByLabelText("App cache")).toHaveAccessibleDescription(
+      "medium risk Closes the app's session.",
+    );
+    expect(screen.getByLabelText("Gone cache")).toHaveAccessibleDescription(
+      "Unavailable on this machine: %GONE% is not set",
+    );
+    expect(screen.getByLabelText("Temporary files")).toHaveAccessibleDescription(
+      "Close any running installers before cleaning.",
+    );
+    expect(screen.getByLabelText("Microsoft Edge cache")).not.toHaveAttribute("aria-describedby");
   });
 
   it("greys out an unavailable rule and shows the reason", async () => {
@@ -1118,7 +1295,7 @@ describe("CleanPanel", () => {
 
     // It is never sent to the back end, even by clicking the row.
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
-    await waitFor(() => expect(api.scan).toHaveBeenCalledWith(["edge.cache"]));
+    await waitFor(() => expect(api.scan).toHaveBeenCalledWith(["edge.cache"], expect.any(String)));
   });
 
   it("asks for confirmation before cleaning", async () => {
@@ -1139,8 +1316,126 @@ describe("CleanPanel", () => {
     expect(confirmation).toHaveTextContent(/Auto/);
     expect(confirmation).toHaveTextContent(/Temporary files/);
 
-    await user.click(screen.getByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await waitFor(() => expect(api.clean).toHaveBeenCalled());
+  });
+
+  /// Clean and Confirm take the same slot in the footer: a double-click on
+  /// Clean used to confirm a cleanup nobody had read.
+  it("does not let a double-click on Clean confirm the cleanup", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 2, total_bytes: 2048, paths: [], skipped: 0 },
+    ]);
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("total-bytes");
+
+    // A double-click as a browser dispatches it: the first click swaps the
+    // footer, the second lands on what is now under the pointer.
+    fireEvent.click(screen.getByRole("button", { name: /^Clean/ }), { detail: 1 });
+    const confirm = await screen.findByRole("button", { name: /Confirm cleanup/ });
+    fireEvent.click(confirm, { detail: 2 });
+    // A second click the system counted as a new one, still within the delay.
+    fireEvent.click(confirm, { detail: 1 });
+    await act(async () => {});
+    expect(api.clean).not.toHaveBeenCalled();
+    expect(screen.getByTestId("confirm-clean")).toBeInTheDocument();
+
+    // Read, then confirmed with a single click.
+    await clickConfirm(user);
+    await waitFor(() => expect(api.clean).toHaveBeenCalledTimes(1));
+  });
+
+  describe("the age of the analysis", () => {
+    /// Only `Date` is faked: rendering and `userEvent` keep their real timers,
+    /// and the clock moves only when a test says so.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      api.scan.mockResolvedValue([
+        { rule_id: "windows.temp", file_count: 2, total_bytes: 2048, paths: [], skipped: 0 },
+      ]);
+    });
+
+    async function analyze() {
+      const user = userEvent.setup();
+      await screen.findByLabelText("Temporary files");
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+      await screen.findByTestId("total-bytes");
+      return user;
+    }
+
+    it("is stated by the confirmation, and Confirm cleans under an hour", async () => {
+      render(<CleanPanel />);
+      const user = await analyze();
+      vi.advanceTimersByTime(12 * 60_000);
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+
+      const confirmation = await screen.findByTestId("confirm-clean");
+      expect(screen.getByTestId("confirm-age")).toHaveTextContent("Analyzed 12 minutes ago.");
+      expect(confirmation).toHaveAccessibleDescription(/Analyzed 12 minutes ago\./);
+      await clickConfirm(user);
+      await waitFor(() => expect(api.clean).toHaveBeenCalledTimes(1));
+    });
+
+    it("agrees with its count in French", async () => {
+      window.localStorage.setItem(LANGUAGE_KEY, "fr");
+      try {
+        render(
+          <I18nProvider>
+            <CleanPanel />
+          </I18nProvider>,
+        );
+        const user = userEvent.setup();
+        await screen.findByLabelText("Fichiers temporaires");
+        await user.click(screen.getByRole("button", { name: /Analyser/ }));
+        await screen.findByTestId("total-bytes");
+        vi.advanceTimersByTime(60_000);
+        await user.click(screen.getByRole("button", { name: /^Nettoyer/ }));
+        expect(await screen.findByTestId("confirm-age")).toHaveTextContent(
+          "Analyse effectuée il y a 1 minute.",
+        );
+      } finally {
+        window.localStorage.removeItem(LANGUAGE_KEY);
+      }
+    });
+
+    it("past an hour, makes Clean ask for a new analysis and clean nothing", async () => {
+      render(<CleanPanel />);
+      const user = await analyze();
+      vi.advanceTimersByTime(ANALYSIS_MAX_AGE_MS);
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+
+      expect(screen.queryByTestId("confirm-clean")).toBeNull();
+      const notice = await screen.findByTestId("stale-analysis");
+      expect(notice).toHaveTextContent("more than an hour old");
+      expect(notice).toHaveFocus();
+      expect(api.clean).not.toHaveBeenCalled();
+
+      // The notice offers the new analysis itself.
+      const analyzeButtons = screen.getAllByRole("button", { name: "Analyze" });
+      await user.click(analyzeButtons[analyzeButtons.length - 1]);
+      await waitFor(() => expect(api.scan).toHaveBeenCalledTimes(2));
+      await screen.findByTestId("total-bytes");
+      expect(screen.queryByTestId("stale-analysis")).toBeNull();
+      expect(api.clean).not.toHaveBeenCalled();
+    });
+
+    it("refuses Confirm when the hour passes while the confirmation is open", async () => {
+      render(<CleanPanel />);
+      const user = await analyze();
+      vi.advanceTimersByTime(ANALYSIS_MAX_AGE_MS - 60_000);
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+      expect(await screen.findByTestId("confirm-age")).toHaveTextContent("Analyzed 59 minutes ago.");
+
+      vi.advanceTimersByTime(60_000);
+      await clickConfirm(user);
+
+      expect(api.clean).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("confirm-clean")).toBeNull();
+      expect(await screen.findByTestId("stale-analysis")).toHaveFocus();
+    });
   });
 
   it("cancelling the confirmation cleans nothing", async () => {
@@ -1346,7 +1641,7 @@ describe("CleanPanel", () => {
 
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await waitFor(() =>
-      expect(api.scan).toHaveBeenCalledWith(["windows.temp", "edge.cache"])
+      expect(api.scan).toHaveBeenCalledWith(["windows.temp", "edge.cache"], expect.any(String))
     );
   });
 
@@ -1376,7 +1671,7 @@ describe("CleanPanel", () => {
         "windows.temp",
         "edge.cache",
         "winapp2.7-zip",
-      ])
+      ], expect.any(String))
     );
   });
 
@@ -1410,7 +1705,7 @@ describe("CleanPanel", () => {
 
     await user.click(sortBox());
     // Browsers (4 KB) now comes before System (1 KB).
-    const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
+    const headings = within(screen.getByTestId("rule-list")).getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
     expect(headings).toEqual(["Browsers", "System"]);
     expect(window.localStorage.getItem("wincleaner.sortBySize")).toBe("1");
 
@@ -1451,7 +1746,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
 
-    const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
+    const headings = within(screen.getByTestId("rule-list")).getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
     expect(headings).toEqual(["System", "Browsers"]);
   });
 
@@ -1512,6 +1807,9 @@ describe("CleanPanel", () => {
     await screen.findByLabelText("Temporary files");
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await waitFor(() => expect(api.onScanProgress).toHaveBeenCalled());
+    // Before the first event the total is unknown: no value to read out.
+    const bar = screen.getByRole("progressbar", { name: "Analyzing…" });
+    expect(bar).not.toHaveAttribute("aria-valuenow");
 
     act(() =>
       emitProgress({ done: 1, total: 4, rule_id: "windows.temp", label: "Temporary files", total_bytes: 1024 })
@@ -1520,6 +1818,9 @@ describe("CleanPanel", () => {
       "Analyzing 1 / 4 · Temporary files"
     );
     expect(screen.getByTestId("scan-progress-bar")).toHaveStyle({ width: "25%" });
+    expect(bar).toHaveAttribute("aria-valuemin", "0");
+    expect(bar).toHaveAttribute("aria-valuemax", "100");
+    expect(bar).toHaveAttribute("aria-valuenow", "25");
     expect(screen.getByTestId("scan-progress-bytes")).toHaveTextContent("1 KB");
 
     act(() =>
@@ -1541,7 +1842,7 @@ describe("CleanPanel", () => {
       { rule_id: "windows.temp", file_count: 1, total_bytes: 4096, paths: [], skipped: 0 },
     ]);
     await waitFor(() => expect(screen.queryByTestId("scan-progress")).toBeNull());
-    expect(screen.getByTestId("total-bytes")).toHaveTextContent("4 KB");
+    await waitFor(() => expect(screen.getByTestId("total-bytes")).toHaveTextContent("4 KB"));
   });
 
   /// The counter used to name the rule that had just *finished*: with a full
@@ -1664,7 +1965,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
 
     const report = await screen.findByTestId("clean-report");
     expect(report).toHaveAttribute("role", "status");
@@ -1684,7 +1985,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await waitFor(() => expect(api.onCleanProgress).toHaveBeenCalled());
   }
 
@@ -1709,8 +2010,9 @@ describe("CleanPanel", () => {
       "Cleaning 1 / 4 · Recycle Bin"
     );
     expect(screen.getByTestId("clean-progress-bar")).toHaveStyle({ width: "25%" });
+    expect(screen.getByRole("progressbar", { name: "Cleaning…" })).toHaveAttribute("aria-valuenow", "25");
     expect(screen.getByTestId("clean-progress-bytes")).toHaveTextContent("1 KB");
-    expect(screen.getByTestId("clean-progress-files")).toHaveTextContent("500 files deleted");
+    expect(screen.getByTestId("clean-progress-files")).toHaveTextContent("500 files processed");
 
     act(() =>
       emitClean({
@@ -1727,10 +2029,51 @@ describe("CleanPanel", () => {
     );
     expect(screen.getByTestId("clean-progress-bar")).toHaveStyle({ width: "75%" });
     expect(screen.getByTestId("clean-progress-bytes")).toHaveTextContent("3 KB");
-    expect(screen.getByTestId("clean-progress-files")).toHaveTextContent("1,200 files deleted");
+    expect(screen.getByTestId("clean-progress-files")).toHaveTextContent("1,200 files processed");
 
     // The action bar keeps its disabled button while all this happens.
     expect(screen.getByRole("button", { name: /Cleaning/ })).toBeDisabled();
+  });
+
+  it("keeps progress below completion while the only rule is recycling files", async () => {
+    await startPendingClean();
+    act(() => emitClean({ done_rules: 0, total_rules: 1, rule_id: "windows.temp", label: "Temporary files",
+      files_deleted: 500, bytes_freed: 0, bytes_recycled: 1024 }));
+    expect(screen.getByTestId("clean-progress-bar")).toHaveStyle({ width: "0%" });
+    expect(screen.getByTestId("clean-progress-bytes")).toHaveTextContent("1 KB");
+    expect(screen.getByTestId("clean-progress-files")).toHaveTextContent("500 files processed");
+    expect(screen.getByRole("button", { name: /Cleaning/ })).toBeDisabled();
+    expect(screen.queryByTestId("clean-report")).toBeNull();
+  });
+
+  /// A progress event repaints the panel several times a second; the rule
+  /// rows, and the up to 100 paths of an open list, have nothing new to show.
+  it("does not repaint an open path list on every progress event", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024,
+      paths: ["C:\\sandbox\\one.tmp"], skipped: 0 }]);
+    api.clean.mockImplementation(() => new Promise(() => {}));
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await user.click(await screen.findByTestId("toggle-paths-windows.temp"));
+    await screen.findByTestId("exclude-file-windows.temp-0");
+    await user.click(screen.getByRole("button", { name: /^Clean/ }));
+    await clickConfirm(user);
+    await waitFor(() => expect(api.onCleanProgress).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeDisabled());
+
+    pathListRenders.mockClear();
+    for (const done of [1, 2, 3]) {
+      act(() =>
+        emitClean({ done_rules: done, total_rules: 4, rule_id: "edge.cache", label: "Microsoft Edge cache",
+          files_deleted: done * 100, bytes_freed: done * 1024 })
+      );
+    }
+
+    expect(screen.getByTestId("clean-progress")).toHaveTextContent("Cleaning 3 / 4");
+    expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeInTheDocument();
+    expect(pathListRenders).not.toHaveBeenCalled();
   });
 
   /// `done_rules % 10` never fires below ten rules, and a rule reporting every
@@ -1749,17 +2092,17 @@ describe("CleanPanel", () => {
       act(() =>
         emitClean({ done_rules: 1, total_rules: 25, rule_id: "a", label: "A", files_deleted: 500, bytes_freed: 1024 })
       );
-      expect(live).toHaveTextContent("Cleaning: 1 of 25 rules, 1 KB freed so far");
+      expect(live).toHaveTextContent("Cleaning: 1 of 25 rules, 1 KB processed so far");
       act(() => {
         vi.advanceTimersByTime(400);
         emitClean({ done_rules: 1, total_rules: 25, rule_id: "a", label: "A", files_deleted: 1000, bytes_freed: 2048 });
       });
-      expect(live).toHaveTextContent("Cleaning: 1 of 25 rules, 1 KB freed so far");
+      expect(live).toHaveTextContent("Cleaning: 1 of 25 rules, 1 KB processed so far");
       act(() => {
         vi.advanceTimersByTime(400);
         emitClean({ done_rules: 1, total_rules: 25, rule_id: "a", label: "A", files_deleted: 1500, bytes_freed: 3072 });
       });
-      expect(live).toHaveTextContent("Cleaning: 1 of 25 rules, 1 KB freed so far");
+      expect(live).toHaveTextContent("Cleaning: 1 of 25 rules, 1 KB processed so far");
 
       // Five seconds after the last announcement, the next event is spoken —
       // even though it is still the very same rule.
@@ -1767,16 +2110,71 @@ describe("CleanPanel", () => {
         vi.advanceTimersByTime(4200);
         emitClean({ done_rules: 1, total_rules: 25, rule_id: "a", label: "A", files_deleted: 2000, bytes_freed: 4096 });
       });
-      expect(live).toHaveTextContent("Cleaning: 1 of 25 rules, 4 KB freed so far");
+      expect(live).toHaveTextContent("Cleaning: 1 of 25 rules, 4 KB processed so far");
 
       // The final event is always announced, throttle or not.
       act(() =>
         emitClean({ done_rules: 25, total_rules: 25, rule_id: "z", label: "Z", files_deleted: 3000, bytes_freed: 5120 })
       );
-      expect(live).toHaveTextContent("Cleaning: 25 of 25 rules, 5 KB freed so far");
+      expect(live).toHaveTextContent("Cleaning: 25 of 25 rules, 5 KB processed so far");
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("cancels the active scan by its operation id and requires a fresh analysis", async () => {
+    const user = userEvent.setup();
+    let rejectScan!: (reason: string) => void;
+    api.scan.mockResolvedValueOnce([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 }])
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectScan = reject; }))
+      .mockResolvedValueOnce([]);
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await waitFor(() => expect(screen.getByTestId("total-bytes")).toHaveTextContent("1 KB"));
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await user.click(await screen.findByRole("button", { name: "Cancel operation" }));
+    const operationId = api.scan.mock.calls[1][1];
+    expect(operationId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(api.cancelOperation).toHaveBeenCalledExactlyOnceWith(operationId);
+    expect(screen.getByRole("button", { name: "Stopping after the current operation…" })).toBeDisabled();
+    await act(async () => rejectScan("operation-cancelled"));
+    expect(screen.getByTestId("scan-announcement")).toHaveTextContent("Analysis cancelled. Analyze again before cleaning.");
+    expect(screen.queryByTestId("total-bytes")).toBeNull();
+    expect(screen.getByRole("button", { name: /^Clean/ })).toBeDisabled();
+    expect(api.clean).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    expect(api.scan.mock.calls[2][1]).not.toBe(operationId);
+    expect(api.cancelOperation).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves the partial report after cancelling cleanup without announcing success", async () => {
+    const user = userEvent.setup();
+    let finishClean!: (report: { freed_bytes: number; recycled_bytes: number; deleted: number; skipped: []; cancelled: boolean }) => void;
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1000, total_bytes: 8192, paths: [], skipped: 0 }]);
+    api.clean.mockImplementation(() => new Promise((resolve) => { finishClean = resolve; }));
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("total-bytes");
+    await user.click(screen.getByRole("button", { name: /^Clean/ }));
+    await clickConfirm(user);
+    await user.click(await screen.findByRole("button", { name: "Cancel operation" }));
+    const operationId = api.clean.mock.calls[0][3];
+    expect(operationId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(operationId).not.toBe(api.scan.mock.calls[0][1]);
+    expect(api.cancelOperation).toHaveBeenCalledExactlyOnceWith(operationId);
+    expect(screen.getByRole("button", { name: /Cleaning/ })).toBeDisabled();
+    await act(async () => finishClean({ freed_bytes: 1024, recycled_bytes: 4096, deleted: 500, skipped: [], cancelled: true }));
+    const report = await screen.findByTestId("clean-report");
+    expect(report).toHaveTextContent("Cleanup cancelled. The report shows the files already processed.");
+    expect(report).toHaveTextContent("1 KB permanently removed");
+    expect(report).toHaveTextContent("4 KB sent to the Recycle Bin");
+    expect(report).toHaveTextContent("500 files processed");
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("total-bytes")).toBeNull();
+    expect(screen.getByRole("button", { name: /^Clean/ })).toBeDisabled();
   });
 
   /// An event arriving outside a clean (a previous run finishing late) must not
@@ -1798,6 +2196,9 @@ describe("CleanPanel", () => {
     );
     expect(screen.queryByTestId("clean-progress")).toBeNull();
     expect(screen.queryByTestId("clean-progress-bytes")).toBeNull();
+    // The nodes above only render while a clean runs: the live region is what
+    // the guard actually keeps quiet.
+    expect(screen.getByTestId("scan-announcement")).toBeEmptyDOMElement();
   });
 
   it("raises the rule loading error as an alert", async () => {
@@ -1817,6 +2218,36 @@ describe("CleanPanel", () => {
       emitProgress({ done: 1, total: 4, rule_id: "windows.temp", label: "Temporary files", total_bytes: 1024 })
     );
     expect(screen.queryByTestId("scan-progress")).toBeNull();
+    // `scan-progress` only renders while a scan runs: the live region is what
+    // the guard actually keeps quiet.
+    expect(screen.getByTestId("scan-announcement")).toBeEmptyDOMElement();
+  });
+
+  /// The listeners are subscribed once; a language picked during a long walk
+  /// must reach what they announce.
+  it("announces progress in the language picked while the walk runs", async () => {
+    const user = userEvent.setup();
+    api.scan.mockImplementation(() => new Promise(() => {}));
+    api.clean.mockImplementation(() => new Promise(() => {}));
+    function SwitchToFrench() {
+      const { setPreference } = useI18n();
+      return <button onClick={() => setPreference("fr")}>fr</button>;
+    }
+    render(
+      <I18nProvider>
+        <SwitchToFrench />
+        <CleanPanel />
+      </I18nProvider>,
+    );
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await waitFor(() => expect(api.onScanProgress).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: "fr" }));
+
+    act(() =>
+      emitProgress({ done: 1, total: 4, rule_id: "windows.temp", label: "Temporary files", total_bytes: 1536 })
+    );
+    expect(screen.getByTestId("scan-announcement")).toHaveTextContent("Analyse : 1 sur 4 règles, 1,5 Ko jusqu’ici");
   });
 
   it("stops listening for progress when it unmounts", async () => {
@@ -1913,7 +2344,7 @@ describe("CleanPanel", () => {
       await user.click(screen.getByRole("button", { name: /Analyze/ }));
       await screen.findByTestId("total-bytes");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
     }
 
     it("is not asked for outside the sandbox", async () => {
@@ -1923,7 +2354,7 @@ describe("CleanPanel", () => {
       await user.click(screen.getByRole("button", { name: /Analyze/ }));
       await screen.findByTestId("total-bytes");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
       await screen.findByTestId("clean-report");
       expect(api.sandboxVerify).not.toHaveBeenCalled();
       expect(screen.queryByTestId("sandbox-verdict")).toBeNull();
@@ -2051,6 +2482,41 @@ describe("CleanPanel", () => {
       expect(screen.getByTestId("scan-progress")).toHaveTextContent("Fichiers temporaires");
 
       release([]);
+    });
+
+    /// French keeps the singular for 0 and 1: "1 ignorés" and "1 fichiers"
+    /// were what the plain strings printed.
+    it("agrees the skipped and processed counts with their nouns", async () => {
+      const user = userEvent.setup();
+      api.scan.mockResolvedValue([
+        { rule_id: "windows.temp", file_count: 3, total_bytes: 3072, paths: [], skipped: 1 },
+      ]);
+      api.clean.mockImplementation(() => new Promise(() => {}));
+      window.localStorage.setItem(LANGUAGE_KEY, "fr");
+      render(
+        <I18nProvider>
+          <CleanPanel />
+        </I18nProvider>,
+      );
+      await screen.findByText("Fichiers temporaires");
+      await user.click(screen.getByRole("button", { name: /Analyser/ }));
+      expect(await screen.findByTestId("result-windows.temp")).toHaveTextContent("1 ignoré");
+      expect(screen.getByTestId("result-windows.temp")).not.toHaveTextContent("1 ignorés");
+
+      await user.click(screen.getByRole("button", { name: /^Nettoyer/ }));
+      const confirm = await screen.findByRole("button", { name: /Confirmer/ });
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + CONFIRM_ARM_MS);
+      try {
+        await user.click(confirm);
+      } finally {
+        now.mockRestore();
+      }
+      await waitFor(() => expect(api.onCleanProgress).toHaveBeenCalled());
+      act(() =>
+        emitClean({ done_rules: 0, total_rules: 1, rule_id: "windows.temp", label: "Temporary files",
+          files_deleted: 1, bytes_freed: 1024 })
+      );
+      expect(screen.getByTestId("clean-progress-files")).toHaveTextContent("1 fichier traité");
     });
   });
 });

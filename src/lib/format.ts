@@ -35,6 +35,12 @@ export function formatBytes(bytes: number, locale = "en-US"): string {
     value /= 1024;
     unit += 1;
   }
+  // 1023.96 KB rounds to one decimal as "1024 KB": what is shown must stay
+  // under 1024, so a value that rounds up to it moves to the next unit.
+  if (unit > 0 && unit < units.length - 1 && Math.round(value * 10) / 10 >= 1024) {
+    value /= 1024;
+    unit += 1;
+  }
   const digits = unit === 0 ? 0 : 1;
   return `${numberFormat(locale, digits, false).format(value)} ${units[unit]}`;
 }

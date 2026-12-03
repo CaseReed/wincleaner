@@ -3,10 +3,20 @@
 # human change (tests, clippy, safety harness, Tauri build) before it can merge.
 version: 2
 updates:
+  # Tauri's npm packages and crates must stay on the same minor version: the
+  # CLI refuses to build when `@tauri-apps/api` and the `tauri` crate disagree,
+  # and the npm and cargo groups below land as separate pull requests. Patch
+  # updates keep the minor and still come through; a minor or major bump is
+  # made by hand, all four at once (docs/releasing.md, "Updating Tauri").
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      - dependency-name: "@tauri-apps/api"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "@tauri-apps/cli"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       npm:
         patterns: ["*"]
@@ -16,6 +26,11 @@ updates:
     directory: /src-tauri
     schedule:
       interval: monthly
+    ignore:
+      - dependency-name: "tauri"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "tauri-build"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       cargo:
         patterns: ["*"]

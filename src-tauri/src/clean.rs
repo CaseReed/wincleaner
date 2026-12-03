@@ -1,13 +1,14 @@
+use crate::cancellation::Cancellation;
 use crate::rules::{
-    canonical_profile_with, system_env, EnvLookup, Risk, Rule, RuleError, RuleKind,
+    canonical_profile_with, meets_min_age, system_env, EnvLookup, Risk, Rule, RuleError, RuleKind,
 };
 use crate::scan::{
-    build_set, confined_root, has_reparse_ancestor, is_reparse_point, query_recycle_bin,
-    scan_rule_with_api, to_slash, walk_roots, Containment, RecycleQuery,
+    build_set, has_reparse_ancestor, is_reparse_point, query_recycle_bin, reopens_as_itself,
+    scan_rule_cancellable, to_slash, walk_roots_cancellable, RecycleQuery,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -48,22 +49,48 @@ pub const SKIP_OTHER: &str = "other";
 /// Classifies a raw failure message into one of the four codes.
 ///
 /// Matching on the text is deliberate: the two sources are `std::io::Error`,
-/// whose `Display` ends in `(os error N)`, and the `trash` crate, which hands
-/// back a formatted `Debug` with no error number at all. One classifier over
-/// the string covers both without a second path that only one of them takes.
+/// whose `Display` ends in `(os error N)`, and the `trash` crate, whose
+/// `Display` wraps a `Debug` of its own error. From trash 5.4.0 a refused
+/// item reads `Os { code: …, description: "windows error: <path>: <reason>
+/// (0x80270027)" }`: the HRESULT is the last `(0x…)` in the text, either a
+/// copy engine code (`sherrors.h`, facility 0x27) or a Win32 error wrapped
+/// as `0x8007xxxx`. A batch cancelled as a whole still reads `Unknown {
+/// description: "Some operations were aborted" }`. One classifier over the
+/// string covers every source without a second path only one of them takes.
 pub fn skip_code(reason: &str) -> &'static str {
     if let Some(os) = os_error_number(reason) {
-        return match os {
-            32 | 33 => SKIP_IN_USE,
-            5 | 1920 => SKIP_ACCESS_DENIED,
-            2 | 3 => SKIP_NOT_FOUND,
-            _ => SKIP_OTHER,
-        };
+        return win32_skip_code(os);
     }
-    if reason.contains("operations were aborted") || reason.contains("being used by another") {
+    if let Some(hresult) = hresult_number(reason) {
+        match hresult {
+            // COPYENGINE_E_SHARING_VIOLATION_SRC / _DEST
+            0x8027_0027 | 0x8027_0028 => return SKIP_IN_USE,
+            // COPYENGINE_E_REQUIRES_ELEVATION, _ACCESS_DENIED_SRC / _DEST,
+            // _ACCESSDENIED_READONLY
+            0x8027_0002 | 0x8027_0021 | 0x8027_0022 | 0x8027_003F => return SKIP_ACCESS_DENIED,
+            // COPYENGINE_E_PATH_NOT_FOUND_SRC / _DEST
+            0x8027_0023 | 0x8027_0024 => return SKIP_NOT_FOUND,
+            // HRESULT_FROM_WIN32: the low word is the Win32 error.
+            h if h >> 16 == 0x8007 => return win32_skip_code((h & 0xFFFF) as i32),
+            _ => {}
+        }
+    }
+    if reason.contains("operations were aborted")
+        || reason.contains("being used by another")
+        || reason.contains("in use by another process")
+    {
         return SKIP_IN_USE;
     }
     SKIP_OTHER
+}
+
+fn win32_skip_code(error: i32) -> &'static str {
+    match error {
+        32 | 33 => SKIP_IN_USE,
+        5 | 1920 => SKIP_ACCESS_DENIED,
+        2 | 3 => SKIP_NOT_FOUND,
+        _ => SKIP_OTHER,
+    }
 }
 
 /// The `N` of a trailing `(os error N)`, when there is one.
@@ -72,6 +99,19 @@ fn os_error_number(reason: &str) -> Option<i32> {
     let rest = &reason[start..];
     let end = rest.find(')')?;
     rest[..end].trim().parse().ok()
+}
+
+/// The value of the last `(0x…)` holding exactly eight hex digits: the
+/// HRESULT the `trash` crate puts after its reason. `windows-result` prints
+/// it upper case (`0x80070020`), the crate's own items lower case.
+fn hresult_number(reason: &str) -> Option<u32> {
+    reason.rmatch_indices("(0x").find_map(|(at, _)| {
+        let digits = reason.get(at + 3..at + 11)?;
+        if reason.get(at + 11..at + 12) != Some(")") {
+            return None;
+        }
+        u32::from_str_radix(digits, 16).ok()
+    })
 }
 
 impl SkippedItem {
@@ -91,16 +131,26 @@ impl SkippedItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CleanReport {
+    /// Logical size permanently removed, not a measurement of free disk space.
     pub freed_bytes: u64,
+    /// Logical size moved to the Recycle Bin, still occupying the volume.
+    #[serde(default)]
+    pub recycled_bytes: u64,
+    /// Files removed from their original location, in either mode.
     pub deleted: u64,
     pub skipped: Vec<SkippedItem>,
+    /// Completed actions remain committed when the user stops a cleanup.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 impl CleanReport {
     pub fn merge(&mut self, other: CleanReport) {
         self.freed_bytes += other.freed_bytes;
+        self.recycled_bytes += other.recycled_bytes;
         self.deleted += other.deleted;
         self.skipped.extend(other.skipped);
+        self.cancelled |= other.cancelled;
     }
 }
 
@@ -130,7 +180,7 @@ pub type TrashDelete<'a> = &'a dyn Fn(&[PathBuf]) -> Result<(), String>;
 pub const TRASH_BATCH: usize = 500;
 
 /// Called after each deletion step with the running counts of the rule being
-/// cleaned: `(deleted, freed_bytes)`. A step is one file in `Permanent` mode,
+/// cleaned: `(processed_files, processed_bytes)`. A step is one file in `Permanent` mode,
 /// one batch in `Trash` mode. Injected, like `TrashDelete`, so the sequence the
 /// front end draws is asserted without a Tauri application — the caller decides
 /// how often that becomes an event (`commands.rs::PROGRESS_EVERY`).
@@ -154,26 +204,80 @@ type Approved = (PathBuf, u64, String);
 /// lot: without the retry, one locked file would cost the other 499 their place
 /// in `deleted` and name none of them in `skipped`. The fallback pays a batch's
 /// worth of calls only on the batch that failed.
-fn send_to_trash(batch: &[Approved], trash: TrashDelete, report: &mut CleanReport) {
+///
+/// Every file credited is also added to `deleted_paths`, under its scanned
+/// path: the emptied-directory sweep only tries the folders those files left.
+fn send_to_trash(
+    batch: &[Approved],
+    trash: TrashDelete,
+    report: &mut CleanReport,
+    deleted_paths: &mut Vec<String>,
+    profile_canon: &Path,
+    min_age_hours: u32,
+    cancellation: &Cancellation,
+) {
+    if cancellation.is_cancelled() {
+        report.cancelled = true;
+        return;
+    }
     let paths: Vec<PathBuf> = batch.iter().map(|(real, _, _)| real.clone()).collect();
     if trash(&paths).is_ok() {
         report.deleted += batch.len() as u64;
-        report.freed_bytes += batch.iter().map(|(_, size, _)| size).sum::<u64>();
+        report.recycled_bytes += batch.iter().map(|(_, size, _)| size).sum::<u64>();
+        deleted_paths.extend(batch.iter().map(|(_, _, scanned)| scanned.clone()));
+        report.cancelled |= cancellation.is_cancelled();
         return;
     }
     for (real, size, scanned) in batch {
-        let reason = match trash(std::slice::from_ref(real)) {
+        report.cancelled |= cancellation.is_cancelled();
+        // A failed shell operation may already have moved this file. Only an
+        // explicit NotFound proves its name disappeared: access failures must
+        // not be mistaken for successful moves, including after cancellation.
+        match std::fs::symlink_metadata(real) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                report.deleted += 1;
+                report.recycled_bytes += size;
+                deleted_paths.push(scanned.clone());
+                continue;
+            }
+            Err(error) => {
+                report
+                    .skipped
+                    .push(SkippedItem::new(scanned.clone(), error.to_string()));
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if report.cancelled {
+            continue;
+        }
+        // A retry is a new deletion attempt: the batch may have taken time,
+        // and any surviving path can now cross a junction or have been edited.
+        // Recheck every guard even for rules without an age restriction.
+        let (retry_path, retry_size) = match deletable_path(scanned, profile_canon, min_age_hours) {
+            Ok(approved) => approved,
+            Err(reason) => {
+                report
+                    .skipped
+                    .push(SkippedItem::new(scanned.clone(), reason));
+                continue;
+            }
+        };
+        let reason = match trash(std::slice::from_ref(&retry_path)) {
             Ok(()) => None,
-            // A file the failed batch did move is gone from the disk: the retry
-            // cannot find it any more, and calling that "skipped" would be a
-            // lie about what is still there.
-            Err(reason) if real.exists() => Some(reason),
-            Err(_) => None,
+            Err(_)
+                if std::fs::symlink_metadata(&retry_path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(reason) => Some(reason),
         };
         match reason {
             None => {
                 report.deleted += 1;
-                report.freed_bytes += size;
+                report.recycled_bytes += retry_size;
+                deleted_paths.push(scanned.clone());
             }
             Some(reason) => report
                 .skipped
@@ -203,7 +307,23 @@ pub fn effective_mode(mode: CleanMode, risk: Risk) -> CleanMode {
 /// its size. Both `trash::delete` and `remove_file` accept that form; nothing
 /// is displayed from it (`skipped` entries carry the scanned path), so nothing
 /// justifies shortening it.
-fn deletable_path(path: &str, profile_canon: &Path) -> Result<(PathBuf, u64), String> {
+fn deletable_path(
+    path: &str,
+    profile_canon: &Path,
+    min_age_hours: u32,
+) -> Result<(PathBuf, u64), String> {
+    // Every call below reopens the path through Win32, which strips a
+    // trailing dot or space from each name: `keep.\a.txt` would be checked,
+    // and deleted, as `keep\a.txt` — a file the exclusions spared under its
+    // own name (`scan::reopens_as_itself`).
+    if Path::new(path).components().any(|c| match c {
+        std::path::Component::Normal(name) => !reopens_as_itself(name),
+        _ => false,
+    }) {
+        return Err(
+            "a name in the path ends in a dot or a space, or is not valid Unicode".to_string(),
+        );
+    }
     let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if is_reparse_point(&md) {
         return Err("the path has become a reparse point".to_string());
@@ -218,62 +338,139 @@ fn deletable_path(path: &str, profile_canon: &Path) -> Result<(PathBuf, u64), St
     if has_reparse_ancestor(Path::new(path), profile_canon) {
         return Err("the path has a reparse ancestor".to_string());
     }
+    if !meets_min_age(
+        min_age_hours,
+        md.modified().ok(),
+        std::time::SystemTime::now(),
+    ) {
+        return Err("the file is retained because its modification time is recent, unknown or in the future".to_string());
+    }
     Ok((real, md.len()))
 }
 
-/// Removes the directories the rule has just emptied.
+/// The walk roots of a rule as case-folded `root/` prefixes: a folder the
+/// sweep may try lies strictly below one.
+fn sweep_roots(patterns: &[String], cancellation: &Cancellation) -> Vec<String> {
+    walk_roots_cancellable(patterns, cancellation)
+        .into_iter()
+        .map(|root| format!("{}/", root.path.to_lowercase()))
+        .collect()
+}
+
+/// The parents of `paths` strictly below the walk root that reached each,
+/// keyed on their case-folded slash form and holding the folder as walked:
+/// one spelling per folder, whatever spelling each file was reached under.
+fn parent_folders(paths: &[String], roots: &[String]) -> HashMap<String, PathBuf> {
+    let mut folders: HashMap<String, PathBuf> = HashMap::new();
+    for path in paths {
+        let folded = to_slash(path).to_lowercase();
+        let Some(root) = roots.iter().find(|root| folded.starts_with(root.as_str())) else {
+            continue;
+        };
+        let mut dir = Path::new(path).parent();
+        while let Some(current) = dir {
+            let key = to_slash(&current.to_string_lossy()).to_lowercase();
+            // At the root, or already reached from another file with all its
+            // ancestors.
+            if !key.starts_with(root.as_str()) || folders.contains_key(&key) {
+                break;
+            }
+            folders.insert(key, current.to_path_buf());
+            dir = current.parent();
+        }
+    }
+    folders
+}
+
+/// The folders the rule's age guard lets the sweep remove, read before the run
+/// deletes anything: deleting a file restamps its folder, so read afterwards
+/// every folder the run emptied would look new. Among the parents of the
+/// listed files, those whose own modification time was old enough (keys of
+/// `parent_folders`); `None` when the rule has no age guard.
+fn folders_old_enough(
+    paths: &[String],
+    roots: &[String],
+    min_age_hours: u32,
+) -> Option<HashSet<String>> {
+    if min_age_hours == 0 {
+        return None;
+    }
+    let now = std::time::SystemTime::now();
+    Some(
+        parent_folders(paths, roots)
+            .into_iter()
+            .filter(|(_, dir)| {
+                let modified = std::fs::symlink_metadata(dir)
+                    .ok()
+                    .and_then(|md| md.modified().ok());
+                meets_min_age(min_age_hours, modified, now)
+            })
+            .map(|(key, _)| key)
+            .collect(),
+    )
+}
+
+/// Removes the directories this run has just emptied.
 ///
-/// A directory is a candidate only if the rule patterns would match it: the
-/// sweep has exactly the scope of the rule, never wider — and the walk root
-/// itself is never removed (`min_depth(1)`). `remove_dir`, rather than
+/// Only the folders that held a file deleted by this run are tried
+/// (`deleted`, scanned paths): each parent of such a file, up to but never
+/// including the walk root that reached it (`roots`, from `sweep_roots`),
+/// deepest first so that a folder emptied by the removal of its last
+/// subfolder comes after it. No tree is walked: an empty folder this run did
+/// not empty — one an application has just created in `%TEMP%`, say — is
+/// never a candidate, and neither is anything inside a reparse point the scan
+/// did not enter.
+///
+/// A candidate must still match the rule patterns (the sweep has the scope of
+/// the rule, never wider) and no exclusion: an exclusion is tested against the
+/// folder itself as well as against its contents, so a Folder exclusion
+/// `dir\**` keeps `dir`. Under an age-gated rule it must be in `old_enough`
+/// (`folders_old_enough`, read before the deletions): a folder nothing had
+/// touched for the rule's age goes once this run empties it, a fresh one
+/// stays. It must be a real directory with no reparse point on it or above
+/// it — `remove_dir` on a junction erases the link. `remove_dir`, rather than
 /// `remove_dir_all`, makes the operation safe by construction: a non-empty
 /// directory fails the call, which is ignored. An empty directory holds no
 /// data, so the pass runs in both deletion modes.
 fn remove_emptied_directories(
+    deleted: &[String],
+    roots: &[String],
     patterns: &[String],
     excludes: &[String],
     profile_canon: &Path,
+    old_enough: Option<&HashSet<String>>,
+    cancellation: &Cancellation,
 ) -> Result<(), RuleError> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
     let include = build_set(patterns)?;
     let exclude = build_set(excludes)?;
-    for root in walk_roots(patterns) {
-        let win_root = root.path.replace('/', "\\");
-        if confined_root(&win_root, profile_canon) != Containment::Walkable {
+    let mut candidates: Vec<(String, PathBuf)> =
+        parent_folders(deleted, roots).into_iter().collect();
+    candidates.sort_by_key(|(key, _)| std::cmp::Reverse(key.matches('/').count()));
+
+    for (key, dir) in candidates {
+        if cancellation.is_cancelled() {
+            break;
+        }
+        if old_enough.is_some_and(|old| !old.contains(&key)) {
             continue;
         }
-        let mut walk = WalkDir::new(&win_root)
-            .follow_links(false)
-            .min_depth(1)
-            .contents_first(true);
-        if let Some(depth) = root.depth {
-            walk = walk.max_depth(depth);
+        let slash = to_slash(&dir.to_string_lossy());
+        if !include.is_match(&slash)
+            || exclude.is_match(&slash)
+            || exclude.is_match(format!("{slash}/"))
+        {
+            continue;
         }
-        // The same pruning as `scan::collect`: `follow_links(false)` stops
-        // junctions and symbolic links, but `walkdir` still descends into the
-        // other reparse points (cloud placeholders), whose empty subfolders the
-        // pass below would otherwise remove.
-        let walk = walk.into_iter().filter_entry(|e| {
-            !(e.file_type().is_dir() && e.metadata().map(|m| is_reparse_point(&m)).unwrap_or(true))
-        });
-        for entry in walk.filter_map(|e| e.ok()) {
-            if !entry.file_type().is_dir() {
-                continue;
-            }
-            // A reparse point is not an empty directory: `remove_dir` would
-            // erase the link, not its contents.
-            if entry
-                .metadata()
-                .map(|m| is_reparse_point(&m))
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let slash = to_slash(&entry.path().to_string_lossy());
-            if !include.is_match(&slash) || exclude.is_match(&slash) {
-                continue;
-            }
-            let _ = std::fs::remove_dir(entry.path());
+        let Ok(md) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !md.is_dir() || is_reparse_point(&md) || has_reparse_ancestor(&dir, profile_canon) {
+            continue;
         }
+        let _ = std::fs::remove_dir(&dir);
     }
     Ok(())
 }
@@ -308,23 +505,87 @@ pub fn clean_rule_with_trash(
     trash: TrashDelete,
     tick: CleanTick,
 ) -> Result<CleanReport, RuleError> {
+    clean_rule_with_trash_cancellable(
+        rule,
+        mode,
+        lookup,
+        recycle_query,
+        recycle_empty,
+        trash,
+        tick,
+        &Cancellation::default(),
+    )
+}
+
+/// The shell call already in flight cannot be interrupted. Cancellation is
+/// observed before each file/batch and again as soon as that call returns.
+#[allow(clippy::too_many_arguments)]
+pub fn clean_rule_with_trash_cancellable(
+    rule: &Rule,
+    mode: CleanMode,
+    lookup: EnvLookup,
+    recycle_query: RecycleQuery,
+    recycle_empty: RecycleEmpty,
+    trash: TrashDelete,
+    tick: CleanTick,
+    cancellation: &Cancellation,
+) -> Result<CleanReport, RuleError> {
     // Internal re-scan just before deleting: the front end never sent a path,
     // and the state of the disk may have changed since the scan.
-    let scan = scan_rule_with_api(rule, lookup, recycle_query)?;
+    let scan = match scan_rule_cancellable(rule, lookup, recycle_query, cancellation) {
+        Ok(scan) => scan,
+        Err(RuleError::Cancelled) => {
+            return Ok(CleanReport {
+                cancelled: true,
+                ..CleanReport::default()
+            })
+        }
+        Err(error) => return Err(error),
+    };
+    if cancellation.is_cancelled() {
+        return Ok(CleanReport {
+            cancelled: true,
+            ..CleanReport::default()
+        });
+    }
 
     if rule.kind == RuleKind::RecycleBin {
-        return Ok(match recycle_empty() {
-            Ok(()) => CleanReport {
-                freed_bytes: scan.total_bytes,
-                deleted: scan.file_count,
-                skipped: Vec::new(),
-            },
-            Err(reason) => CleanReport {
-                freed_bytes: 0,
-                deleted: 0,
+        if let Err(reason) = recycle_empty() {
+            return Ok(CleanReport {
                 skipped: vec![SkippedItem::new(rule.label.clone(), reason)],
-            },
-        });
+                cancelled: cancellation.is_cancelled(),
+                ..CleanReport::default()
+            });
+        }
+        // Emptying can succeed and leave items behind (one in use, one it may
+        // not delete): what went is the difference between the bin measured
+        // before (the re-scan above) and measured again now. The measure is
+        // taken even after a cancellation, since the emptying is done.
+        let mut report = CleanReport {
+            cancelled: cancellation.is_cancelled(),
+            ..CleanReport::default()
+        };
+        match recycle_query() {
+            Ok((items, bytes)) => {
+                report.deleted = scan.file_count.saturating_sub(items);
+                report.freed_bytes = scan.total_bytes.saturating_sub(bytes);
+                if items > 0 {
+                    report.skipped.push(SkippedItem::new(
+                        rule.label.clone(),
+                        format!(
+                            "{items} item(s), {bytes} bytes, still in the Recycle Bin after emptying it"
+                        ),
+                    ));
+                }
+            }
+            // Emptied by the shell's own account, and not measurable again:
+            // what it was asked to empty is all there is to report.
+            Err(_) => {
+                report.deleted = scan.file_count;
+                report.freed_bytes = scan.total_bytes;
+            }
+        }
+        return Ok(report);
     }
 
     let target = effective_mode(mode, rule.risk);
@@ -333,21 +594,35 @@ pub fn clean_rule_with_trash(
     let excludes = crate::rules::resolved_excludes_with(rule, lookup)?;
     let mut report = CleanReport::default();
     let mut pending: Vec<Approved> = Vec::new();
+    // Scanned paths of the files this run removed: the sweep tries only the
+    // folders they leave, and judges their age as it was before this point.
+    let mut deleted_paths: Vec<String> = Vec::new();
+    let roots = sweep_roots(&patterns, cancellation);
+    let old_enough = folders_old_enough(&scan.paths, &roots, rule.min_age_hours);
 
     for path in &scan.paths {
-        let (real, size) = match deletable_path(path, &profile_canon) {
+        if cancellation.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        let (real, size) = match deletable_path(path, &profile_canon, rule.min_age_hours) {
             Ok(v) => v,
             Err(reason) => {
                 report.skipped.push(SkippedItem::new(path.clone(), reason));
                 continue;
             }
         };
+        if cancellation.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
         match target {
             CleanMode::Permanent => {
                 match std::fs::remove_file(&real) {
                     Ok(()) => {
                         report.deleted += 1;
                         report.freed_bytes += size;
+                        deleted_paths.push(path.clone());
                     }
                     Err(e) => report
                         .skipped
@@ -358,21 +633,75 @@ pub fn clean_rule_with_trash(
             CleanMode::Trash => {
                 pending.push((real, size, path.clone()));
                 if pending.len() == TRASH_BATCH {
-                    send_to_trash(&pending, trash, &mut report);
+                    send_to_trash(
+                        &pending,
+                        trash,
+                        &mut report,
+                        &mut deleted_paths,
+                        &profile_canon,
+                        rule.min_age_hours,
+                        cancellation,
+                    );
                     pending.clear();
-                    tick(report.deleted, report.freed_bytes);
+                    tick(report.deleted, report.freed_bytes + report.recycled_bytes);
                 }
             }
             CleanMode::Auto => unreachable!("effective_mode never returns Auto"),
         }
     }
-    if !pending.is_empty() {
-        send_to_trash(&pending, trash, &mut report);
-        tick(report.deleted, report.freed_bytes);
+    report.cancelled |= cancellation.is_cancelled();
+    if !pending.is_empty() && !report.cancelled {
+        send_to_trash(
+            &pending,
+            trash,
+            &mut report,
+            &mut deleted_paths,
+            &profile_canon,
+            rule.min_age_hours,
+            cancellation,
+        );
+        tick(report.deleted, report.freed_bytes + report.recycled_bytes);
     }
 
-    remove_emptied_directories(&patterns, &excludes, &profile_canon)?;
+    if !report.cancelled {
+        remove_emptied_directories(
+            &deleted_paths,
+            &roots,
+            &patterns,
+            &excludes,
+            &profile_canon,
+            old_enough.as_ref(),
+            cancellation,
+        )?;
+    }
+    report.cancelled |= cancellation.is_cancelled();
     Ok(report)
+}
+
+/// The real Recycle Bin query, through the Analyze's cache
+/// (`recycle_cache.rs`). Each call takes a fresh fingerprint: the measure
+/// before emptying is usually the one the last Analyze stored, while the one
+/// after it, the bin's folders restamped by the emptying, reaches the shell.
+fn cached_recycle_query() -> Result<(u64, u64), String> {
+    crate::recycle_cache::CachedRecycle::new().query(&query_recycle_bin)
+}
+
+pub fn clean_rule_cancellable(
+    rule: &Rule,
+    mode: CleanMode,
+    tick: CleanTick,
+    cancellation: &Cancellation,
+) -> Result<CleanReport, RuleError> {
+    clean_rule_with_trash_cancellable(
+        rule,
+        mode,
+        &system_env,
+        &cached_recycle_query,
+        &empty_recycle_bin,
+        &trash_delete,
+        tick,
+        cancellation,
+    )
 }
 
 pub fn clean_rule(rule: &Rule, mode: CleanMode, tick: CleanTick) -> Result<CleanReport, RuleError> {
@@ -380,7 +709,7 @@ pub fn clean_rule(rule: &Rule, mode: CleanMode, tick: CleanTick) -> Result<Clean
         rule,
         mode,
         &system_env,
-        &query_recycle_bin,
+        &cached_recycle_query,
         &empty_recycle_bin,
         tick,
     )
@@ -403,6 +732,7 @@ pub fn empty_recycle_bin() -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::rules::{Risk, Rule, RuleKind};
+    use crate::scan::scan_rule_with_api;
     use std::fs;
     use std::fs::OpenOptions;
     use std::path::Path;
@@ -435,6 +765,7 @@ mod tests {
             label: "Temporary files".into(),
             paths: vec![r"%TEMP%\**\*".into()],
             exclude: vec![],
+            min_age_hours: 0,
             risk,
             kind: RuleKind::Files,
             default_checked: true,
@@ -453,6 +784,7 @@ mod tests {
             label: "Recycle Bin".into(),
             paths: vec![],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::RecycleBin,
             default_checked: false,
@@ -464,12 +796,186 @@ mod tests {
         }
     }
 
+    /// A Recycle Bin measured at `before` until it is emptied, and at `after`
+    /// once it has been.
+    struct FakeBin {
+        emptied: std::cell::Cell<bool>,
+        before: (u64, u64),
+        after: (u64, u64),
+    }
+
+    impl FakeBin {
+        fn new(before: (u64, u64), after: (u64, u64)) -> Self {
+            Self {
+                emptied: std::cell::Cell::new(false),
+                before,
+                after,
+            }
+        }
+
+        fn query(&self) -> Result<(u64, u64), String> {
+            Ok(if self.emptied.get() {
+                self.after
+            } else {
+                self.before
+            })
+        }
+
+        fn empty(&self) -> Result<(), String> {
+            self.emptied.set(true);
+            Ok(())
+        }
+    }
+
     fn forbidden_recycle_query() -> Result<(u64, u64), String> {
         panic!("the recycle bin API must not be called for a \"files\" rule");
     }
 
     fn forbidden_recycle_empty() -> Result<(), String> {
         panic!("the recycle bin API must not be called for a \"files\" rule");
+    }
+
+    #[test]
+    fn cancellation_stops_permanent_deletion_after_the_current_file() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let cancellation = Cancellation::default();
+        let report = clean_rule_with_trash_cancellable(
+            &temp_rule(Risk::Low),
+            CleanMode::Permanent,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &|_| panic!("permanent cleanup never calls the shell"),
+            &mut |_, _| cancellation.cancel(),
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.freed_bytes, 3);
+        assert!(dir.path().join(r"AppData\Local\Temp\sub\b.txt").exists());
+    }
+
+    #[test]
+    fn cancellation_waits_for_one_shell_batch_and_keeps_remaining_files() {
+        let dir = TempDir::new().unwrap();
+        temp_files(dir.path(), TRASH_BATCH + 3);
+        let lookup = lookup_for(dir.path());
+        let cancellation = Cancellation::default();
+        let calls = std::cell::Cell::new(0);
+        let trash = |paths: &[PathBuf]| {
+            calls.set(calls.get() + 1);
+            for path in paths {
+                fs::remove_file(path).unwrap();
+            }
+            cancellation.cancel();
+            Ok(())
+        };
+        let report = clean_rule_with_trash_cancellable(
+            &temp_rule(Risk::Low),
+            CleanMode::Trash,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &trash,
+            &mut |_, _| {},
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(report.deleted, TRASH_BATCH as u64);
+        assert_eq!(report.recycled_bytes, TRASH_BATCH as u64 * 4);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(
+            fs::read_dir(dir.path().join(r"AppData\Local\Temp"))
+                .unwrap()
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn cancellation_counts_committed_moves_from_a_failed_batch_without_retrying() {
+        let dir = TempDir::new().unwrap();
+        temp_files(dir.path(), 5);
+        let lookup = lookup_for(dir.path());
+        let cancellation = Cancellation::default();
+        let calls = std::cell::Cell::new(0);
+        let trash = |paths: &[PathBuf]| {
+            calls.set(calls.get() + 1);
+            fs::remove_file(&paths[0]).unwrap();
+            fs::remove_file(&paths[1]).unwrap();
+            cancellation.cancel();
+            Err("batch interrupted".to_string())
+        };
+        let report = clean_rule_with_trash_cancellable(
+            &temp_rule(Risk::Low),
+            CleanMode::Trash,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &trash,
+            &mut |_, _| {},
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(report.deleted, 2);
+        assert_eq!(report.recycled_bytes, 8);
+        assert_eq!(
+            fs::read_dir(dir.path().join(r"AppData\Local\Temp"))
+                .unwrap()
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn cancellation_during_recycle_measurement_never_empties_it() {
+        let cancellation = Cancellation::default();
+        let report = clean_rule_with_trash_cancellable(
+            &recycle_bin_rule(),
+            CleanMode::Permanent,
+            &|_| None,
+            &|| {
+                cancellation.cancel();
+                Ok((10, 1024))
+            },
+            &|| panic!("cancelled measurement must not empty the bin"),
+            &|_| panic!("recycle rule never calls trash"),
+            &mut |_, _| {},
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.freed_bytes, 0);
+    }
+
+    #[test]
+    fn cancellation_during_recycle_empty_keeps_its_completed_result() {
+        let cancellation = Cancellation::default();
+        let bin = FakeBin::new((10, 1024), (0, 0));
+        let report = clean_rule_with_trash_cancellable(
+            &recycle_bin_rule(),
+            CleanMode::Permanent,
+            &|_| None,
+            &|| bin.query(),
+            &|| {
+                cancellation.cancel();
+                bin.empty()
+            },
+            &|_| panic!("recycle rule never calls trash"),
+            &mut |_, _| {},
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.deleted, 10);
+        assert_eq!(report.freed_bytes, 1024);
     }
 
     fn junction(link: &Path, target: &Path) {
@@ -495,8 +1001,28 @@ mod tests {
         let f = dir.path().join("a.txt");
         fs::write(&f, b"aaa").unwrap();
         let (_, size) =
-            deletable_path(&f.to_string_lossy(), &profile).expect("should be deletable");
+            deletable_path(&f.to_string_lossy(), &profile, 0).expect("should be deletable");
         assert_eq!(size, 3);
+    }
+
+    /// Win32 strips a trailing dot or space from each name: `keep.\a.txt`
+    /// passed every check as `keep\a.txt` and deleted it, though the scan only
+    /// spared `keep` by its own name.
+    #[test]
+    fn a_name_win32_reopens_as_another_is_not_deletable() {
+        let dir = TempDir::new().unwrap();
+        let profile = std::fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(dir.path().join("keep")).unwrap();
+        fs::write(dir.path().join(r"keep\a.txt"), b"keep").unwrap();
+        fs::write(dir.path().join("x.txt"), b"xx").unwrap();
+
+        for alias in [r"keep.\a.txt", r"keep \a.txt", "x.txt.", "x.txt "] {
+            let path = dir.path().join(alias);
+            let err = deletable_path(&path.to_string_lossy(), &profile, 0).unwrap_err();
+            assert!(err.contains("ends in a dot or a space"), "{alias}: {err}");
+        }
+        assert!(dir.path().join(r"keep\a.txt").exists());
+        assert!(dir.path().join("x.txt").exists());
     }
 
     #[test]
@@ -505,7 +1031,7 @@ mod tests {
         let profile = std::fs::canonicalize(dir.path()).unwrap();
         let d = dir.path().join("a.txt");
         fs::create_dir(&d).unwrap();
-        let err = deletable_path(&d.to_string_lossy(), &profile).unwrap_err();
+        let err = deletable_path(&d.to_string_lossy(), &profile, 0).unwrap_err();
         assert!(err.contains("regular file"), "reason = {err}");
     }
 
@@ -522,7 +1048,7 @@ mod tests {
         let trap = profile_dir.join("a.txt");
         junction(&trap, &outside);
 
-        let err = deletable_path(&trap.to_string_lossy(), &profile).unwrap_err();
+        let err = deletable_path(&trap.to_string_lossy(), &profile, 0).unwrap_err();
         assert!(err.contains("reparse point"), "reason = {err}");
         assert!(outside.join("precious.txt").exists());
     }
@@ -539,7 +1065,7 @@ mod tests {
         fs::write(&f, b"precious").unwrap();
         let profile = std::fs::canonicalize(&profile_dir).unwrap();
 
-        let err = deletable_path(&f.to_string_lossy(), &profile).unwrap_err();
+        let err = deletable_path(&f.to_string_lossy(), &profile, 0).unwrap_err();
         assert!(err.contains("reparse"), "reason = {err}");
         assert!(f.exists());
     }
@@ -555,7 +1081,7 @@ mod tests {
         fs::write(&f, b"precious").unwrap();
         let profile = std::fs::canonicalize(&profile_dir).unwrap();
 
-        let err = deletable_path(&f.to_string_lossy(), &profile).unwrap_err();
+        let err = deletable_path(&f.to_string_lossy(), &profile, 0).unwrap_err();
         assert!(err.contains("outside the user profile"), "reason = {err}");
         assert!(f.exists());
     }
@@ -637,7 +1163,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.deleted, 2);
-        assert_eq!(report.freed_bytes, 8);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.recycled_bytes, 8);
         let temp = dir.path().join("AppData").join("Local").join("Temp");
         assert!(!temp.join("a.txt").exists());
     }
@@ -650,6 +1177,102 @@ mod tests {
             fs::write(temp.join(format!("f{n:05}.txt")), b"junk").unwrap();
         }
         (count * 4) as u64
+    }
+
+    fn age_temp_files(profile: &Path, count: usize) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        for n in 0..count {
+            fs::File::options()
+                .write(true)
+                .open(
+                    profile
+                        .join(r"AppData\Local\Temp")
+                        .join(format!("f{n:05}.txt")),
+                )
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn retention_rechecks_files_modified_after_the_clean_rescan_in_both_modes() {
+        for (mode, count) in [
+            (CleanMode::Permanent, 2),
+            (CleanMode::Trash, TRASH_BATCH + 1),
+        ] {
+            let dir = TempDir::new().unwrap();
+            temp_files(dir.path(), count);
+            age_temp_files(dir.path(), count);
+            let victim = dir
+                .path()
+                .join(r"AppData\Local\Temp")
+                .join(format!("f{:05}.txt", count - 1));
+            let lookup = lookup_for(dir.path());
+            let mut rule = temp_rule(Risk::Low);
+            rule.min_age_hours = 24;
+            let initial = scan_rule_with_api(&rule, &lookup, &forbidden_recycle_query).unwrap();
+            assert_eq!(initial.file_count, count as u64);
+            let mut edited = false;
+            let trash = |paths: &[PathBuf]| {
+                paths
+                    .iter()
+                    .try_for_each(|path| fs::remove_file(path).map_err(|error| error.to_string()))
+            };
+            let report = clean_rule_with_trash(
+                &rule,
+                mode,
+                &lookup,
+                &forbidden_recycle_query,
+                &forbidden_recycle_empty,
+                &trash,
+                &mut |_, _| {
+                    if !edited {
+                        fs::write(&victim, b"active installer data").unwrap();
+                        edited = true;
+                    }
+                },
+            )
+            .unwrap();
+            assert!(edited);
+            assert_eq!(report.deleted, (count - 1) as u64, "{mode:?}");
+            assert_eq!(fs::read(&victim).unwrap(), b"active installer data");
+            assert_eq!(report.skipped.len(), 1);
+            assert!(report.skipped[0].reason.contains("retained"));
+        }
+    }
+
+    #[test]
+    fn retention_is_checked_again_before_retrying_a_failed_trash_batch() {
+        let dir = TempDir::new().unwrap();
+        temp_files(dir.path(), 3);
+        age_temp_files(dir.path(), 3);
+        let victim = dir.path().join(r"AppData\Local\Temp\f00002.txt");
+        let lookup = lookup_for(dir.path());
+        let mut rule = temp_rule(Risk::Low);
+        rule.min_age_hours = 24;
+        let trash = |paths: &[PathBuf]| {
+            if paths.len() > 1 {
+                fs::write(&victim, b"active installer data").unwrap();
+                return Err("batch interrupted".to_string());
+            }
+            fs::remove_file(&paths[0]).map_err(|error| error.to_string())
+        };
+        let report = clean_rule_with_trash(
+            &rule,
+            CleanMode::Trash,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &trash,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.deleted, 2);
+        assert_eq!(report.recycled_bytes, 8);
+        assert_eq!(fs::read(&victim).unwrap(), b"active installer data");
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].reason.contains("retained"));
     }
 
     /// The item itself: 59,000 files handed over one at a time measured about
@@ -680,7 +1303,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.deleted, 5_000);
-        assert_eq!(report.freed_bytes, bytes);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.recycled_bytes, bytes);
         assert!(report.skipped.is_empty());
         assert_eq!(
             *sizes.borrow(),
@@ -753,7 +1377,8 @@ mod tests {
         // One failed batch of four, then the four retries.
         assert_eq!(*calls.borrow(), vec![4, 1, 1, 1, 1]);
         assert_eq!(report.deleted, 3);
-        assert_eq!(report.freed_bytes, 12);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.recycled_bytes, 12);
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].path.ends_with("f00002.txt"));
         assert_eq!(report.skipped[0].reason, "the file is in use");
@@ -788,9 +1413,76 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.deleted, 1);
-        assert_eq!(report.freed_bytes, 4);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.recycled_bytes, 4);
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].path.ends_with("f00001.txt"));
+    }
+
+    #[test]
+    fn a_failed_trash_batch_rechecks_junction_ancestors_before_retrying() {
+        for target_inside_profile in [false, true] {
+            let base = TempDir::new().unwrap();
+            let profile = base.path().join("profile");
+            let temp = profile.join(r"AppData\Local\Temp");
+            let victim_dir = temp.join("sub");
+            let retained_dir = profile.join("retained-original");
+            let target = if target_inside_profile {
+                profile.join("precious")
+            } else {
+                base.path().join("outside")
+            };
+            fs::create_dir_all(&victim_dir).unwrap();
+            fs::create_dir_all(&target).unwrap();
+            fs::write(temp.join("a.txt"), b"junk").unwrap();
+            fs::write(victim_dir.join("b.txt"), b"old junk").unwrap();
+            let sentinel = target.join("b.txt");
+            fs::write(&sentinel, b"precious data").unwrap();
+            let lookup = lookup_for(&profile);
+            let calls = std::cell::RefCell::new(Vec::<Vec<PathBuf>>::new());
+            let trash = |paths: &[PathBuf]| {
+                calls.borrow_mut().push(paths.to_vec());
+                if paths.len() > 1 {
+                    // Keep the original files in our disposable profile and
+                    // replace only their former parent with the attack link.
+                    fs::rename(&victim_dir, &retained_dir).unwrap();
+                    junction(&victim_dir, &target);
+                    return Err("batch interrupted".to_string());
+                }
+                fs::remove_file(&paths[0]).map_err(|error| error.to_string())
+            };
+            let rule = temp_rule(Risk::Medium);
+            assert_eq!(rule.min_age_hours, 0, "guards must apply without retention");
+            let report = clean_rule_with_trash(
+                &rule,
+                CleanMode::Trash,
+                &lookup,
+                &forbidden_recycle_query,
+                &forbidden_recycle_empty,
+                &trash,
+                &mut |_, _| {},
+            )
+            .unwrap();
+
+            assert_eq!(fs::read(&sentinel).unwrap(), b"precious data");
+            assert_eq!(fs::read(retained_dir.join("b.txt")).unwrap(), b"old junk");
+            let calls = calls.borrow();
+            assert_eq!(calls.len(), 2, "the batch and the one safe retry only");
+            assert_eq!(calls[0].len(), 2);
+            assert_eq!(calls[1].len(), 1);
+            assert!(calls[1][0].ends_with("a.txt"));
+            assert_eq!(report.deleted, 1);
+            assert_eq!(report.recycled_bytes, 4);
+            assert_eq!(report.skipped.len(), 1);
+            assert!(report.skipped[0].path.ends_with(r"sub\b.txt"));
+            assert!(if target_inside_profile {
+                report.skipped[0].reason.contains("reparse ancestor")
+            } else {
+                report.skipped[0]
+                    .reason
+                    .contains("outside the user profile")
+            });
+        }
     }
 
     /// `Permanent` mode stays one `remove_file` per file — and therefore one
@@ -895,8 +1587,11 @@ mod tests {
         let dir = fake_profile();
         let lookup = lookup_for(dir.path());
         let temp = dir.path().join("AppData").join("Local").join("Temp");
-        fs::create_dir_all(temp.join("keep").join("deep")).unwrap();
-        fs::write(temp.join("keep").join("c.keep"), b"c").unwrap();
+        fs::create_dir_all(temp.join(r"keep\deep")).unwrap();
+        fs::write(temp.join(r"keep\c.keep"), b"c").unwrap();
+        fs::write(temp.join(r"keep\deep\d.txt"), b"d").unwrap();
+        fs::create_dir_all(temp.join(r"nested\a\b")).unwrap();
+        fs::write(temp.join(r"nested\a\b\e.txt"), b"e").unwrap();
 
         let rule = Rule {
             exclude: vec![r"%TEMP%\**\*.keep".into()],
@@ -915,12 +1610,187 @@ mod tests {
         assert!(temp.exists(), "the rule root is never removed");
         assert!(!temp.join("sub").exists(), "sub, emptied, must disappear");
         assert!(
-            !temp.join("keep").join("deep").exists(),
-            "deep, empty, must disappear"
+            !temp.join(r"keep\deep").exists(),
+            "deep, emptied, must disappear"
         );
         assert!(
             temp.join("keep").exists(),
             "keep still holds c.keep: remove_dir must fail and be ignored"
+        );
+        assert!(
+            !temp.join("nested").exists(),
+            "deepest first: b, then a, then nested, each emptied in turn"
+        );
+    }
+
+    /// The sweep tried every empty folder the include globs matched: a folder
+    /// an application had just created in `%TEMP%` and was about to fill, and
+    /// an empty folder the user had excluded (`keep\**` matches what is in
+    /// `keep`, not `keep`), went with the ones the run emptied.
+    #[test]
+    fn an_empty_folder_this_run_did_not_empty_survives() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let temp = dir.path().join(r"AppData\Local\Temp");
+        let fresh = temp.join("{3F2504E0-4F89-11D3-9A0C-0305E82C3301}");
+        fs::create_dir(&fresh).unwrap();
+        fs::create_dir_all(temp.join(r"keep\inner")).unwrap();
+
+        let rule = Rule {
+            exclude: vec![r"%TEMP%\keep\**".into()],
+            ..temp_rule(Risk::Low)
+        };
+        let report = clean_rule_with_api(
+            &rule,
+            CleanMode::Permanent,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(report.deleted, 2);
+        assert!(!temp.join("sub").exists(), "sub, emptied, must disappear");
+        assert!(
+            fresh.exists(),
+            "an empty folder the run did not empty stays"
+        );
+        assert!(
+            temp.join(r"keep\inner").exists(),
+            "an excluded folder stays"
+        );
+    }
+
+    /// The exclusion set is tested against a candidate folder itself, not only
+    /// against what it holds: `dir\**` keeps `dir`. Driven directly, since a
+    /// file under an excluded folder is never deleted to make it a candidate.
+    #[test]
+    fn a_folder_exclusion_keeps_the_folder_itself() {
+        let dir = TempDir::new().unwrap();
+        let temp = dir.path().join(r"AppData\Local\Temp");
+        fs::create_dir_all(temp.join("cache")).unwrap();
+        let profile = fs::canonicalize(dir.path()).unwrap();
+        let lookup = lookup_for(dir.path());
+        let rule = Rule {
+            exclude: vec![r"%TEMP%\cache\**".into()],
+            ..temp_rule(Risk::Low)
+        };
+        let patterns = crate::rules::resolved_paths_with(&rule, &lookup).unwrap();
+        let excludes = crate::rules::resolved_excludes_with(&rule, &lookup).unwrap();
+        let gone = temp.join(r"cache\a.txt").to_string_lossy().to_string();
+
+        remove_emptied_directories(
+            &[gone],
+            &sweep_roots(&patterns, &Cancellation::default()),
+            &patterns,
+            &excludes,
+            &profile,
+            None,
+            &Cancellation::default(),
+        )
+        .unwrap();
+
+        assert!(temp.join("cache").exists());
+    }
+
+    /// A folder behind a junction, or the junction itself, is never removed:
+    /// `remove_dir` on a junction erases the link, and below it the folder
+    /// is someone else's. The scan does not enter a reparse point, so no
+    /// deleted file lies there; the sweep is driven directly to prove the
+    /// guard holds on its own.
+    #[test]
+    fn the_sweep_never_removes_a_junction_or_a_folder_behind_one() {
+        let dir = TempDir::new().unwrap();
+        let temp = dir.path().join(r"AppData\Local\Temp");
+        let elsewhere = dir.path().join("Elsewhere");
+        fs::create_dir_all(&temp).unwrap();
+        fs::create_dir_all(elsewhere.join("empty")).unwrap();
+        junction(&temp.join("link"), &elsewhere);
+        let profile = fs::canonicalize(dir.path()).unwrap();
+        let lookup = lookup_for(dir.path());
+        let rule = temp_rule(Risk::Low);
+        let patterns = crate::rules::resolved_paths_with(&rule, &lookup).unwrap();
+        let gone = temp.join(r"link\empty\a.txt").to_string_lossy().to_string();
+
+        remove_emptied_directories(
+            &[gone],
+            &sweep_roots(&patterns, &Cancellation::default()),
+            &patterns,
+            &[],
+            &profile,
+            None,
+            &Cancellation::default(),
+        )
+        .unwrap();
+
+        assert!(
+            elsewhere.join("empty").exists(),
+            "the target's folder stays"
+        );
+        assert!(
+            fs::symlink_metadata(temp.join("link")).is_ok(),
+            "the junction stays"
+        );
+    }
+
+    /// Sets a file's or a folder's modification time two days back.
+    /// `FILE_FLAG_BACKUP_SEMANTICS` is what opens a directory, and
+    /// `FILE_WRITE_ATTRIBUTES` all `set_modified` needs.
+    fn age_two_days(path: &Path) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        fs::OpenOptions::new()
+            .access_mode(0x100)
+            .custom_flags(0x0200_0000)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    /// Deleting a file restamps its folder, so the age guard reads each
+    /// folder's time from before the run deleted anything. A folder nothing
+    /// had touched for the rule's age goes once the run empties it, nested
+    /// ones included; a folder touched recently stays even though its old
+    /// file went. Read after the deletions, the guard kept both.
+    #[test]
+    fn an_age_gated_rule_removes_an_old_folder_it_emptied_and_keeps_a_fresh_one() {
+        let dir = TempDir::new().unwrap();
+        let temp = dir.path().join(r"AppData\Local\Temp");
+        fs::create_dir_all(temp.join(r"old\inner")).unwrap();
+        fs::create_dir_all(temp.join("fresh")).unwrap();
+        let in_old = temp.join(r"old\inner\f.txt");
+        let in_fresh = temp.join(r"fresh\f.txt");
+        fs::write(&in_old, b"junk").unwrap();
+        fs::write(&in_fresh, b"junk").unwrap();
+        age_two_days(&in_old);
+        age_two_days(&in_fresh);
+        age_two_days(&temp.join(r"old\inner"));
+        age_two_days(&temp.join("old"));
+        let lookup = lookup_for(dir.path());
+        let mut rule = temp_rule(Risk::Low);
+        rule.min_age_hours = 24;
+
+        let report = clean_rule_with_api(
+            &rule,
+            CleanMode::Permanent,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(report.deleted, 2);
+        assert!(!in_old.exists() && !in_fresh.exists());
+        assert!(
+            !temp.join("old").exists(),
+            "old, untouched for two days, must go with inner once emptied"
+        );
+        assert!(
+            temp.join("fresh").exists(),
+            "fresh was touched within the rule's age: it stays"
         );
     }
 
@@ -1015,11 +1885,15 @@ mod tests {
     fn merge_adds_two_reports_together() {
         let mut a = CleanReport {
             freed_bytes: 10,
+            recycled_bytes: 0,
+            cancelled: false,
             deleted: 2,
             skipped: vec![SkippedItem::new("x", "y")],
         };
         a.merge(CleanReport {
             freed_bytes: 5,
+            recycled_bytes: 0,
+            cancelled: false,
             deleted: 1,
             skipped: vec![SkippedItem::new("z", "w")],
         });
@@ -1038,6 +1912,54 @@ mod tests {
                 r#"Error during a `trash` operation: Unknown { description: "Some operations were aborted" }"#
             ),
             SKIP_IN_USE
+        );
+        // trash 5.4.0 per-item failures: the `Display` of `Os { .. }` as
+        // `describe_item_failure` (lower-case HRESULT) or
+        // `From<windows::core::Error>` (upper-case, from `windows-result`)
+        // build it.
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927705, description: "windows error: C:\\Users\\t\\x.log: the source is in use by another process (0x80270027)" }"#
+            ),
+            SKIP_IN_USE
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927711, description: "windows error: C:\\Users\\t\\x.log: access denied to the source (0x80270021) (and 2 more item(s))" }"#
+            ),
+            SKIP_ACCESS_DENIED
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927681, description: "windows error: C:\\Users\\t\\x.log: the item is read-only (0x8027003f)" }"#
+            ),
+            SKIP_ACCESS_DENIED
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927709, description: "windows error: C:\\Users\\t\\x.log: the source does not exist or is unavailable (0x80270023)" }"#
+            ),
+            SKIP_NOT_FOUND
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2147024864, description: "windows error: C:\\Users\\t\\x.log: Le processus ne peut pas accéder au fichier. (0x80070020)" }"#
+            ),
+            SKIP_IN_USE,
+            "a Win32 error wrapped as an HRESULT maps by its low word, whatever the language"
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2147024891, description: "windows error: Accès refusé. (0x80070005)" }"#
+            ),
+            SKIP_ACCESS_DENIED
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927730, description: "windows error: C:\\Users\\t\\(0x80270027)\\x.log: the Recycle Bin is not available on this drive (0x8027000e)" }"#
+            ),
+            SKIP_OTHER,
+            "the code is the last `(0x…)`, not one inside the path"
         );
         assert_eq!(
             skip_code("The file cannot be accessed by the system. (os error 1920)"),
@@ -1075,19 +1997,74 @@ mod tests {
     fn the_recycle_bin_rule_calls_the_recycle_bin_api() {
         let dir = TempDir::new().unwrap();
         let lookup = lookup_for(dir.path());
-        let query = || Ok((4u64, 4096u64));
-        let empty = || Ok(());
+        let bin = FakeBin::new((4, 4096), (0, 0));
         let report = clean_rule_with_api(
             &recycle_bin_rule(),
             CleanMode::Auto,
             &lookup,
-            &query,
-            &empty,
+            &|| bin.query(),
+            &|| bin.empty(),
             &mut |_, _| {},
         )
         .unwrap();
         assert_eq!(report.deleted, 4);
         assert_eq!(report.freed_bytes, 4096);
+        assert!(report.skipped.is_empty());
+    }
+
+    /// The report used to repeat the measure taken before emptying, even when
+    /// the shell left items behind. What went is now measured.
+    #[test]
+    fn items_left_in_the_bin_are_not_counted_as_freed() {
+        let dir = TempDir::new().unwrap();
+        let lookup = lookup_for(dir.path());
+        let bin = FakeBin::new((10, 1000), (3, 300));
+        let report = clean_rule_with_api(
+            &recycle_bin_rule(),
+            CleanMode::Auto,
+            &lookup,
+            &|| bin.query(),
+            &|| bin.empty(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.deleted, 7);
+        assert_eq!(report.freed_bytes, 700);
+        assert_eq!(report.recycled_bytes, 0);
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(report.skipped[0].path, "Recycle Bin");
+        assert!(
+            report.skipped[0].reason.contains("3 item(s)"),
+            "{:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn a_bin_that_cannot_be_measured_again_reports_what_it_emptied() {
+        let dir = TempDir::new().unwrap();
+        let lookup = lookup_for(dir.path());
+        let emptied = std::cell::Cell::new(false);
+        let report = clean_rule_with_api(
+            &recycle_bin_rule(),
+            CleanMode::Auto,
+            &lookup,
+            &|| {
+                if emptied.get() {
+                    Err("SHQueryRecycleBinW failed".to_string())
+                } else {
+                    Ok((5, 500))
+                }
+            },
+            &|| {
+                emptied.set(true);
+                Ok(())
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.deleted, 5);
+        assert_eq!(report.freed_bytes, 500);
         assert!(report.skipped.is_empty());
     }
 

@@ -1,27 +1,49 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-const { checkForUpdates, sandboxLeave, sandboxStatus, listRules, scan, clean } = vi.hoisted(() => ({
+import { createScanFixture } from "@/test/scan-fixture";
+const snapshot = createScanFixture();
+
+const { checkForUpdates, sandboxLeave, sandboxStatus, listRules, scan, clean, spaceScan, listStartup, setStartupEnabled, listExclusions, addExclusion, removeExclusion } = vi.hoisted(() => ({
   checkForUpdates: vi.fn(),
   sandboxLeave: vi.fn(),
   sandboxStatus: vi.fn(),
   listRules: vi.fn(),
   scan: vi.fn(),
   clean: vi.fn(),
+  spaceScan: vi.fn(),
+  listStartup: vi.fn(),
+  setStartupEnabled: vi.fn(),
+  listExclusions: vi.fn(),
+  addExclusion: vi.fn(),
+  removeExclusion: vi.fn(),
 }));
+/// The listener App registers for `close-blocked`, to play the event.
+const closeBlocked = vi.hoisted(() => ({ emit: null as (() => void) | null }));
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
     ...actual,
     listRules,
     runningBrowsers: () => Promise.resolve([]),
-    listStartup: () => Promise.resolve([]),
-    scan,
+    listStartup,
+    setStartupEnabled,
+    spaceScan,
+    scan: async (ids: string[]) => snapshot.capture(await scan(ids)),
+    scanSelection: (scanId: number, ids: string[]) => snapshot.selection(scanId, ids),
+    scanPaths: (scanId: number, ruleId: string, offset: number) => snapshot.page(scanId, ruleId, offset),
     clean,
     checkForUpdates,
     sandboxLeave,
     sandboxStatus,
+    listExclusions,
+    addExclusion,
+    removeExclusion,
+    onCloseBlocked: (cb: () => void) => {
+      closeBlocked.emit = cb;
+      return Promise.resolve(() => {});
+    },
   };
 });
 
@@ -38,6 +60,7 @@ vi.mock("sonner", () => ({
 }));
 
 import App from "./App";
+import { clickConfirm } from "@/test/confirm";
 import { toast } from "sonner";
 import { AUTO_CHECK_KEY, LAST_NOTIFIED_KEY } from "@/lib/updates";
 
@@ -55,6 +78,7 @@ function stubPrefersDark(dark: boolean) {
 }
 
 beforeEach(() => {
+  snapshot.reset();
   localStorage.clear();
   setTheme.mockClear();
   checkForUpdates.mockReset();
@@ -63,6 +87,12 @@ beforeEach(() => {
   listRules.mockReset().mockResolvedValue([]);
   scan.mockReset().mockResolvedValue([]);
   clean.mockReset().mockResolvedValue({ freed_bytes: 0, deleted: 0, skipped: [] });
+  spaceScan.mockReset().mockResolvedValue({ roots: [], files: [], folders: [], skipped_files: 0, skipped_roots: [] });
+  listStartup.mockReset().mockResolvedValue([]);
+  setStartupEnabled.mockReset().mockResolvedValue(undefined);
+  listExclusions.mockReset().mockResolvedValue([]);
+  addExclusion.mockReset();
+  removeExclusion.mockReset().mockResolvedValue(undefined);
   vi.mocked(toast.info).mockClear();
   vi.mocked(toast.error).mockClear();
   document.documentElement.classList.remove("dark");
@@ -166,7 +196,11 @@ describe("leaving the sandbox when it fails", () => {
 
     await leaveOnce();
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("The sandbox could not be left.", {
+        description: "The sandbox is still active: …",
+      }),
+    );
     await waitFor(() => expect(sandboxStatus).toHaveBeenCalledTimes(2));
     expect(screen.getByTestId("sandbox-banner")).toBeInTheDocument();
   });
@@ -184,6 +218,48 @@ describe("leaving the sandbox when it fails", () => {
 /// An Analyze on a loaded profile is minutes of work. It used to live inside
 /// `CleanPanel`, which the screen switch unmounts: a glance at Space or
 /// Settings threw the figures — and the ticked boxes — away.
+describe("operations across navigation", () => {
+  it("keeps an in-flight Space measurement and blocks profile changes until it finishes", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: unknown) => void;
+    spaceScan.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Space" }));
+    await user.click(screen.getByRole("button", { name: "Measure" }));
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(await screen.findByTestId("create-sandbox")).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Space" }));
+    expect(screen.getByRole("button", { name: "Measuring…" })).toBeDisabled();
+    expect(spaceScan).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finish({
+        roots: [{ name: "downloads", path: "C:\\Users\\T\\Downloads", bytes: 4096, files: 2 }],
+        files: [], folders: [], skipped_files: 0, skipped_roots: [],
+      });
+    });
+    expect(screen.getByTestId("space-total")).toHaveTextContent("4 KB");
+    await user.click(screen.getByRole("button", { name: "Cleanup" }));
+    await user.click(screen.getByRole("button", { name: "Space" }));
+    expect(screen.getByTestId("space-total")).toHaveTextContent("4 KB");
+    expect(spaceScan).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a startup change active and blocks entering the sandbox from Settings", async () => {
+    const user = userEvent.setup();
+    let finish!: () => void;
+    listStartup.mockResolvedValue([{ id: "run:Notes", name: "Notes", command: "notes.exe", source: "run", enabled: true }]);
+    setStartupEnabled.mockReturnValue(new Promise<void>((resolve) => { finish = resolve; }));
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Startup" }));
+    await user.click(await screen.findByLabelText("Enable Notes"));
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(await screen.findByTestId("create-sandbox")).toBeDisabled();
+    await act(async () => { finish(); });
+    expect(screen.getByTestId("create-sandbox")).toBeEnabled();
+    expect(setStartupEnabled).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("the Cleanup screen across a navigation", () => {
   const RULES = [
     {
@@ -195,6 +271,26 @@ describe("the Cleanup screen across a navigation", () => {
       default_checked: true,
     },
   ];
+
+  /// The back end refuses the close while a Clean deletes. Without a word the
+  /// close button would seem dead; the toast says why and leads to Cancel.
+  it("explains a refused close and leads back to the cleanup", async () => {
+    const user = userEvent.setup();
+    stubPrefersDark(false);
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await screen.findByRole("heading", { name: "Settings" });
+    await waitFor(() => expect(closeBlocked.emit).not.toBeNull());
+
+    act(() => closeBlocked.emit!());
+    expect(toast.info).toHaveBeenCalledWith(
+      "WinCleaner can’t close while the cleanup is deleting files. Close it again once the cleanup has finished, or cancel the operation to stop at the next file.",
+      expect.objectContaining({ id: "close-blocked", action: expect.objectContaining({ label: "View" }) }),
+    );
+    const action = (vi.mocked(toast.info).mock.lastCall?.[1] as unknown as { action: { onClick: () => void } }).action;
+    act(() => action.onClick());
+    expect(screen.getByRole("button", { name: "Cleanup" })).toHaveAttribute("aria-current", "page");
+  });
 
   it("keeps the analysis and the selection after a trip to Settings", async () => {
     const user = userEvent.setup();
@@ -219,6 +315,33 @@ describe("the Cleanup screen across a navigation", () => {
     expect(screen.getByLabelText("Temporary files")).toBeChecked();
   });
 
+  it.each([false, true])("invalidates the cleanup preview after removing an exclusion (list refresh fails: %s)", async (refreshFails) => {
+    const user = userEvent.setup();
+    stubPrefersDark(false);
+    listRules.mockResolvedValue(RULES);
+    const exclusion = { rule_id: "windows.temp", rule_label: "Temporary files", pattern: "%TEMP%\\a.txt", added: "2026-10-01" };
+    listExclusions.mockResolvedValueOnce([exclusion]);
+    if (refreshFails) listExclusions.mockRejectedValueOnce("cannot refresh");
+    scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024,
+      paths: ["C:\\Users\\T\\AppData\\Local\\Temp\\b.txt"], skipped: 0 }]);
+    render(<App />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    expect(await screen.findByTestId("total-bytes")).toHaveTextContent("1 KB");
+    await user.click(screen.getByRole("button", { name: "Clean 1 KB" }));
+    expect(await screen.findByTestId("confirm-clean")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /Stop excluding.*a\.txt/ }));
+    await waitFor(() => expect(removeExclusion).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: "Cleanup" }));
+    expect(screen.queryByTestId("total-bytes")).toBeNull();
+    expect(screen.queryByTestId("confirm-clean")).toBeNull();
+    expect(screen.getByLabelText("Temporary files")).toBeChecked();
+    expect(screen.getByRole("button", { name: "Clean" })).toBeDisabled();
+    expect(clean).not.toHaveBeenCalled();
+  });
+
   it("keeps a deferred cleanup active across navigation and blocks sandbox transitions", async () => {
     const user = userEvent.setup();
     let finish!: (report: { freed_bytes: number; deleted: number; skipped: [] }) => void;
@@ -234,7 +357,7 @@ describe("the Cleanup screen across a navigation", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: "Clean 2 KB" }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await waitFor(() => expect(clean).toHaveBeenCalledTimes(1));
 
     await user.click(screen.getByRole("button", { name: "Settings" }));
@@ -266,7 +389,7 @@ describe("the Cleanup screen across a navigation", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: "Clean 2 KB" }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await screen.findByTestId("clean-report");
 
     await user.click(screen.getByRole("button", { name: "Settings" }));

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { FolderOpen, Loader2 } from "lucide-react";
-import { toast } from "sonner";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { FolderOpen, HardDrive, Loader2, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { toastError } from "@/lib/errors";
+import { Badge } from "@/components/ui/badge";
 import {
   Table,
   TableBody,
@@ -15,8 +16,11 @@ import { prefersReducedMotion } from "@/components/ReclaimGauge";
 import { useI18n, type TranslationKey } from "@/i18n";
 import { formatDate } from "@/lib/format";
 import {
+  cancelOperation,
   onSpaceProgress,
   spaceReveal,
+  spaceExplore,
+  type ExploreKind,
   spaceScan,
   type RevealKind,
   type SpaceProgress,
@@ -50,7 +54,13 @@ function Screen({ children }: { children: React.ReactNode }) {
   return (
     <>
       <header className="shrink-0 px-8 pt-7 pb-5">
-        <h1 className="screen-title">{t("space.title")}</h1>
+        <div className="flex items-center gap-3">
+          <h1 className="screen-title">{t("space.title")}</h1>
+          <Badge variant="outline" className="gap-1.5 text-muted-foreground">
+            <HardDrive className="size-3" aria-hidden="true" />
+            {t("space.readOnly")}
+          </Badge>
+        </div>
         <p className="mt-1 text-sm text-muted-foreground">{t("space.subtitle")}</p>
       </header>
       {children}
@@ -65,40 +75,55 @@ function RootBar({
   root,
   largest,
   still,
+  selected,
+  disabled,
+  onSelect,
 }: {
   root: SpaceRoot;
   largest: number;
   still: boolean;
+  selected: boolean;
+  disabled: boolean;
+  onSelect: () => void;
 }) {
   const { t, tn, formatBytes } = useI18n();
   const label = root.name in ROOT_LABEL ? t(ROOT_LABEL[root.name]) : root.name;
   return (
     <li data-testid={`space-root-${root.name}`} className="flex flex-col gap-1.5">
-      <div className="flex items-baseline justify-between gap-4 text-sm">
-        <span className="min-w-0 truncate" title={root.path}>
-          {label}
-        </span>
-        <span className="shrink-0 text-muted-foreground">
-          <span className="font-mono tnum text-foreground">{formatBytes(root.bytes)}</span>{" "}
-          <span className="text-xs">{tn("space.rootFiles", root.files)}</span>
-        </span>
-      </div>
-      <div className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted">
-        <div
-          data-testid="space-root-bar"
-          className="h-full rounded-[5px]"
-          style={{
-            width: largest > 0 ? `${(root.bytes / largest) * 100}%` : "0%",
-            background: "var(--chart-1)",
-            transition: still ? "none" : "width 500ms ease-out",
-          }}
-        />
-      </div>
+      <button
+        type="button"
+        aria-label={label}
+        aria-pressed={selected}
+        disabled={disabled}
+        onClick={onSelect}
+        className="flex w-full flex-col gap-2 rounded-lg border bg-background/50 p-3 text-left outline-none transition-colors hover:bg-accent focus-visible:ring-3 focus-visible:ring-ring aria-pressed:border-primary aria-pressed:bg-primary/8 motion-reduce:transition-none"
+      >
+        <div className="flex items-baseline justify-between gap-4 text-sm">
+          <span className="min-w-0 truncate" title={root.path}>
+            {label}
+          </span>
+          <span className="shrink-0 text-muted-foreground">
+            <span className="font-mono tnum text-foreground">{formatBytes(root.bytes)}</span>{" "}
+            <span className="text-xs">{tn("space.rootFiles", root.files)}</span>
+          </span>
+        </div>
+        <div className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted">
+          <div
+            data-testid="space-root-bar"
+            className="h-full rounded-[5px]"
+            style={{
+              width: largest > 0 ? `${(root.bytes / largest) * 100}%` : "0%",
+              background: "var(--chart-1)",
+              transition: still ? "none" : "width 500ms ease-out",
+            }}
+          />
+        </div>
+      </button>
     </li>
   );
 }
 
-function RevealButton({ kind, index, path }: { kind: RevealKind; index: number; path: string }) {
+function RevealButton({ kind, index, path, scanId, disabled }: { kind: RevealKind; index: number; path: string; scanId: number; disabled: boolean }) {
   const { t } = useI18n();
   return (
     <Button
@@ -107,10 +132,11 @@ function RevealButton({ kind, index, path }: { kind: RevealKind; index: number; 
       data-testid={`space-reveal-${kind}-${index}`}
       aria-label={t("space.revealNamed", { name: baseName(path) })}
       title={t("space.reveal")}
+      disabled={disabled}
       onClick={() => {
         // The row is stale the moment the file moves: the back end says so,
         // and the toast is where that answer belongs.
-        void spaceReveal(kind, index).catch((err) => toast.error(String(err)));
+        void spaceReveal(kind, index, scanId).catch((err) => toastError(err, t, "space.revealFailed"));
       }}
     >
       <FolderOpen className="size-4" aria-hidden="true" />
@@ -121,17 +147,24 @@ function RevealButton({ kind, index, path }: { kind: RevealKind; index: number; 
 
 export function SpacePanel({
   sandbox = null,
+  operationDisabled = false,
+  onBusyChange,
 }: {
   /// Non-null while a sandbox is active. The back end refuses `space_scan`
   /// then — the known folders it measures are the user's real ones, which no
   /// sandbox stands in for — so the screen states that instead of asking.
   sandbox?: SandboxSummary | null;
+  operationDisabled?: boolean;
+  onBusyChange?: (busy: boolean) => void;
 } = {}) {
   const { t, tn, tx, formatBytes, formatCount, locale } = useI18n();
   const [result, setResult] = useState<SpaceResult | null>(null);
   const [progress, setProgress] = useState<SpaceProgress | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [measuredAt, setMeasuredAt] = useState<Date | null>(null);
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState<"size" | "name" | "modified">("size");
   /// One live region for the screen: the visible progress text repaints on
   /// every root, and making that live would read it six times over.
   const [announcement, setAnnouncement] = useState("");
@@ -140,7 +173,17 @@ export function SpacePanel({
   /// second Measure: `busy` takes a render to disable the button, and a fast
   /// double click lands inside that gap.
   const pending = useRef(false);
+  /// The id Cancel reaches the running measurement by; null between them.
+  const activeOperation = useRef<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const overviewMeasuredAt = useRef<Date | null>(null);
   const inSandbox = sandbox !== null;
+  const selectedRoot = result?.scope ? result.roots.findIndex((root) => root.path === result.scope?.path) : -1;
+  const location = result?.scope ? (selectedRoot >= 0 ? result.roots[selectedRoot].name : "folder") : "all";
+
+  useEffect(() => {
+    if (inSandbox) { setResult(null); setMeasuredAt(null); }
+  }, [inSandbox]);
 
   useEffect(() => {
     let stop: (() => void) | null = null;
@@ -149,9 +192,8 @@ export function SpacePanel({
       if (!pending.current) return;
       setProgress(step);
       setAnnouncement(
-        t("announce.spaceProgress", {
+        tn("announce.spaceProgress", step.total, {
           done: formatCount(step.done),
-          total: formatCount(step.total),
           bytes: formatBytes(step.total_bytes),
         }),
       );
@@ -167,7 +209,24 @@ export function SpacePanel({
       gone = true;
       stop?.();
     };
-  }, [t, formatCount, formatBytes]);
+  }, [tn, formatCount, formatBytes]);
+
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLocaleLowerCase(locale);
+    const matches = (item: { path: string }) => item.path.toLocaleLowerCase(locale).includes(needle);
+    const byName = (a: { path: string }, b: { path: string }) =>
+      baseName(a.path).localeCompare(baseName(b.path), locale, { numeric: true }) ||
+      a.path.localeCompare(b.path, locale);
+    const files = (result?.files ?? []).filter(matches).sort((a, b) =>
+      sort === "name" ? byName(a, b) :
+      sort === "modified" ? (b.modified ?? -Infinity) - (a.modified ?? -Infinity) || byName(a, b) :
+      b.bytes - a.bytes || byName(a, b),
+    );
+    const folders = (result?.folders ?? []).filter(matches).sort((a, b) =>
+      sort === "name" ? byName(a, b) : b.bytes - a.bytes || byName(a, b),
+    );
+    return { files, folders };
+  }, [result, query, sort, locale]);
 
   if (inSandbox) {
     return (
@@ -185,32 +244,64 @@ export function SpacePanel({
     );
   }
 
-  async function onMeasure() {
-    if (pending.current) return;
+  async function onMeasure(target?: { kind: ExploreKind; index: number }) {
+    if (pending.current || operationDisabled) return;
+    pending.current = true;
+    const operationId = crypto.randomUUID();
+    activeOperation.current = operationId;
+    setCancelling(false);
     setBusy(true);
+    onBusyChange?.(true);
     setError(null);
     setProgress(null);
-    pending.current = true;
     setAnnouncement(t("announce.measuring"));
     try {
-      const measured = await spaceScan();
+      const measured = target && result
+        ? await spaceExplore(result.scan_id, target.kind, target.index, operationId)
+        : await spaceScan(operationId);
       setResult(measured);
+      const now = new Date();
+      if (!target) overviewMeasuredAt.current = now;
+      setMeasuredAt(target?.kind === "overview" ? overviewMeasuredAt.current : now);
       setAnnouncement(
-        t("announce.spaceDone", {
-          bytes: formatBytes(measured.roots.reduce((sum, r) => sum + r.bytes, 0)),
-          count: formatCount(measured.roots.length),
+        tn("announce.spaceDone", measured.scope ? 1 : measured.roots.length, {
+          bytes: formatBytes(measured.scope?.bytes ?? measured.roots.reduce((sum, r) => sum + r.bytes, 0)),
         }),
       );
     } catch (err) {
-      setError(String(err));
-      setAnnouncement(t("space.error"));
+      if (String(err).includes("operation-cancelled")) {
+        // A stop the user asked for, not a failure: the back end keeps the
+        // last result, so its rows and their Explorer handles stay valid.
+        setAnnouncement(t("operation.cancelledSpace"));
+      } else {
+        setError(String(err));
+        setAnnouncement(t("space.error"));
+      }
     } finally {
+      activeOperation.current = null;
+      setCancelling(false);
       pending.current = false;
       setBusy(false);
+      onBusyChange?.(false);
     }
   }
 
-  const total = result ? result.roots.reduce((sum, r) => sum + r.bytes, 0) : 0;
+  async function requestCancel() {
+    const id = activeOperation.current;
+    if (!id || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelOperation(id);
+    } catch (err) {
+      if (activeOperation.current === id) { setCancelling(false); toastError(err, t, "operation.cancelFailed"); }
+    }
+  }
+
+  const total = result ? (result.scope?.bytes ?? result.roots.reduce((sum, r) => sum + r.bytes, 0)) : 0;
+  const selectLocation = (name: string) => {
+    const index = result?.roots.findIndex((root) => root.name === name) ?? -1;
+    void onMeasure(name === "all" ? { kind: "overview", index: 0 } : { kind: "root", index });
+  };
   const largest = result ? Math.max(0, ...result.roots.map((r) => r.bytes)) : 0;
   const percent = progress && progress.total > 0 ? (progress.done / progress.total) * 100 : 0;
   const still = prefersReducedMotion();
@@ -222,7 +313,7 @@ export function SpacePanel({
           {announcement}
         </p>
 
-        <section className="flex flex-col gap-5 rounded-lg border bg-card p-5">
+        <section className="flex flex-col gap-5 rounded-xl border bg-card p-5 shadow-sm">
           <div className="flex items-start justify-between gap-6">
             <div className="min-w-0">
               <p className="eyebrow text-muted-foreground">{t("space.total")}</p>
@@ -245,7 +336,7 @@ export function SpacePanel({
                 </p>
               )}
             </div>
-            <Button size="lg" onClick={() => void onMeasure()} aria-busy={busy} disabled={busy}>
+            <Button size="lg" onClick={() => void onMeasure()} aria-busy={busy} disabled={busy || operationDisabled}>
               {busy ? (
                 <>
                   <Loader2 className="size-4 animate-spin" />
@@ -259,7 +350,15 @@ export function SpacePanel({
 
           {busy ? (
             <div data-testid="space-status" className="flex flex-col gap-2.5">
-              <div className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted">
+              {/* No value before the first event: the total is not known yet. */}
+              <div
+                role="progressbar"
+                aria-label={t("space.measuring")}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progress ? Math.round(percent) : undefined}
+                className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted"
+              >
                 <div
                   data-testid="space-progress-bar"
                   className="h-full rounded-[5px]"
@@ -291,17 +390,110 @@ export function SpacePanel({
                   t("space.measuring")
                 )}
               </p>
+              <Button
+                variant="outline"
+                className="self-start"
+                disabled={cancelling}
+                onClick={() => void requestCancel()}
+              >
+                {t(cancelling ? "operation.cancelling" : "operation.cancel")}
+              </Button>
             </div>
           ) : result ? (
-            <ul className="flex flex-col gap-3">
-              {result.roots.map((root) => (
-                <RootBar key={root.name} root={root} largest={largest} still={still} />
+            <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+              {result.roots.map((root, index) => (
+                <RootBar
+                  key={root.name}
+                  root={root}
+                  largest={largest}
+                  still={still}
+                  selected={location === root.name}
+                  disabled={operationDisabled}
+                  onSelect={() => void onMeasure(location === root.name ? { kind: "overview", index: 0 } : { kind: "root", index })}
+                />
               ))}
             </ul>
           ) : (
             <p className="text-sm text-muted-foreground">{t("space.empty")}</p>
           )}
         </section>
+
+        {result && !busy && (
+          <>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="rounded-lg border bg-card px-4 py-3">
+                <p className="text-xs text-muted-foreground">{t("space.fileCount")}</p>
+                <p className="mt-1 font-mono tnum text-xl font-semibold">
+                  {formatCount(result.scope?.files ?? result.roots.reduce((sum, root) => sum + root.files, 0))}
+                </p>
+              </div>
+              <div className="rounded-lg border bg-card px-4 py-3">
+                <p className="text-xs text-muted-foreground">{t("space.folderCount")}</p>
+                <p className="mt-1 font-mono tnum text-xl font-semibold">{formatCount(result.scope ? 1 : result.roots.length)}</p>
+              </div>
+            </div>
+            <section className="flex flex-col gap-2" aria-label={t("space.search")}>
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label={t("space.search")}
+                  placeholder={t("space.search")}
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  className="h-9 w-full rounded-md border bg-card pr-3 pl-9 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label={t("space.location")}
+                  value={location}
+                  disabled={operationDisabled}
+                  onChange={(event) => selectLocation(event.target.value)}
+                  className="h-9 rounded-md border bg-card px-3 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring"
+                >
+                  <option value="all">{t("space.allLocations")}</option>
+                  {location === "folder" && <option value="folder">{baseName(result.scope!.path)}</option>}
+                  {result.roots.map((root) => (
+                    <option key={root.name} value={root.name}>
+                      {root.name in ROOT_LABEL ? t(ROOT_LABEL[root.name]) : root.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label={t("space.sort")}
+                  value={sort}
+                  onChange={(event) => setSort(event.target.value as typeof sort)}
+                  className="h-9 rounded-md border bg-card px-3 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring"
+                >
+                  <option value="size">{t("space.sort.size")}</option>
+                  <option value="name">{t("space.sort.name")}</option>
+                  <option value="modified">{t("space.sort.modified")}</option>
+                </select>
+                {(query || location !== "all" || sort !== "size") && (
+                  <Button variant="ghost" size="sm" disabled={operationDisabled} onClick={() => { setQuery(""); setSort("size"); if (result.scope) selectLocation("all"); }}>
+                    {t("common.resetFilters")}
+                  </Button>
+                )}
+                <p className="ml-auto text-xs text-muted-foreground" role="status">
+                  {t("space.filtered", { files: tn("space.shownFiles", filtered.files.length), folders: tn("space.shownFolders", filtered.folders.length) })}
+                </p>
+              </div>
+              {result.scope && <p data-testid="space-scope" className="break-all text-sm font-medium">{t("space.scope", { path: result.scope.path })}</p>}
+              <p className="text-xs text-muted-foreground">{t("space.topLimit")}</p>
+              {measuredAt && (
+                <p className="text-xs text-muted-foreground">
+                  {t("space.measuredAt", { time: measuredAt.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) })}
+                </p>
+              )}
+            </section>
+            {filtered.files.length === 0 && filtered.folders.length === 0 && (
+              <p data-testid="space-no-matches" className="rounded-lg border border-dashed p-5 text-sm text-muted-foreground">
+                {t("space.noMatches")}
+              </p>
+            )}
+          </>
+        )}
 
         {error && (
           <div
@@ -330,7 +522,7 @@ export function SpacePanel({
           </p>
         )}
 
-        {result && result.files.length > 0 && (
+        {result && !busy && filtered.files.length > 0 && (
           <section data-testid="space-files" className="flex flex-col gap-3">
             <h2 className="text-base font-semibold tracking-tight">{t("space.files")}</h2>
             <div className="overflow-hidden rounded-lg border bg-card">
@@ -353,7 +545,7 @@ export function SpacePanel({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {result.files.map((file) => (
+                  {filtered.files.map((file) => (
                     <TableRow key={file.index} data-testid={`space-file-${file.index}`}>
                       <TableCell className="h-11 px-4 font-mono text-xs text-muted-foreground">
                         <div className="truncate" title={file.path}>
@@ -369,7 +561,7 @@ export function SpacePanel({
                           : formatDate(file.modified, locale)}
                       </TableCell>
                       <TableCell className="h-11 px-4 text-right">
-                        <RevealButton kind="file" index={file.index} path={file.path} />
+                        <RevealButton kind="file" index={file.index} path={file.path} scanId={result.scan_id} disabled={operationDisabled} />
                       </TableCell>
                     </TableRow>
                   ))}
@@ -379,7 +571,7 @@ export function SpacePanel({
           </section>
         )}
 
-        {result && result.folders.length > 0 && (
+        {result && !busy && filtered.folders.length > 0 && (
           <section data-testid="space-folders" className="flex flex-col gap-3">
             <h2 className="text-base font-semibold tracking-tight">{t("space.folders")}</h2>
             <div className="overflow-hidden rounded-lg border bg-card">
@@ -402,12 +594,12 @@ export function SpacePanel({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {result.folders.map((folder) => (
+                  {filtered.folders.map((folder) => (
                     <TableRow key={folder.index} data-testid={`space-folder-${folder.index}`}>
                       <TableCell className="h-11 px-4 font-mono text-xs text-muted-foreground">
-                        <div className="truncate" title={folder.path}>
+                        <button type="button" className="block max-w-full truncate text-left underline decoration-dotted underline-offset-4 outline-none focus-visible:ring-3 focus-visible:ring-ring" title={folder.path} aria-label={t("space.exploreNamed", { name: baseName(folder.path) })} disabled={operationDisabled} onClick={() => void onMeasure({ kind: "folder", index: folder.index })}>
                           {folder.path}
-                        </div>
+                        </button>
                       </TableCell>
                       <TableCell className="h-11 px-4 text-right font-mono tnum text-sm">
                         {formatBytes(folder.bytes)}
@@ -416,7 +608,7 @@ export function SpacePanel({
                         {tn("space.rootFiles", folder.files)}
                       </TableCell>
                       <TableCell className="h-11 px-4 text-right">
-                        <RevealButton kind="folder" index={folder.index} path={folder.path} />
+                        <RevealButton kind="folder" index={folder.index} path={folder.path} scanId={result.scan_id} disabled={operationDisabled} />
                       </TableCell>
                     </TableRow>
                   ))}

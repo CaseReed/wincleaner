@@ -1,6 +1,7 @@
+use crate::cancellation::Cancellation;
 use crate::rules::{
-    canonical_profile_with, long_path, resolved_excludes_with, resolved_paths_with, system_env,
-    EnvLookup, Rule, RuleError, RuleKind,
+    canonical_profile_with, long_path, meets_min_age, resolved_excludes_with, resolved_paths_with,
+    system_env, EnvLookup, Rule, RuleError, RuleKind,
 };
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,10 @@ pub struct ScanResult {
     pub file_count: u64,
     pub total_bytes: u64,
     pub paths: Vec<String>,
+    /// Sizes from the same walk, aligned with paths. Kept in Rust for unique
+    /// selection totals and paged details; never sent wholesale to the webview.
+    #[serde(skip)]
+    pub path_bytes: Vec<u64>,
     pub skipped: u32,
     /// True when this rule's figures were reused from the Recycle Bin cache
     /// instead of measured (`recycle_cache.rs`). Only the Recycle Bin rule can
@@ -88,6 +93,21 @@ pub(crate) struct WalkRoot {
     pub depth: Option<usize>,
 }
 
+/// Whether a directory entry's name reopens as itself.
+///
+/// The walk builds each path from the enumerated name, and every later step —
+/// the include and exclude match, `clean::deletable_path`, the delete call —
+/// reopens it through Win32, which strips a trailing dot or space: `keep.`
+/// opens `keep`. An exclusion written for `keep` does not match `keep.\a.txt`,
+/// and deleting that path removes `keep\a.txt`. A name that is not valid
+/// Unicode (an unpaired surrogate) only survives as a lossy `U+FFFD` spelling,
+/// which names another file or none. Such entries are skipped and counted,
+/// never listed.
+pub(crate) fn reopens_as_itself(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| !name.ends_with(['.', ' ']))
+}
+
 /// Walk roots of a pattern.
 ///
 /// `glob_root` alone cuts at the first wildcard: for `User Data/*/Cache/**/*`
@@ -100,7 +120,7 @@ pub(crate) struct WalkRoot {
 ///
 /// An entry that is not a real directory (junction, link) is never expanded:
 /// `DirEntry::file_type` does not follow links.
-fn pattern_roots(pattern: &str) -> Vec<WalkRoot> {
+fn pattern_roots(pattern: &str, cancellation: &Cancellation) -> Vec<WalkRoot> {
     let segs: Vec<&str> = pattern.split('/').collect();
     let mut i = 0;
     let mut base = String::new();
@@ -129,15 +149,26 @@ fn pattern_roots(pattern: &str) -> Vec<WalkRoot> {
         let matcher = glob.compile_matcher();
         let mut next = Vec::new();
         for root in &current {
+            if cancellation.is_cancelled() {
+                return Vec::new();
+            }
             let Ok(entries) = std::fs::read_dir(root.replace('/', "\\")) else {
                 continue;
             };
             for e in entries.flatten() {
+                if cancellation.is_cancelled() {
+                    return Vec::new();
+                }
                 if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     continue;
                 }
-                let name = e.file_name().to_string_lossy().to_string();
-                if matcher.is_match(&name) {
+                // Never a root under a name Win32 reopens as another folder.
+                let file_name = e.file_name();
+                let Some(name) = file_name.to_str().filter(|_| reopens_as_itself(&file_name))
+                else {
+                    continue;
+                };
+                if matcher.is_match(name) {
                     next.push(format!("{root}/{name}"));
                 }
             }
@@ -313,49 +344,80 @@ pub(crate) fn confined_root(win_root: &str, profile_canon: &Path) -> Containment
 }
 
 /// Minimal walk roots for a set of patterns.
+#[cfg(test)]
 pub(crate) fn walk_roots(patterns: &[String]) -> Vec<WalkRoot> {
+    walk_roots_cancellable(patterns, &Cancellation::default())
+}
+
+pub(crate) fn walk_roots_cancellable(
+    patterns: &[String],
+    cancellation: &Cancellation,
+) -> Vec<WalkRoot> {
     let mut all: Vec<WalkRoot> = patterns
         .iter()
-        .flat_map(|p| pattern_roots(&to_slash(p)))
+        .take_while(|_| !cancellation.is_cancelled())
+        .flat_map(|p| pattern_roots(&to_slash(p), cancellation))
         .collect();
-    all.sort_by(|a, b| a.path.cmp(&b.path));
+    // Case-folded, both the sort and the containment test: Windows names are
+    // case-insensitive and Winapp2 spells one folder several ways (`DropBox`,
+    // `Dropbox`). Compared as written, a parent and its child spelled
+    // differently were both walked, and a file at the depth they share was
+    // listed twice.
+    all.sort_by_cached_key(|r| r.path.to_lowercase());
 
-    let mut minimal: Vec<WalkRoot> = Vec::new();
+    let mut minimal: Vec<(String, WalkRoot)> = Vec::new();
     for r in all {
+        if cancellation.is_cancelled() {
+            return Vec::new();
+        }
         // A root contained in another would be walked twice: it is absorbed,
         // raising the depth ceiling of the one containing it accordingly. The
         // sort puts parents before their children.
+        let folded = r.path.to_lowercase();
         let parent = minimal
             .iter_mut()
-            .find(|p| r.path == p.path || r.path.starts_with(&format!("{}/", p.path)));
+            .find(|(p, _)| folded == *p || folded.starts_with(&format!("{p}/")));
         match parent {
-            Some(p) => {
+            Some((_, p)) => {
                 let gap = r.path.matches('/').count() - p.path.matches('/').count();
                 p.depth = match (p.depth, r.depth) {
                     (Some(a), Some(b)) => Some(a.max(b + gap)),
                     _ => None,
                 };
             }
-            None => minimal.push(r),
+            None => minimal.push((folded, r)),
         }
     }
-    minimal
+    minimal.into_iter().map(|(_, root)| root).collect()
 }
 
+/// Files kept by the walk, keyed on the case-folded path and holding the path
+/// as walked and its size: one file is one entry whatever spelling of its
+/// folder reached it.
+type Found = BTreeMap<String, (String, u64)>;
+
 /// Walks the rule patterns and returns, for each retained file, its Windows
-/// path and its size. Unreadable entries, refused roots and reparse points
-/// encountered are counted in `skipped` and never propagated.
+/// path and its size. Unreadable entries, refused roots, reparse points met on
+/// the way (junctions and symbolic links included) and names Win32 would
+/// reopen as another entry (`reopens_as_itself`) are counted in `skipped` and
+/// never propagated. A file is only counted when the rule would have taken it.
 fn collect(
     patterns: &[String],
     excludes: &[String],
     profile_canon: &Path,
-) -> Result<(BTreeMap<String, u64>, u32), RuleError> {
+    min_age_hours: u32,
+    cancellation: &Cancellation,
+) -> Result<(Found, u32), RuleError> {
     let include = build_set(patterns)?;
     let exclude = build_set(excludes)?;
-    let mut found: BTreeMap<String, u64> = BTreeMap::new();
+    let mut found = Found::new();
     let mut skipped: u32 = 0;
+    let now = std::time::SystemTime::now();
 
-    for root in walk_roots(patterns) {
+    for root in walk_roots_cancellable(patterns, cancellation) {
+        if cancellation.is_cancelled() {
+            return Err(RuleError::Cancelled);
+        }
         let win_root = root.path.replace('/', "\\");
         match confined_root(&win_root, profile_canon) {
             Containment::Walkable => {}
@@ -367,9 +429,11 @@ fn collect(
         }
 
         // `follow_links(false)` already stops junctions and symbolic links
-        // under the root; `filter_entry` closes the other reparse points
-        // (cloud placeholders, containers), which Rust does not classify as
-        // links and into which `walkdir` would descend.
+        // under the root (counted here, so the report says they were met);
+        // `filter_entry` closes the other reparse points (cloud placeholders,
+        // containers), which Rust does not classify as links and into which
+        // `walkdir` would descend, and the folders whose name Win32 reopens
+        // as another one.
         let reparse_skipped = std::cell::Cell::new(0u32);
         let mut walk = WalkDir::new(&win_root).follow_links(false);
         // A pattern without `**` cannot match anything deeper than its number
@@ -378,18 +442,23 @@ fn collect(
             walk = walk.max_depth(depth);
         }
         let walk = walk.into_iter().filter_entry(|e| {
-            if e.depth() > 0 && e.file_type().is_dir() {
-                if let Ok(md) = e.metadata() {
-                    if is_reparse_point(&md) {
-                        reparse_skipped.set(reparse_skipped.get() + 1);
-                        return false;
-                    }
-                }
+            if e.depth() == 0 {
+                return true;
             }
-            true
+            let refused = e.file_type().is_symlink()
+                || (e.file_type().is_dir()
+                    && (!reopens_as_itself(e.file_name())
+                        || e.metadata().is_ok_and(|md| is_reparse_point(&md))));
+            if refused {
+                reparse_skipped.set(reparse_skipped.get() + 1);
+            }
+            !refused
         });
 
         for entry in walk {
+            if cancellation.is_cancelled() {
+                return Err(RuleError::Cancelled);
+            }
             let entry = match entry {
                 Ok(e) => e,
                 Err(err) => {
@@ -410,14 +479,27 @@ fn collect(
             if !include.is_match(&slash) || exclude.is_match(&slash) {
                 continue;
             }
+            if !reopens_as_itself(entry.file_name()) {
+                skipped += 1;
+                continue;
+            }
             match entry.metadata() {
-                Ok(md) => {
-                    found.insert(win_path, md.len());
+                // A cloud placeholder or another reparse-point file:
+                // `clean::deletable_path` refuses it, so it is not offered.
+                Ok(md) if is_reparse_point(&md) => skipped += 1,
+                Ok(md) if meets_min_age(min_age_hours, md.modified().ok(), now) => {
+                    found
+                        .entry(win_path.to_lowercase())
+                        .or_insert((win_path, md.len()));
                 }
+                Ok(_) => {}
                 Err(_) => skipped += 1,
             }
         }
         skipped += reparse_skipped.get();
+    }
+    if cancellation.is_cancelled() {
+        return Err(RuleError::Cancelled);
     }
     Ok((found, skipped))
 }
@@ -427,8 +509,24 @@ pub fn scan_rule_with_api(
     lookup: EnvLookup,
     recycle: RecycleQuery,
 ) -> Result<ScanResult, RuleError> {
+    scan_rule_cancellable(rule, lookup, recycle, &Cancellation::default())
+}
+
+pub fn scan_rule_cancellable(
+    rule: &Rule,
+    lookup: EnvLookup,
+    recycle: RecycleQuery,
+    cancellation: &Cancellation,
+) -> Result<ScanResult, RuleError> {
+    if cancellation.is_cancelled() {
+        return Err(RuleError::Cancelled);
+    }
     if rule.kind == RuleKind::RecycleBin {
-        return Ok(match recycle() {
+        let queried = recycle();
+        if cancellation.is_cancelled() {
+            return Err(RuleError::Cancelled);
+        }
+        return Ok(match queried {
             Ok((count, bytes)) => ScanResult {
                 rule_id: rule.id.clone(),
                 file_count: count,
@@ -436,6 +534,7 @@ pub fn scan_rule_with_api(
                 paths: Vec::new(),
                 skipped: 0,
                 cached: false,
+                path_bytes: Vec::new(),
             },
             Err(_) => ScanResult {
                 rule_id: rule.id.clone(),
@@ -444,6 +543,7 @@ pub fn scan_rule_with_api(
                 paths: Vec::new(),
                 skipped: 1,
                 cached: false,
+                path_bytes: Vec::new(),
             },
         });
     }
@@ -451,14 +551,21 @@ pub fn scan_rule_with_api(
     let patterns = resolved_paths_with(rule, lookup)?;
     let excludes = resolved_excludes_with(rule, lookup)?;
     let profile_canon = canonical_profile_with(lookup)?;
-    let (found, skipped) = collect(&patterns, &excludes, &profile_canon)?;
+    let (found, skipped) = collect(
+        &patterns,
+        &excludes,
+        &profile_canon,
+        rule.min_age_hours,
+        cancellation,
+    )?;
     Ok(ScanResult {
         rule_id: rule.id.clone(),
         file_count: found.len() as u64,
-        total_bytes: found.values().sum(),
-        paths: found.keys().cloned().collect(),
+        total_bytes: found.values().map(|(_, bytes)| bytes).sum(),
+        paths: found.values().map(|(path, _)| path.clone()).collect(),
         skipped,
         cached: false,
+        path_bytes: found.values().map(|(_, bytes)| *bytes).collect(),
     })
 }
 
@@ -515,6 +622,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cancellation_during_path_resolution_discards_the_walk() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let cancellation = Cancellation::default();
+        let cancelling_lookup = |name: &str| {
+            cancellation.cancel();
+            lookup(name)
+        };
+        let result = scan_rule_cancellable(
+            &temp_rule(vec![r"%TEMP%\**\*"], vec![]),
+            &cancelling_lookup,
+            &|| panic!("file rule must not query the bin"),
+            &cancellation,
+        );
+        assert_eq!(result.unwrap_err(), RuleError::Cancelled);
+    }
+
+    #[test]
+    fn cancellation_discards_a_recycle_query_that_was_already_in_flight() {
+        let mut rule = temp_rule(vec![], vec![]);
+        rule.kind = RuleKind::RecycleBin;
+        let cancellation = Cancellation::default();
+        let result = scan_rule_cancellable(
+            &rule,
+            &|_| None,
+            &|| {
+                cancellation.cancel();
+                Ok((500, 1024))
+            },
+            &cancellation,
+        );
+        assert_eq!(result.unwrap_err(), RuleError::Cancelled);
+    }
+
     fn temp_rule(paths: Vec<&str>, exclude: Vec<&str>) -> Rule {
         Rule {
             id: "windows.temp".into(),
@@ -522,6 +664,7 @@ mod tests {
             label: "Temporary files".into(),
             paths: paths.into_iter().map(String::from).collect(),
             exclude: exclude.into_iter().map(String::from).collect(),
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::Files,
             default_checked: true,
@@ -614,6 +757,57 @@ mod tests {
         assert_eq!(res.file_count, 1, "paths = {:?}", res.paths);
         assert!(res.paths[0].ends_with("a.txt"));
         assert!(res.paths.iter().all(|p| !p.contains("precious")));
+        assert_eq!(res.skipped, 1, "the junction met must be reported");
+    }
+
+    /// Win32 strips a trailing dot or space from every name it opens, and a
+    /// verbatim (`\\?\`) path creates such names anyway. Listed as walked,
+    /// `keep.\a.txt` escaped the exclusion written for `keep` and reopened as
+    /// `keep\a.txt`; `x.txt.` reopened as `x.txt`; a name holding an unpaired
+    /// surrogate was listed under a lossy `U+FFFD` spelling naming no file.
+    #[test]
+    fn a_name_win32_reopens_as_another_is_never_listed() {
+        use std::os::windows::ffi::OsStringExt;
+        let dir = fake_profile();
+        let temp = dir.path().join(r"AppData\Local\Temp");
+        fs::create_dir(temp.join("keep")).unwrap();
+        fs::write(temp.join(r"keep\a.txt"), b"keep").unwrap();
+        let verbatim = fs::canonicalize(&temp).unwrap();
+        let dotted = verbatim.join("keep.");
+        fs::create_dir(&dotted).unwrap();
+        fs::write(dotted.join("b.txt"), b"bb").unwrap();
+        let trailing = verbatim.join("x.txt.");
+        fs::write(&trailing, b"xx").unwrap();
+        let unpaired = temp.join(std::ffi::OsString::from_wide(&[
+            0xD800,
+            b'u' as u16,
+            b'.' as u16,
+            b't' as u16,
+            b'x' as u16,
+            b't' as u16,
+        ]));
+        fs::write(&unpaired, b"uu").unwrap();
+
+        let lookup = lookup_for(dir.path());
+        let rule = temp_rule(vec![r"%TEMP%\**\*"], vec![r"%TEMP%\keep\**"]);
+        let res = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
+        // Removed through their verbatim names before asserting, so a failure
+        // leaves nothing the temp folder's own cleanup cannot name.
+        fs::remove_file(dotted.join("b.txt")).unwrap();
+        fs::remove_dir(&dotted).unwrap();
+        fs::remove_file(&trailing).unwrap();
+        fs::remove_file(&unpaired).unwrap();
+
+        assert_eq!(res.file_count, 3, "paths = {:?}", res.paths);
+        assert!(
+            res.paths
+                .iter()
+                .all(|p| !p.contains(r"keep.\") && !p.contains("x.txt") && !p.contains('\u{FFFD}')),
+            "paths = {:?}",
+            res.paths
+        );
+        assert_eq!(res.skipped, 3, "the refused names must be reported");
+        assert!(temp.join(r"keep\a.txt").exists());
     }
 
     #[test]
@@ -845,6 +1039,44 @@ mod tests {
         assert_eq!(roots[0].depth, Some(2));
     }
 
+    /// Winapp2 spells one folder two ways in a single entry (`CyberLink` and
+    /// `Cyberlink`, `DropBox` and `Dropbox`). Sorted and compared as written,
+    /// a child sorted after a sibling of its parent and was walked as a
+    /// second root; case-folded, it is absorbed.
+    #[test]
+    fn roots_spelled_with_another_case_are_absorbed_too() {
+        let roots = walk_roots(&[
+            r"C:\Users\T\AppData\Roaming\DropBox\*.db".to_string(),
+            r"C:\Users\T\AppData\Roaming\DropBox\Bin\*.log".to_string(),
+            r"C:\Users\T\AppData\Roaming\Dropbox\installer\*".to_string(),
+        ]);
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert_eq!(roots[0].path, "C:/Users/T/AppData/Roaming/DropBox");
+        assert_eq!(roots[0].depth, Some(2));
+
+        let roots = walk_roots(&[
+            r"C:\Users\T\AppData\Roaming\DropBox\*.db".to_string(),
+            r"C:\Users\T\AppData\Roaming\Dropbox\installer\**\*".to_string(),
+            r"C:\Users\T\AppData\Roaming\DROPBOX\logs\*.log".to_string(),
+        ]);
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert!(roots[0]
+            .path
+            .eq_ignore_ascii_case("C:/Users/T/AppData/Roaming/Dropbox"));
+        assert_eq!(roots[0].depth, None);
+    }
+
+    /// Two spellings of one folder reaching the same file keep one entry.
+    #[test]
+    fn one_file_reached_under_two_spellings_is_listed_once() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let rule = temp_rule(vec![r"%TEMP%\SUB\*.txt", r"%TEMP%\sub\b.txt"], vec![]);
+        let r = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
+        assert_eq!(r.file_count, 1, "{:?}", r.paths);
+        assert_eq!(r.total_bytes, 5);
+    }
+
     #[test]
     fn glob_root_cuts_at_the_first_wildcard() {
         assert_eq!(glob_root("C:/Users/T/Temp/**/*"), "C:/Users/T/Temp");
@@ -919,6 +1151,38 @@ mod tests {
         assert_eq!(res.total_bytes, 3 + 5 + 7);
         assert_eq!(res.skipped, 0);
         assert_eq!(res.paths.len(), 3);
+    }
+
+    #[test]
+    fn native_temp_retention_scans_only_old_files() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let temp = dir.path().join(r"AppData\Local\Temp");
+        let old = temp.join("a.txt");
+        let future = temp.join("sub").join("b.txt");
+        let now = std::time::SystemTime::now();
+        let two_days = std::time::Duration::from_secs(48 * 3600);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(now - two_days)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&future)
+            .unwrap()
+            .set_modified(now + two_days)
+            .unwrap();
+
+        let rules = crate::rules::load_rules_with(crate::rules::RULES_TOML, &lookup).unwrap();
+        let rule = rules.iter().find(|rule| rule.id == "windows.temp").unwrap();
+        assert_eq!(rule.min_age_hours, 24);
+        let scan = scan_rule_with_api(rule, &lookup, &no_recycle).unwrap();
+        assert_eq!(scan.paths, vec![old.to_string_lossy().to_string()]);
+        assert_eq!(scan.total_bytes, 3);
+        assert_eq!(scan.path_bytes, vec![3]);
+        assert!(future.exists());
     }
 
     #[test]
@@ -1004,6 +1268,7 @@ mod tests {
             label: "Recycle Bin".into(),
             paths: vec![],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::RecycleBin,
             default_checked: false,
@@ -1031,6 +1296,7 @@ mod tests {
             label: "Recycle Bin".into(),
             paths: vec![],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::RecycleBin,
             default_checked: false,

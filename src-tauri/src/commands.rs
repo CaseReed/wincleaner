@@ -1,6 +1,7 @@
-use crate::clean::{
-    clean_rule, clean_rule_with_trash, CleanMode, CleanReport, CleanTick, SkippedItem,
-};
+pub use crate::analysis::LastPaths;
+use crate::analysis::ScanSummary;
+use crate::cancellation::{Cancellation, Operations, CANCELLED};
+use crate::clean::{CleanMode, CleanReport, CleanTick, SkippedItem};
 use crate::exclusions::{self, Exclusion, Scope};
 use crate::rules::{embedded_rules, system_env, Risk, Rule, RuleKind};
 use crate::sandbox::{
@@ -8,8 +9,7 @@ use crate::sandbox::{
     sandbox_recycle_query, sandbox_trash, verify, Fixture, Orphan, SandboxManifest, SandboxSummary,
     SandboxVerdict, SANDBOX_PREFIX,
 };
-use crate::scan::{scan_rule_with_api, ScanResult};
-use crate::space::{launch_explorer, scan_space, SpaceProgress, SpaceResult};
+use crate::scan::ScanResult;
 use crate::startup::StartupEntry;
 use crate::update::{check_with, http_get, UpdateCheck, LATEST_RELEASE_URL};
 use serde::{Deserialize, Serialize};
@@ -125,7 +125,7 @@ pub struct RunningRule {
 /// feedback is a disabled button reading "Cleaning…".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanProgress {
-    /// Rules finished or in flight, this one included. Starts at 1.
+    /// Rules actually finished. The current rule is excluded from mid-rule events.
     pub done_rules: u32,
     /// Rules this clean will go through. `done_rules == total_rules` marks the
     /// last event.
@@ -139,6 +139,7 @@ pub struct CleanProgress {
     /// cannot make the running total drift. Same for `bytes_freed`.
     pub files_deleted: u64,
     pub bytes_freed: u64,
+    pub bytes_recycled: u64,
 }
 
 /// How many files a rule has to delete before it says so again. One event per
@@ -182,10 +183,16 @@ pub fn catalogue() -> Result<&'static Catalogue, String> {
 /// The catalogue holds thousands of Winapp2 rules: a linear scan per requested
 /// id turns "clean everything selected" into thousands of scans of thousands of
 /// rules. The index is built once per call and dropped with it.
+///
+/// A repeated id is kept once, at its first place: the same rule scanned twice
+/// would count its files twice, and cleaned twice would report as failures the
+/// files its first pass already removed.
 fn pick_rules(catalogue: &Catalogue, rule_ids: &[String]) -> Result<Vec<Rule>, String> {
     let by_id: HashMap<&str, &Rule> = catalogue.rules.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut seen = std::collections::HashSet::new();
     rule_ids
         .iter()
+        .filter(|id| seen.insert(id.as_str()))
         .map(|id| {
             by_id
                 .get(id.as_str())
@@ -395,50 +402,81 @@ fn session_of(pid: u32) -> Option<u32> {
     Some(session)
 }
 
+/// Whether a process is this user's, in this logon session: the only ones
+/// the browser banner counts and `quit_browser` ends. When either owner
+/// cannot be read the process is kept: the OS refuses another user's process
+/// anyway, and dropping it would silently leave the browser running. The
+/// session goes the other way: the same account can be logged on twice
+/// (console plus RDP), and the other session's browser has windows we cannot
+/// see, so a process whose session cannot be read is not provably ours.
+fn is_ours<U: PartialEq>(
+    me: Option<&U>,
+    owner: Option<&U>,
+    ours: Option<u32>,
+    theirs: Option<u32>,
+) -> bool {
+    let same_user = match (me, owner) {
+        (Some(me), Some(owner)) => owner == me,
+        _ => true,
+    };
+    let same_session = matches!((ours, theirs), (Some(ours), Some(theirs)) if ours == theirs);
+    same_user && same_session
+}
+
+/// One running process `is_ours` kept.
+struct OwnProcess {
+    pid: u32,
+    /// Lowercase executable name.
+    name: String,
+    /// Empty unless asked for: only `quit_browser` reads the command line.
+    cmd: Vec<String>,
+}
+
+/// This user's processes in this session whose name is one of `names`
+/// (lowercase). Refreshes only the owner, plus the command line when
+/// `with_cmd`, rather than every field `System::new_all` would read.
+fn own_processes(names: &[&str], with_cmd: bool) -> Vec<OwnProcess> {
+    let mut kind = sysinfo::ProcessRefreshKind::nothing().with_user(sysinfo::UpdateKind::Always);
+    if with_cmd {
+        kind = kind.with_cmd(sysinfo::UpdateKind::Always);
+    }
+    let mut system = System::new();
+    system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
+    let me = system
+        .process(sysinfo::Pid::from_u32(std::process::id()))
+        .and_then(|p| p.user_id())
+        .cloned();
+    let ours = session_of(std::process::id());
+    system
+        .processes()
+        .iter()
+        .filter_map(|(pid, p)| {
+            let name = p.name().to_string_lossy().to_lowercase();
+            let wanted = names.contains(&name.as_str())
+                && is_ours(me.as_ref(), p.user_id(), ours, session_of(pid.as_u32()));
+            wanted.then(|| OwnProcess {
+                pid: pid.as_u32(),
+                name,
+                cmd: p
+                    .cmd()
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 /// The real machine behind `quit_browser`.
 struct Machine;
 
 impl ProcessControl for Machine {
     fn list(&self, process: &str) -> Vec<BrowserProcess> {
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            sysinfo::ProcessRefreshKind::nothing()
-                .with_cmd(sysinfo::UpdateKind::Always)
-                .with_user(sysinfo::UpdateKind::Always),
-        );
-        let me = system
-            .process(sysinfo::Pid::from_u32(std::process::id()))
-            .and_then(|p| p.user_id())
-            .cloned();
-        let ours = session_of(std::process::id());
-        system
-            .processes()
-            .iter()
-            .filter(|(_, p)| p.name().to_string_lossy().to_lowercase() == process)
-            // Our own session only. When either owner cannot be read we keep
-            // the process: the OS refuses another user's process anyway, and
-            // dropping it would silently leave the browser running.
-            .filter(|(_, p)| match (&me, p.user_id()) {
-                (Some(me), Some(owner)) => owner == me,
-                _ => true,
-            })
-            // Our own logon session too, and here the unreadable case goes the
-            // other way: the same account can be logged on twice (console plus
-            // RDP), and the other session's browser has windows we cannot see,
-            // so a process whose session cannot be read is not provably ours
-            // and is skipped rather than terminated.
-            .filter(|(pid, _)| match (session_of(pid.as_u32()), ours) {
-                (Some(theirs), Some(ours)) => theirs == ours,
-                _ => false,
-            })
-            .map(|(pid, p)| BrowserProcess {
-                pid: pid.as_u32(),
-                is_child: p
-                    .cmd()
-                    .iter()
-                    .any(|arg| marks_child_process(&arg.to_string_lossy())),
+        own_processes(&[process], true)
+            .into_iter()
+            .map(|p| BrowserProcess {
+                pid: p.pid,
+                is_child: p.cmd.iter().any(|arg| marks_child_process(arg)),
             })
             .collect()
     }
@@ -506,7 +544,7 @@ pub async fn rules_summary(state: tauri::State<'_, SandboxState>) -> Result<Rule
 /// the main thread and freezes the webview event loop while it executes: on a
 /// loaded profile, a disk walk lasting several seconds would make the window
 /// "not responding".
-async fn blocking<T, F>(work: F) -> Result<T, String>
+pub(crate) async fn blocking<T, F>(work: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String> + Send + 'static,
     T: Send + 'static,
@@ -526,6 +564,8 @@ const MAX_SCAN_WORKERS: usize = 8;
 struct ProgressState<'a, 'b> {
     done: u32,
     total_bytes: u64,
+    /// Per-path observations keep overlapping rules from inflating progress.
+    path_bytes: HashMap<String, u64>,
     /// Indices of the rules started and not yet finished.
     running: std::collections::BTreeSet<usize>,
     emit: &'a mut (dyn FnMut(ScanProgress) + Send + 'b),
@@ -552,6 +592,15 @@ pub fn scan_rules_with(
     run: impl Fn(&Rule) -> Result<ScanResult, String> + Sync,
     progress: &mut (dyn FnMut(ScanProgress) + Send),
 ) -> Result<Vec<ScanResult>, String> {
+    scan_rules_cancellable(rules, run, progress, &Cancellation::default())
+}
+
+fn scan_rules_cancellable(
+    rules: &[Rule],
+    run: impl Fn(&Rule) -> Result<ScanResult, String> + Sync,
+    progress: &mut (dyn FnMut(ScanProgress) + Send),
+    cancellation: &Cancellation,
+) -> Result<Vec<ScanResult>, String> {
     let total = rules.len() as u32;
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -570,6 +619,7 @@ pub fn scan_rules_with(
     let progress_state = Mutex::new(ProgressState {
         done: 0,
         total_bytes: 0,
+        path_bytes: HashMap::new(),
         running: std::collections::BTreeSet::new(),
         emit: progress,
     });
@@ -578,6 +628,9 @@ pub fn scan_rules_with(
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
+                if cancellation.is_cancelled() {
+                    return;
+                }
                 let index = next_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if index >= rules.len() {
                     return;
@@ -595,6 +648,7 @@ pub fn scan_rules_with(
                         paths: Vec::new(),
                         skipped: 1,
                         cached: false,
+                        path_bytes: Vec::new(),
                     },
                     None => match run(r) {
                         Ok(result) => result,
@@ -608,10 +662,25 @@ pub fn scan_rules_with(
                         }
                     },
                 };
+                if cancellation.is_cancelled() {
+                    return;
+                }
                 {
                     let mut state = progress_state.lock().unwrap();
                     state.done += 1;
-                    state.total_bytes += result.total_bytes;
+                    if result.paths.is_empty() {
+                        state.total_bytes += result.total_bytes;
+                    } else {
+                        for (path, bytes) in result.paths.iter().zip(&result.path_bytes) {
+                            let observed = state
+                                .path_bytes
+                                .entry(path.replace('/', "\\").to_lowercase())
+                                .or_default();
+                            let growth = bytes.saturating_sub(*observed);
+                            *observed = (*observed).max(*bytes);
+                            state.total_bytes += growth;
+                        }
+                    }
                     state.running.remove(&index);
                     let (done, total_bytes) = (state.done, state.total_bytes);
                     // A `BTreeSet<usize>` iterates in index order, which is
@@ -638,6 +707,9 @@ pub fn scan_rules_with(
         }
     });
 
+    if cancellation.is_cancelled() {
+        return Err(CANCELLED.to_string());
+    }
     if let Some(e) = first_error.into_inner().unwrap() {
         return Err(e);
     }
@@ -659,15 +731,39 @@ pub async fn scan(
     state: tauri::State<'_, SandboxState>,
     last: tauri::State<'_, LastPaths>,
     rule_ids: Vec<String>,
-) -> Result<Vec<ScanResult>, String> {
+    operation_id: String,
+) -> Result<Vec<ScanSummary>, String> {
     let state = state.inner().clone();
     let last = last.inner().clone();
+    let operation = state.cancellations.start(operation_id)?;
     blocking(move || {
-        scan_rules_in(&state, &last, &rule_ids, &mut |step| {
-            let _ = app.emit("scan-progress", step);
-        })
+        scan_rules_snapshot(
+            &state,
+            &last,
+            &rule_ids,
+            &mut |step| {
+                let _ = app.emit("scan-progress", step);
+            },
+            &operation.cancellation,
+        )
     })
     .await
+}
+
+fn scan_rules_snapshot(
+    state: &SandboxState,
+    last: &LastPaths,
+    rule_ids: &[String],
+    progress: &mut (dyn FnMut(ScanProgress) + Send),
+    cancellation: &Cancellation,
+) -> Result<Vec<ScanSummary>, String> {
+    let _permit = operation_lock(state)?;
+    state.invalidate_analysis();
+    let results = scan_rules_resolved_cancellable(state, rule_ids, progress, cancellation)?;
+    if cancellation.is_cancelled() {
+        return Err(CANCELLED.to_string());
+    }
+    Ok(last.record(results, state.revision()))
 }
 
 /// The recycle bin is emptied FIRST, whatever the order in rules.toml or the
@@ -697,8 +793,18 @@ fn cleaning_order(mut rules: Vec<Rule>) -> Vec<Rule> {
 pub fn clean_rules_with(
     rules: Vec<Rule>,
     mode: CleanMode,
+    run: impl FnMut(&Rule, CleanMode, CleanTick) -> Result<CleanReport, String>,
+    progress: &mut dyn FnMut(CleanProgress),
+) -> CleanReport {
+    clean_rules_cancellable(rules, mode, run, progress, &Cancellation::default())
+}
+
+fn clean_rules_cancellable(
+    rules: Vec<Rule>,
+    mode: CleanMode,
     mut run: impl FnMut(&Rule, CleanMode, CleanTick) -> Result<CleanReport, String>,
     progress: &mut dyn FnMut(CleanProgress),
+    cancellation: &Cancellation,
 ) -> CleanReport {
     let ordered = cleaning_order(rules);
     let total_rules = ordered.len() as u32;
@@ -708,14 +814,20 @@ pub fn clean_rules_with(
     // backwards between two rules.
     let mut files = 0u64;
     let mut bytes = 0u64;
+    let mut recycled = 0u64;
     for (index, rule) in ordered.iter().enumerate() {
-        let step = |files_deleted, bytes_freed| CleanProgress {
-            done_rules: index as u32 + 1,
+        if cancellation.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        let step = |done_rules, files_deleted, bytes_freed, bytes_recycled| CleanProgress {
+            done_rules,
             total_rules,
             rule_id: rule.id.clone(),
             label: rule.label.clone(),
             files_deleted,
             bytes_freed,
+            bytes_recycled,
         };
         let outcome = match &rule.unavailable_reason {
             Some(reason) => Err(reason.clone()),
@@ -724,7 +836,14 @@ pub fn clean_rules_with(
                 let mut tick = |deleted: u64, freed: u64| {
                     if deleted >= announced + PROGRESS_EVERY {
                         announced = deleted;
-                        progress(step(files + deleted, bytes + freed));
+                        let to_trash = rule.kind != RuleKind::RecycleBin
+                            && crate::clean::effective_mode(mode, rule.risk) == CleanMode::Trash;
+                        progress(step(
+                            index as u32,
+                            files + deleted,
+                            bytes + if to_trash { 0 } else { freed },
+                            recycled + if to_trash { freed } else { 0 },
+                        ));
                     }
                 };
                 run(rule, mode, &mut tick)
@@ -734,13 +853,23 @@ pub fn clean_rules_with(
             Ok(partial) => {
                 files += partial.deleted;
                 bytes += partial.freed_bytes;
+                recycled += partial.recycled_bytes;
                 report.merge(partial);
             }
             Err(reason) => report
                 .skipped
                 .push(SkippedItem::new(rule.id.clone(), reason)),
         }
-        progress(step(files, bytes));
+        progress(step(
+            index as u32 + u32::from(!report.cancelled),
+            files,
+            bytes,
+            recycled,
+        ));
+        if report.cancelled || cancellation.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
     }
     report
 }
@@ -753,14 +882,26 @@ pub fn clean_rules_with(
 pub async fn clean(
     app: tauri::AppHandle,
     state: tauri::State<'_, SandboxState>,
+    last: tauri::State<'_, LastPaths>,
     rule_ids: Vec<String>,
     mode: CleanMode,
+    scan_id: u64,
+    operation_id: String,
 ) -> Result<CleanReport, String> {
     let state = state.inner().clone();
+    let last = last.inner().clone();
+    let operation = state.cancellations.start(operation_id)?;
     blocking(move || {
-        clean_rules_in(&state, &rule_ids, mode, &mut |step| {
-            let _ = app.emit("clean-progress", step);
-        })
+        clean_rules_checked(
+            &state,
+            &rule_ids,
+            mode,
+            Some((&last, scan_id)),
+            &mut |step| {
+                let _ = app.emit("clean-progress", step);
+            },
+            &operation.cancellation,
+        )
     })
     .await
 }
@@ -775,16 +916,15 @@ pub async fn quit_browser(process: String) -> Result<u32, String> {
 
 /// Async + `spawn_blocking` too: listing every process and walking the
 /// top-level windows once per browser process takes a few hundred
-/// milliseconds on a loaded machine, and it runs at every Analyze.
+/// milliseconds on a loaded machine, and it runs at every Analyze. Counts
+/// the same processes `quit_browser` would end (`is_ours`): another user's
+/// browser is neither in the way of this user's Clean nor ours to close.
 #[tauri::command]
 pub async fn running_browsers() -> Result<Vec<RunningBrowser>, String> {
     blocking(|| {
-        let mut system = System::new_all();
-        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        let processes: Vec<(String, u32)> = system
-            .processes()
-            .iter()
-            .map(|(pid, p)| (p.name().to_string_lossy().to_string(), pid.as_u32()))
+        let processes: Vec<(String, u32)> = own_processes(&BROWSER_PROCESSES, false)
+            .into_iter()
+            .map(|p| (p.name, p.pid))
             .collect();
         Ok(summarise(&processes, &pid_has_visible_window))
     })
@@ -810,23 +950,25 @@ static LAST_CHECK: Mutex<Option<(Instant, UpdateCheck)>> = Mutex::new(None);
 /// rate-limited, malformed...) is a transient failure, not a cached answer —
 /// caching it would make a click that failed once refuse to retry for ten
 /// seconds. A second click after a failure must reach the network again.
+///
+/// The lock is held across `check`: a second call that arrives while the
+/// first is still on the network waits for it and gets its result, rather
+/// than finding no result yet and opening a second connection.
 fn check_for_updates_with(
     state: &Mutex<Option<(Instant, UpdateCheck)>>,
     cooldown: Duration,
     now: Instant,
     check: impl FnOnce() -> Result<UpdateCheck, String>,
 ) -> Result<UpdateCheck, String> {
-    {
-        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, result)) = guard.as_ref() {
-            if now.saturating_duration_since(*at) < cooldown {
-                return Ok(result.clone());
-            }
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, result)) = guard.as_ref() {
+        if now.saturating_duration_since(*at) < cooldown {
+            return Ok(result.clone());
         }
     }
     let result = check();
     if let Ok(ok) = &result {
-        *state.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, ok.clone()));
+        *guard = Some((now, ok.clone()));
     }
     result
 }
@@ -856,8 +998,9 @@ pub async fn list_startup(
 ) -> Result<Vec<StartupEntry>, String> {
     let state = state.inner().clone();
     blocking(move || {
-        refuse_startup_in_sandbox(&state)?;
-        crate::startup::list_startup().map_err(|e| e.to_string())
+        startup_operation(&state, || {
+            crate::startup::list_startup().map_err(|e| e.to_string())
+        })
     })
     .await
 }
@@ -870,8 +1013,9 @@ pub async fn set_startup_enabled(
 ) -> Result<(), String> {
     let state = state.inner().clone();
     blocking(move || {
-        refuse_startup_in_sandbox(&state)?;
-        crate::startup::set_startup_enabled(&id, enabled).map_err(|e| e.to_string())
+        startup_operation(&state, || {
+            crate::startup::set_startup_enabled(&id, enabled).map_err(|e| e.to_string())
+        })
     })
     .await
 }
@@ -920,22 +1064,136 @@ pub const OPERATION_IN_PROGRESS: &str = "operation-in-progress";
 /// transaction and also keeps its store on the same side of a sandbox
 /// transition. The `Arc`s let a command clone the handle and take it into
 /// `spawn_blocking`.
+///
+/// `user_lock` stretches the permit across processes: the single-instance
+/// plugin only answers within one session, and a second copy started from
+/// another session, or as another build, would otherwise clean beside the
+/// first and rewrite the same exclusions store. `None` (the default, used by
+/// the command line and the tests) keeps the permit in-process.
 #[derive(Clone, Default)]
 pub struct SandboxState {
     active: Arc<Mutex<Option<ActiveSandbox>>>,
     operation: Arc<Mutex<()>>,
+    user_lock: Option<Arc<std::path::Path>>,
+    cleaning: Arc<std::sync::atomic::AtomicBool>,
+    revision: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) cancellations: Operations,
+}
+
+/// Whether a Clean is deleting right now. The window reads it on a close
+/// request: closing would end the process between two files, and the report
+/// of what was already removed would be lost with it.
+pub fn is_cleaning(state: &SandboxState) -> bool {
+    state.cleaning.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Sets `cleaning` for one Clean and clears it on every way out, an error or
+/// a panic included.
+struct Cleaning<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> Cleaning<'a> {
+    fn start(state: &'a SandboxState) -> Self {
+        state
+            .cleaning
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Cleaning(&state.cleaning)
+    }
+}
+
+impl Drop for Cleaning<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The lock file `SandboxState::with_user_lock` holds open for each operation,
+/// next to the stores it protects.
+pub const OPERATION_LOCK_FILE: &str = "operation.lock";
+
+impl SandboxState {
+    /// The application's state: the permit also holds
+    /// `<config_dir>\operation.lock` open, unshared, for as long as an
+    /// operation runs. Windows closes the handle when the process ends, so a
+    /// crash never leaves the lock behind.
+    pub fn with_user_lock(config_dir: &std::path::Path) -> Self {
+        SandboxState {
+            user_lock: Some(Arc::from(config_dir.join(OPERATION_LOCK_FILE))),
+            ..SandboxState::default()
+        }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn invalidate_analysis(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn lock(state: &SandboxState) -> std::sync::MutexGuard<'_, Option<ActiveSandbox>> {
     state.active.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn operation_lock(state: &SandboxState) -> Result<std::sync::MutexGuard<'_, ()>, String> {
-    match state.operation.try_lock() {
-        Ok(guard) => Ok(guard),
-        Err(std::sync::TryLockError::WouldBlock) => Err(OPERATION_IN_PROGRESS.to_string()),
-        Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+/// One operation's hold: the in-process permit, then the per-user lock file
+/// when the state has one. Both are released on drop.
+#[derive(Debug)]
+pub(crate) struct Permit<'a> {
+    _process: std::sync::MutexGuard<'a, ()>,
+    _user: Option<std::fs::File>,
+}
+
+pub(crate) fn operation_lock(state: &SandboxState) -> Result<Permit<'_>, String> {
+    let process = match state.operation.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::WouldBlock) => return Err(OPERATION_IN_PROGRESS.to_string()),
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+    };
+    let user = match state.user_lock.as_deref() {
+        Some(path) => user_lock(path)?,
+        None => None,
+    };
+    Ok(Permit {
+        _process: process,
+        _user: user,
+    })
+}
+
+/// Opens the lock file with no sharing: while one process holds it, every
+/// other open fails with `ERROR_SHARING_VIOLATION`, which is the other
+/// operation in progress. Any other failure (a read-only portable folder, a
+/// profile without `%APPDATA%`) leaves the in-process permit alone in charge
+/// rather than refusing every scan: the lock only adds a guarantee.
+fn user_lock(path: &std::path::Path) -> Result<Option<std::fs::File>, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+            Err(OPERATION_IN_PROGRESS.to_string())
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn startup_operation<T>(
+    state: &SandboxState,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _operation = operation_lock(state)?;
+    refuse_startup_in_sandbox(state)?;
+    operation()
 }
 
 /// Enough entropy to keep two runs apart, with no new dependency: the process
@@ -998,7 +1256,18 @@ fn build_sandbox(root: &std::path::Path) -> Result<ActiveSandbox, String> {
 /// Creates the sandbox and switches the engine onto it. Refuses if one is
 /// already active: two sandboxes would mean two catalogues and one verdict.
 pub fn enter_sandbox(state: &SandboxState) -> Result<SandboxSummary, String> {
+    enter_sandbox_in(state, None)
+}
+
+/// `enter_sandbox` that also forgets the last analysis's paths, under the same
+/// permit: cleared after the permit is released, a scan that slipped in
+/// between would see its own fresh results wiped.
+fn enter_sandbox_in(
+    state: &SandboxState,
+    last: Option<&LastPaths>,
+) -> Result<SandboxSummary, String> {
     let _operation = operation_lock(state)?;
+    state.invalidate_analysis();
     let mut guard = lock(state);
     if guard.is_some() {
         return Err("A sandbox is already active. Leave it before creating another.".to_string());
@@ -1020,6 +1289,9 @@ pub fn enter_sandbox(state: &SandboxState) -> Result<SandboxSummary, String> {
         Ok(active) => {
             let summary = active.summary.clone();
             *guard = Some(active);
+            if let Some(last) = last {
+                last.clear();
+            }
             Ok(summary)
         }
         Err(err) => {
@@ -1043,6 +1315,12 @@ pub fn enter_sandbox(state: &SandboxState) -> Result<SandboxSummary, String> {
 /// Clean would then run against the user's own profile with a sandbox banner
 /// on screen.
 pub fn leave_sandbox(state: &SandboxState) -> Result<(), String> {
+    leave_sandbox_in(state, None)
+}
+
+/// `leave_sandbox` that also forgets the sandbox analysis's paths, under the
+/// same permit as the switch itself (see `enter_sandbox_in`).
+fn leave_sandbox_in(state: &SandboxState, last: Option<&LastPaths>) -> Result<(), String> {
     let _operation = operation_lock(state)?;
     let mut guard = lock(state);
     let (root, junctions) = {
@@ -1062,6 +1340,10 @@ pub fn leave_sandbox(state: &SandboxState) -> Result<(), String> {
         )
     })?;
     *guard = None;
+    state.invalidate_analysis();
+    if let Some(last) = last {
+        last.clear();
+    }
     Ok(())
 }
 
@@ -1195,39 +1477,6 @@ pub fn rules_summary_in(state: &SandboxState) -> Result<RulesSummary, String> {
     Ok(catalogue()?.summary)
 }
 
-/// Absolute paths of the last analysis, per rule id.
-///
-/// This is what lets `add_exclusion` take an index instead of a path: the
-/// front end names the file by its position in the list it was handed, and the
-/// path itself is read back here, on the Rust side. Rewritten wholesale at
-/// every analysis — an index only ever means something against the result the
-/// user is actually looking at.
-#[derive(Clone, Default)]
-pub struct LastPaths(Arc<Mutex<HashMap<String, Vec<String>>>>);
-
-impl LastPaths {
-    fn record(&self, results: &[ScanResult]) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        for result in results {
-            guard.insert(result.rule_id.clone(), result.paths.clone());
-        }
-    }
-
-    fn path_at(&self, rule_id: &str, index: usize) -> Option<String> {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(rule_id)?.get(index).cloned()
-    }
-
-    /// Forgets every path. Called when the engine switches between the real
-    /// profile and a sandbox: an index into the other world's last analysis
-    /// would otherwise resolve to one of its paths, and a sandbox file lives
-    /// under the real `%TEMP%`, so it would fold into a valid pattern and land
-    /// in the user's real `exclusions.toml`.
-    fn clear(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-}
-
 /// One exclusion as Settings shows it: the stored entry plus the rule's label,
 /// resolved here so the Settings screen does not have to pull the whole
 /// catalogue (thousands of Winapp2 rules) just to name one rule.
@@ -1270,29 +1519,42 @@ fn update_exclusions_in<T>(
     let (value, changed) = edit(&mut list, active.as_ref())?;
     if changed {
         exclusions::save(&store, &list)?;
+        state.invalidate_analysis();
     }
     Ok(value)
 }
 
+/// A scan whose paths are handed back and kept nowhere: the command line's.
+/// The window's `scan` records them into `LastPaths` instead
+/// (`scan_rules_snapshot`), moving the results rather than copying them.
 pub fn scan_rules_in(
     state: &SandboxState,
-    last: &LastPaths,
     rule_ids: &[String],
     progress: &mut (dyn FnMut(ScanProgress) + Send),
 ) -> Result<Vec<ScanResult>, String> {
     let _operation = operation_lock(state)?;
-    let results = scan_rules_resolved(state, rule_ids, progress)?;
-    last.record(&results);
-    Ok(results)
+    state.invalidate_analysis();
+    scan_rules_resolved(state, rule_ids, progress)
 }
 
-/// The scan itself. Split out so `scan_rules_in` records the paths on one
-/// path out of the function rather than on each branch.
+/// The scan itself, real profile or sandbox.
 fn scan_rules_resolved(
     state: &SandboxState,
     rule_ids: &[String],
     progress: &mut (dyn FnMut(ScanProgress) + Send),
 ) -> Result<Vec<ScanResult>, String> {
+    scan_rules_resolved_cancellable(state, rule_ids, progress, &Cancellation::default())
+}
+
+fn scan_rules_resolved_cancellable(
+    state: &SandboxState,
+    rule_ids: &[String],
+    progress: &mut (dyn FnMut(ScanProgress) + Send),
+    cancellation: &Cancellation,
+) -> Result<Vec<ScanResult>, String> {
+    if cancellation.is_cancelled() {
+        return Err(CANCELLED.to_string());
+    }
     {
         let guard = lock(state);
         if let Some(active) = guard.as_ref() {
@@ -1300,13 +1562,19 @@ fn scan_rules_resolved(
             let store = exclusions::store_path(Some(&active.manifest.root))?;
             exclusions::apply(&mut rules, &exclusions::load(&store)?);
             let lookup = |n: &str| active.fixture.lookup(n);
-            return scan_rules_with(
+            return scan_rules_cancellable(
                 &rules,
                 |r| {
-                    scan_rule_with_api(r, &lookup, &sandbox_recycle_query)
-                        .map_err(|e| e.to_string())
+                    crate::scan::scan_rule_cancellable(
+                        r,
+                        &lookup,
+                        &sandbox_recycle_query,
+                        cancellation,
+                    )
+                    .map_err(|e| e.to_string())
                 },
                 progress,
+                cancellation,
             );
         }
     }
@@ -1322,17 +1590,21 @@ fn scan_rules_resolved(
     // run. Only the Recycle Bin rule ever reaches it, and only it can come
     // back marked `cached`.
     let recycle = crate::recycle_cache::CachedRecycle::new();
-    scan_rules_with(
+    scan_rules_cancellable(
         &rules,
         |r| {
-            let mut result = scan_rule_with_api(r, &system_env, &|| {
-                recycle.query(&crate::scan::query_recycle_bin)
-            })
+            let mut result = crate::scan::scan_rule_cancellable(
+                r,
+                &system_env,
+                &|| recycle.query(&crate::scan::query_recycle_bin),
+                cancellation,
+            )
             .map_err(|e| e.to_string())?;
             result.cached = r.kind == RuleKind::RecycleBin && recycle.was_cached();
             Ok(result)
         },
         progress,
+        cancellation,
     )
 }
 
@@ -1342,7 +1614,30 @@ pub fn clean_rules_in(
     mode: CleanMode,
     progress: &mut dyn FnMut(CleanProgress),
 ) -> Result<CleanReport, String> {
+    clean_rules_checked(
+        state,
+        rule_ids,
+        mode,
+        None,
+        progress,
+        &Cancellation::default(),
+    )
+}
+
+fn clean_rules_checked(
+    state: &SandboxState,
+    rule_ids: &[String],
+    mode: CleanMode,
+    snapshot: Option<(&LastPaths, u64)>,
+    progress: &mut dyn FnMut(CleanProgress),
+    cancellation: &Cancellation,
+) -> Result<CleanReport, String> {
     let _operation = operation_lock(state)?;
+    let _cleaning = Cleaning::start(state);
+    if let Some((last, id)) = snapshot {
+        last.totals(id, state.revision(), rule_ids)?;
+    }
+    state.invalidate_analysis();
     {
         let guard = lock(state);
         if let Some(active) = guard.as_ref() {
@@ -1357,11 +1652,11 @@ pub fn clean_rules_in(
             let trash = |paths: &[std::path::PathBuf]| {
                 paths.iter().try_for_each(|p| sandbox_trash(&root, p))
             };
-            return Ok(clean_rules_with(
+            return Ok(clean_rules_cancellable(
                 rules,
                 mode,
                 |rule, mode, tick| {
-                    clean_rule_with_trash(
+                    crate::clean::clean_rule_with_trash_cancellable(
                         rule,
                         mode,
                         &lookup,
@@ -1369,10 +1664,12 @@ pub fn clean_rules_in(
                         &sandbox_recycle_empty,
                         &trash,
                         tick,
+                        cancellation,
                     )
                     .map_err(|e| e.to_string())
                 },
                 progress,
+                cancellation,
             ));
         }
     }
@@ -1385,11 +1682,15 @@ pub fn clean_rules_in(
         &mut rules,
         &exclusions::load(&exclusions::store_path(None)?)?,
     );
-    Ok(clean_rules_with(
+    Ok(clean_rules_cancellable(
         rules,
         mode,
-        |rule, mode, tick| clean_rule(rule, mode, tick).map_err(|e| e.to_string()),
+        |rule, mode, tick| {
+            crate::clean::clean_rule_cancellable(rule, mode, tick, cancellation)
+                .map_err(|e| e.to_string())
+        },
         progress,
+        cancellation,
     ))
 }
 
@@ -1403,6 +1704,20 @@ pub fn add_exclusion_in(
     index: usize,
     scope: Scope,
 ) -> Result<ExclusionView, String> {
+    add_exclusion_at(state, last, last.id(), rule_id, index, scope, false)
+}
+
+fn add_exclusion_at(
+    state: &SandboxState,
+    last: &LastPaths,
+    scan_id: u64,
+    rule_id: &str,
+    index: usize,
+    scope: Scope,
+    global: bool,
+) -> Result<ExclusionView, String> {
+    let _operation = operation_lock(state)?;
+    last.validate(scan_id, state.revision())?;
     let path = last.path_at(rule_id, index).ok_or_else(|| {
         format!("no path #{index} in the last analysis of \"{rule_id}\": analyze again")
     })?;
@@ -1423,7 +1738,11 @@ pub fn add_exclusion_in(
             None => exclusions::pattern_for_rule(&path, scope, &rule, &system_env)?,
         };
         let entry = Exclusion {
-            rule_id: rule_id.to_string(),
+            rule_id: if global {
+                "*".to_string()
+            } else {
+                rule_id.to_string()
+            },
             pattern,
             added: exclusions::today(),
         };
@@ -1470,6 +1789,7 @@ pub fn remove_exclusion_in(
     rule_id: &str,
     pattern: &str,
 ) -> Result<(), String> {
+    let _operation = operation_lock(state)?;
     // No label lookup here: removing an exclusion needs the store and nothing
     // else.
     update_exclusions_in(state, |list, _| {
@@ -1491,13 +1811,15 @@ pub fn remove_exclusion_in(
 pub async fn add_exclusion(
     state: tauri::State<'_, SandboxState>,
     last: tauri::State<'_, LastPaths>,
+    scan_id: u64,
     rule_id: String,
     index: usize,
     scope: Scope,
+    global: bool,
 ) -> Result<ExclusionView, String> {
     let state = state.inner().clone();
     let last = last.inner().clone();
-    blocking(move || add_exclusion_in(&state, &last, &rule_id, index, scope)).await
+    blocking(move || add_exclusion_at(&state, &last, scan_id, &rule_id, index, scope, global)).await
 }
 
 #[tauri::command]
@@ -1525,12 +1847,7 @@ pub async fn sandbox_enter(
 ) -> Result<SandboxSummary, String> {
     let state = state.inner().clone();
     let last = last.inner().clone();
-    blocking(move || {
-        let summary = enter_sandbox(&state)?;
-        last.clear();
-        Ok(summary)
-    })
-    .await
+    blocking(move || enter_sandbox_in(&state, Some(&last))).await
 }
 
 #[tauri::command]
@@ -1540,12 +1857,7 @@ pub async fn sandbox_leave(
 ) -> Result<(), String> {
     let state = state.inner().clone();
     let last = last.inner().clone();
-    blocking(move || {
-        leave_sandbox(&state)?;
-        last.clear();
-        Ok(())
-    })
-    .await
+    blocking(move || leave_sandbox_in(&state, Some(&last))).await
 }
 
 #[tauri::command]
@@ -1579,109 +1891,7 @@ pub async fn sandbox_remove_orphans(state: tauri::State<'_, SandboxState>) -> Re
     blocking(move || Ok(remove_orphans_of(&state))).await
 }
 
-// ---------------------------------------------------------------------------
-// Space: where the profile's data sits. Read-only, from end to end.
-// ---------------------------------------------------------------------------
-
-pub const SPACE_IN_SANDBOX: &str =
-    "The Space screen is unavailable while the sandbox is active: it measures your real \
-     Downloads, Desktop, Documents, Pictures, Videos and Music folders, which no sandbox \
-     stands in for. Leave the sandbox to use it.";
-
-/// Which list `space_reveal` counts the index against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RevealKind {
-    File,
-    Folder,
-}
-
-/// Paths of the last measurement, ranked exactly as the front end shows them.
-///
-/// The Space twin of `LastPaths`, and for the same reason: `space_reveal` takes
-/// the row's index, never its path. Rewritten wholesale at every measurement —
-/// an index only ever means something against the list the user is looking at.
-#[derive(Clone, Default)]
-pub struct LastSpace(Arc<Mutex<(Vec<String>, Vec<String>)>>);
-
-impl LastSpace {
-    fn record(&self, result: &SpaceResult) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0 = result.files.iter().map(|f| f.path.clone()).collect();
-        guard.1 = result.folders.iter().map(|f| f.path.clone()).collect();
-    }
-
-    fn path_at(&self, kind: RevealKind, index: usize) -> Option<String> {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let list = match kind {
-            RevealKind::File => &guard.0,
-            RevealKind::Folder => &guard.1,
-        };
-        list.get(index).cloned()
-    }
-}
-
-pub fn space_scan_in(
-    state: &SandboxState,
-    last: &LastSpace,
-    progress: &mut (dyn FnMut(SpaceProgress) + Send),
-) -> Result<SpaceResult, String> {
-    if lock(state).is_some() {
-        return Err(SPACE_IN_SANDBOX.to_string());
-    }
-    let result = scan_space(progress).map_err(|e| e.to_string())?;
-    last.record(&result);
-    Ok(result)
-}
-
-/// Shows the row at `index` in Explorer. `launch` is injected so the test
-/// exercises the index and existence checks without opening a window.
-pub fn space_reveal_with(
-    last: &LastSpace,
-    kind: RevealKind,
-    index: usize,
-    launch: &dyn Fn(&std::path::Path, bool) -> Result<(), String>,
-) -> Result<(), String> {
-    let path = last
-        .path_at(kind, index)
-        .ok_or_else(|| format!("no row #{index} in the last measurement: measure again"))?;
-    let path = std::path::PathBuf::from(path);
-    // The measurement may be minutes old, and this is the user's own data:
-    // between the two, the file may well be gone.
-    if !path.exists() {
-        return Err(format!("\"{}\" no longer exists", path.display()));
-    }
-    launch(&path, kind == RevealKind::File)
-}
-
-/// Emits `space-progress` as each root finishes, from inside the blocking
-/// closure — the event has to reach the window *while* the walk runs. An emit
-/// that fails (window already gone) must never abort the measurement.
-#[tauri::command]
-pub async fn space_scan(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, SandboxState>,
-    last: tauri::State<'_, LastSpace>,
-) -> Result<SpaceResult, String> {
-    let state = state.inner().clone();
-    let last = last.inner().clone();
-    blocking(move || {
-        space_scan_in(&state, &last, &mut |step| {
-            let _ = app.emit("space-progress", step);
-        })
-    })
-    .await
-}
-
-#[tauri::command]
-pub async fn space_reveal(
-    last: tauri::State<'_, LastSpace>,
-    kind: RevealKind,
-    index: usize,
-) -> Result<(), String> {
-    let last = last.inner().clone();
-    blocking(move || space_reveal_with(&last, kind, index, &launch_explorer)).await
-}
+pub use crate::space_commands::{space_reveal, space_scan, LastSpace};
 
 #[cfg(test)]
 mod tests {
@@ -1987,6 +2197,7 @@ mod tests {
             exclude: vec![],
             risk: Risk::Medium,
             kind: RuleKind::Files,
+            min_age_hours: 0,
             default_checked: false,
             note: Some("This deletes the saved sessions.".into()),
             label_fr: None,
@@ -2037,6 +2248,7 @@ mod tests {
             exclude: vec![],
             risk: Risk::Low,
             kind: RuleKind::Files,
+            min_age_hours: 0,
             default_checked: true,
             note: None,
             label_fr: None,
@@ -2058,6 +2270,8 @@ mod tests {
                 } else {
                     Ok(CleanReport {
                         freed_bytes: 10,
+                        recycled_bytes: 0,
+                        cancelled: false,
                         deleted: 1,
                         skipped: Vec::new(),
                     })
@@ -2072,6 +2286,113 @@ mod tests {
         assert_eq!(report.skipped[0].reason, "access denied");
     }
 
+    #[test]
+    fn cancellation_stops_following_rules_and_keeps_the_partial_report() {
+        let cancellation = Cancellation::default();
+        let mut seen = Vec::new();
+        let report = clean_rules_cancellable(
+            vec![rule("a"), rule("b")],
+            CleanMode::Trash,
+            |r, _, _| {
+                assert_eq!(r.id, "a", "the next rule must not start");
+                cancellation.cancel();
+                Ok(CleanReport {
+                    deleted: 1,
+                    recycled_bytes: 10,
+                    cancelled: true,
+                    ..CleanReport::default()
+                })
+            },
+            &mut |p| seen.push(p),
+            &cancellation,
+        );
+        assert!(report.cancelled);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.recycled_bytes, 10);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].done_rules, 0, "an interrupted rule is not finished");
+        assert_eq!(seen[0].bytes_recycled, 10);
+    }
+
+    #[test]
+    fn cancellation_discards_partial_scan_results() {
+        let cancellation = Cancellation::default();
+        let result = scan_rules_cancellable(
+            &[rule("a"), rule("b")],
+            |r| {
+                Ok(ScanResult {
+                    rule_id: r.id.clone(),
+                    file_count: 1,
+                    total_bytes: 10,
+                    paths: vec![],
+                    path_bytes: vec![],
+                    skipped: 0,
+                    cached: false,
+                })
+            },
+            &mut |_| cancellation.cancel(),
+            &cancellation,
+        );
+        assert_eq!(result.unwrap_err(), CANCELLED);
+    }
+
+    #[test]
+    fn cancellation_invalidates_the_previous_preview_before_starting_a_scan() {
+        let state = SandboxState::default();
+        let last = LastPaths::default();
+        let previous = last.record(
+            vec![ScanResult {
+                rule_id: "a".into(),
+                file_count: 1,
+                total_bytes: 10,
+                paths: vec![],
+                path_bytes: vec![],
+                skipped: 0,
+                cached: false,
+            }],
+            state.revision(),
+        );
+        let previous_id = previous[0].scan_id;
+        let cancellation = Cancellation::default();
+        cancellation.cancel();
+        assert_eq!(
+            scan_rules_snapshot(&state, &last, &[], &mut |_| {}, &cancellation).unwrap_err(),
+            CANCELLED
+        );
+        assert_eq!(
+            last.validate(previous_id, state.revision()).unwrap_err(),
+            crate::analysis::STALE_ANALYSIS
+        );
+    }
+
+    #[test]
+    fn overlapping_rules_do_not_inflate_scan_progress() {
+        let mut seen = Vec::new();
+        scan_rules_with(
+            &[rule("a"), rule("b")],
+            |r| {
+                Ok(ScanResult {
+                    rule_id: r.id.clone(),
+                    file_count: 1,
+                    total_bytes: if r.id == "a" { 10 } else { 12 },
+                    paths: vec![if r.id == "a" {
+                        r"C:\Profile\shared.bin"
+                    } else {
+                        "c:/profile/shared.bin"
+                    }
+                    .into()],
+                    path_bytes: vec![if r.id == "a" { 10 } else { 12 }],
+                    skipped: 0,
+                    cached: false,
+                })
+            },
+            &mut |p| seen.push(p),
+        )
+        .unwrap();
+        assert_eq!(seen.last().unwrap().total_bytes, 12);
+        assert_eq!(seen.last().unwrap().done, 2);
+    }
+
     fn recycle_bin_rule() -> Rule {
         Rule {
             id: "windows.recycle-bin".into(),
@@ -2081,6 +2402,7 @@ mod tests {
             exclude: vec![],
             risk: Risk::Low,
             kind: RuleKind::RecycleBin,
+            min_age_hours: 0,
             default_checked: false,
             note: None,
             label_fr: None,
@@ -2110,6 +2432,7 @@ mod tests {
                     paths: Vec::new(),
                     skipped: 0,
                     cached: false,
+                    path_bytes: Vec::new(),
                 })
             },
             &mut |p| seen.lock().unwrap().push(p),
@@ -2188,6 +2511,7 @@ mod tests {
                     paths: Vec::new(),
                     skipped: 0,
                     cached: false,
+                    path_bytes: Vec::new(),
                 })
             },
             &mut |p| {
@@ -2237,6 +2561,7 @@ mod tests {
                     paths: Vec::new(),
                     skipped: 0,
                     cached: false,
+                    path_bytes: Vec::new(),
                 })
             },
             &mut |p| seen.lock().unwrap().push(p),
@@ -2304,9 +2629,19 @@ mod tests {
             _ => None,
         };
         let log = std::cell::RefCell::new(Vec::new());
-        let query = || Ok((2u64, 20u64));
+        // The bin is measured again after emptying: a fake that stayed full
+        // would read as two items left behind.
+        let emptied = std::cell::Cell::new(false);
+        let query = || {
+            Ok(if emptied.get() {
+                (0u64, 0u64)
+            } else {
+                (2u64, 20u64)
+            })
+        };
         let empty = || {
             log.borrow_mut().push("recycle bin emptied".to_string());
+            emptied.set(true);
             Ok(())
         };
 
@@ -2343,6 +2678,8 @@ mod tests {
             |_, _, _| {
                 Ok(CleanReport {
                     freed_bytes: 100,
+                    recycled_bytes: 0,
+                    cancelled: false,
                     deleted: 2,
                     skipped: Vec::new(),
                 })
@@ -2391,6 +2728,8 @@ mod tests {
                 }
                 Ok(CleanReport {
                     freed_bytes: count * 10,
+                    recycled_bytes: 0,
+                    cancelled: false,
                     deleted: count,
                     skipped: Vec::new(),
                 })
@@ -2404,9 +2743,33 @@ mod tests {
             seen.iter()
                 .map(|p| (p.rule_id.as_str(), p.done_rules, p.files_deleted))
                 .collect::<Vec<_>>(),
-            [("a", 1, 1), ("b", 2, 501), ("b", 2, 1_001), ("b", 2, 1_201),]
+            [("a", 1, 1), ("b", 1, 501), ("b", 1, 1_001), ("b", 2, 1_201),]
         );
         assert_eq!(seen[1].bytes_freed, 5_010);
+    }
+
+    #[test]
+    fn a_single_recycling_rule_stays_in_progress_until_it_finishes() {
+        let mut seen = Vec::new();
+        let report = clean_rules_with(
+            vec![rule("a")],
+            CleanMode::Trash,
+            |_, _, tick| {
+                tick(500, 1024);
+                Ok(CleanReport {
+                    deleted: 1000,
+                    recycled_bytes: 2048,
+                    ..CleanReport::default()
+                })
+            },
+            &mut |event| seen.push(event),
+        );
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].done_rules, 0);
+        assert_eq!(seen[0].bytes_freed, 0);
+        assert_eq!(seen[0].bytes_recycled, 1024);
+        assert_eq!(seen[1].done_rules, seen[1].total_rules);
+        assert_eq!(seen[1].bytes_recycled, report.recycled_bytes);
     }
 
     /// A rule that does not apply is cleaned by nobody, but the user still
@@ -2423,6 +2786,8 @@ mod tests {
             |_, _, _| {
                 Ok(CleanReport {
                     freed_bytes: 7,
+                    recycled_bytes: 0,
+                    cancelled: false,
                     deleted: 1,
                     skipped: Vec::new(),
                 })
@@ -2443,6 +2808,34 @@ mod tests {
         let rules = cleaning_order(vec![rule("a"), rule("b"), rule("c")]);
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "c"]);
+    }
+
+    /// The one predicate behind the browser banner and `quit_browser`.
+    #[test]
+    fn only_this_users_processes_in_this_session_are_ours() {
+        let (me, other) = (1u32, 2u32);
+        assert!(is_ours(Some(&me), Some(&me), Some(1), Some(1)));
+        assert!(!is_ours(Some(&me), Some(&other), Some(1), Some(1)));
+        assert!(is_ours(Some(&me), None, Some(1), Some(1)));
+        assert!(is_ours(None, Some(&other), Some(1), Some(1)));
+        assert!(!is_ours(Some(&me), Some(&me), Some(1), Some(2)));
+        assert!(!is_ours(Some(&me), Some(&me), Some(1), None));
+        assert!(!is_ours(Some(&me), Some(&me), None, Some(1)));
+    }
+
+    /// Reads the process list only: the test binary itself is found, by its
+    /// name, as one of this user's processes in this session.
+    #[test]
+    fn this_process_is_listed_as_ours() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().to_lowercase();
+        let found = own_processes(&[name.as_str()], true);
+        let me = found
+            .iter()
+            .find(|p| p.pid == std::process::id())
+            .expect("the running test binary is one of our processes");
+        assert_eq!(me.name, name);
+        assert!(!me.cmd.is_empty());
     }
 
     fn fake_check(n: u32) -> Result<UpdateCheck, String> {
@@ -2480,6 +2873,39 @@ mod tests {
 
         assert_eq!(first, second);
         assert_eq!(calls.get(), 1);
+    }
+
+    /// Two calls at once, the second arriving while the first is still on the
+    /// network, still make one request: the second waits and reuses it.
+    #[test]
+    fn two_overlapping_checks_make_one_request() {
+        let state: Mutex<Option<(Instant, UpdateCheck)>> = Mutex::new(None);
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let start = std::sync::Barrier::new(2);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..=2)
+                .map(|n| {
+                    let (state, calls, start) = (&state, &calls, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        check_for_updates_with(
+                            state,
+                            Duration::from_secs(10),
+                            Instant::now(),
+                            || {
+                                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(100));
+                                fake_check(n)
+                            },
+                        )
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(results[0], results[1]);
     }
 
     /// Once the cooldown has elapsed, the next call runs `check` again.
@@ -2580,12 +3006,8 @@ mod tests {
                 CleanMode::Permanent,
                 &mut |_| {},
             );
-            let second_scan = scan_rules_in(
-                &state,
-                &LastPaths::default(),
-                &["unknown-test-rule".to_string()],
-                &mut |_| {},
-            );
+            let second_scan =
+                scan_rules_in(&state, &["unknown-test-rule".to_string()], &mut |_| {});
             let enter = enter_sandbox(&state);
 
             release_tx.send(()).unwrap();
@@ -2605,6 +3027,130 @@ mod tests {
         leave_sandbox(&state).unwrap();
     }
 
+    /// The window refuses to close while this flag is up, so it must cover the
+    /// whole deletion and come down on success and on error alike.
+    #[test]
+    fn a_clean_is_flagged_for_the_window_while_it_runs() {
+        let state = SandboxState::default();
+        enter_sandbox(&state).unwrap();
+        let mut seen = Vec::new();
+        clean_rules_in(
+            &state,
+            &["windows.temp".to_string()],
+            CleanMode::Trash,
+            &mut |_| seen.push(is_cleaning(&state)),
+        )
+        .unwrap();
+        let after_success = is_cleaning(&state);
+        let failed = clean_rules_in(
+            &state,
+            &["unknown-test-rule".to_string()],
+            CleanMode::Trash,
+            &mut |_| {},
+        );
+        let after_error = is_cleaning(&state);
+        leave_sandbox(&state).unwrap();
+
+        assert!(!seen.is_empty() && seen.iter().all(|&cleaning| cleaning));
+        assert!(!after_success);
+        assert!(failed.is_err());
+        assert!(!after_error);
+    }
+
+    /// Two copies of the application each have their own in-process permit;
+    /// the lock file in their shared config directory is what keeps the
+    /// second from scanning or cleaning while the first operates.
+    #[test]
+    fn a_second_copy_is_refused_while_the_first_operates() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = SandboxState::with_user_lock(dir.path());
+        let second = SandboxState::with_user_lock(dir.path());
+        let held = operation_lock(&first).unwrap();
+        assert_eq!(operation_lock(&second).unwrap_err(), OPERATION_IN_PROGRESS);
+        assert_eq!(
+            scan_rules_in(&second, &["unknown-test-rule".to_string()], &mut |_| {},).unwrap_err(),
+            OPERATION_IN_PROGRESS
+        );
+        drop(held);
+        assert!(operation_lock(&second).is_ok());
+    }
+
+    /// A lock file that cannot be created (here its folder is a file) does not
+    /// refuse every operation: the in-process permit still applies.
+    #[test]
+    fn an_unusable_lock_location_leaves_the_in_process_permit_in_charge() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let not_a_folder = dir.path().join("not-a-folder");
+        std::fs::write(&not_a_folder, b"").unwrap();
+        let state = SandboxState::with_user_lock(&not_a_folder);
+        let held = operation_lock(&state).unwrap();
+        assert_eq!(operation_lock(&state).unwrap_err(), OPERATION_IN_PROGRESS);
+        drop(held);
+        assert!(operation_lock(&state).is_ok());
+    }
+
+    /// What the window's `scan` does for the tests that need its paths:
+    /// scan, then record the results in `last` against the current revision.
+    fn scan_and_record(
+        state: &SandboxState,
+        last: &LastPaths,
+        ids: &[String],
+    ) -> Result<Vec<ScanResult>, String> {
+        let results = scan_rules_in(state, ids, &mut |_| {})?;
+        last.record(results.clone(), state.revision());
+        Ok(results)
+    }
+
+    /// The switch between the real profile and a sandbox forgets the last
+    /// analysis's paths itself, under its own permit.
+    #[test]
+    fn switching_worlds_forgets_the_last_paths_under_the_same_permit() {
+        let state = SandboxState::default();
+        let last = LastPaths::default();
+        let recorded = |rule_id: &str| {
+            last.record(
+                vec![ScanResult {
+                    rule_id: rule_id.to_string(),
+                    file_count: 1,
+                    total_bytes: 1,
+                    paths: vec![format!(r"C:\{rule_id}.tmp")],
+                    path_bytes: vec![1],
+                    skipped: 0,
+                    cached: false,
+                }],
+                state.revision(),
+            );
+        };
+        recorded("real");
+        enter_sandbox_in(&state, Some(&last)).unwrap();
+        let after_enter = last.path_at("real", 0);
+        recorded("sandboxed");
+        leave_sandbox_in(&state, Some(&last)).unwrap();
+        assert_eq!(after_enter, None);
+        assert_eq!(last.path_at("sandboxed", 0), None);
+    }
+
+    #[test]
+    fn a_repeated_rule_id_is_scanned_once() {
+        let state = SandboxState::default();
+        enter_sandbox(&state).unwrap();
+        let temp = "windows.temp".to_string();
+        let thumbnails = "windows.thumbnails".to_string();
+        let once = scan_rules_in(&state, &[temp.clone(), thumbnails.clone()], &mut |_| {});
+        let twice = scan_rules_in(
+            &state,
+            &[temp.clone(), thumbnails.clone(), temp.clone()],
+            &mut |_| {},
+        );
+        leave_sandbox(&state).unwrap();
+
+        let ids = |results: Vec<ScanResult>| -> Vec<String> {
+            results.into_iter().map(|r| r.rule_id).collect()
+        };
+        assert_eq!(ids(twice.unwrap()), vec![temp.clone(), thumbnails.clone()]);
+        assert_eq!(ids(once.unwrap()), vec![temp, thumbnails]);
+    }
+
     /// Scans every rule of the active sandbox, discarding the progress events.
     fn sandbox_scan_all(state: &SandboxState) -> Vec<ScanResult> {
         let ids: Vec<String> = rule_summaries_in(state)
@@ -2612,7 +3158,7 @@ mod tests {
             .into_iter()
             .map(|r| r.id)
             .collect();
-        scan_rules_in(state, &LastPaths::default(), &ids, &mut |_| {}).unwrap()
+        scan_rules_in(state, &ids, &mut |_| {}).unwrap()
     }
 
     #[test]
@@ -2682,7 +3228,7 @@ mod tests {
             .into_iter()
             .map(|r| r.id)
             .collect();
-        let scans = scan_rules_in(&state, &LastPaths::default(), &ids, &mut |_| {}).unwrap();
+        let scans = scan_rules_in(&state, &ids, &mut |_| {}).unwrap();
         assert!(scans.iter().map(|s| s.file_count).sum::<u64>() > 0);
 
         let report = clean_rules_in(&state, &ids, CleanMode::Permanent, &mut |_| {}).unwrap();
@@ -2724,7 +3270,7 @@ mod tests {
         let summary = enter_sandbox(&state).unwrap();
 
         let ids = vec!["windows.temp".to_string()];
-        scan_rules_in(&state, &LastPaths::default(), &ids, &mut |_| {}).unwrap();
+        scan_rules_in(&state, &ids, &mut |_| {}).unwrap();
         clean_rules_in(&state, &ids, CleanMode::Permanent, &mut |_| {}).unwrap();
 
         let verdict = verify_sandbox(&state, &ids).unwrap();
@@ -2821,7 +3367,7 @@ mod tests {
         let bin = std::path::Path::new(&summary.root).join(crate::sandbox::SANDBOX_BIN);
 
         let ids = vec!["windows.temp".to_string()];
-        scan_rules_in(&state, &LastPaths::default(), &ids, &mut |_| {}).unwrap();
+        scan_rules_in(&state, &ids, &mut |_| {}).unwrap();
         let report = clean_rules_in(&state, &ids, CleanMode::Trash, &mut |_| {}).unwrap();
         assert!(report.deleted > 0);
 
@@ -2899,6 +3445,61 @@ mod tests {
     }
 
     // -- Exclusions ------------------------------------------------------
+
+    #[test]
+    fn global_protection_spares_overlapping_rules_and_invalidates_old_previews() {
+        for scope in [Scope::File, Scope::Folder] {
+            let state = SandboxState::default();
+            enter_sandbox(&state).unwrap();
+            {
+                let mut guard = lock(&state);
+                let catalogue = &mut guard.as_mut().unwrap().catalogue;
+                let mut duplicate = catalogue
+                    .rules
+                    .iter()
+                    .find(|r| r.id == "windows.temp")
+                    .unwrap()
+                    .clone();
+                duplicate.id = "overlapping.temp".into();
+                catalogue.rules.push(duplicate);
+            }
+            let ids = vec!["windows.temp".to_string(), "overlapping.temp".to_string()];
+            let last = LastPaths::default();
+            let scanned = scan_and_record(&state, &last, &ids).unwrap();
+            let index = scanned[0]
+                .paths
+                .iter()
+                .position(|p| p.contains(r"\nested\"))
+                .unwrap();
+            let protected = std::path::PathBuf::from(&scanned[0].paths[index]);
+            let old_id = last.id();
+            let added =
+                add_exclusion_at(&state, &last, old_id, &ids[0], index, scope, true).unwrap();
+            assert_eq!(added.rule_id, "*");
+            assert_eq!(
+                last.validate(old_id, state.revision()).unwrap_err(),
+                crate::analysis::STALE_ANALYSIS
+            );
+            let again = scan_and_record(&state, &last, &ids).unwrap();
+            assert!(again
+                .iter()
+                .all(|r| !r.paths.iter().any(|p| std::path::Path::new(p) == protected)));
+            clean_rules_in(&state, &ids, CleanMode::Permanent, &mut |_| {}).unwrap();
+            assert!(
+                protected.exists(),
+                "all rules must respect the global protection"
+            );
+            scan_and_record(&state, &last, &ids).unwrap();
+            let before_removal = last.id();
+            remove_exclusion_in(&state, "*", &added.pattern).unwrap();
+            assert!(last.validate(before_removal, state.revision()).is_err());
+            let restored = scan_and_record(&state, &last, &ids).unwrap();
+            assert!(restored
+                .iter()
+                .all(|r| r.paths.iter().any(|p| std::path::Path::new(p) == protected)));
+            leave_sandbox(&state).unwrap();
+        }
+    }
     //
     // All of these run inside a sandbox: the store then lives under the
     // sandbox root, so no test ever reads or writes the real
@@ -2914,7 +3515,7 @@ mod tests {
         let last = LastPaths::default();
         let ids = vec!["windows.temp".to_string()];
 
-        scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        scan_and_record(&state, &last, &ids).unwrap();
         let added = add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap();
 
         assert!(added.pattern.starts_with('%'), "{}", added.pattern);
@@ -2951,7 +3552,7 @@ mod tests {
         let last = LastPaths::default();
         let ids = vec!["windows.temp".to_string()];
 
-        let before = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        let before = scan_and_record(&state, &last, &ids).unwrap();
         let scanned = before[0].file_count;
         assert!(
             scanned >= 2,
@@ -2992,7 +3593,7 @@ mod tests {
         let last = LastPaths::default();
         let ids = vec!["windows.temp".to_string()];
 
-        let scanned = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        let scanned = scan_and_record(&state, &last, &ids).unwrap();
         // `paths` comes out of a HashMap, so its order is arbitrary: pick a
         // file that is genuinely nested rather than trusting index 0, which
         // may be the one sitting directly in the rule's root (and which
@@ -3018,7 +3619,7 @@ mod tests {
             "the file under the excluded folder was deleted: {picked}"
         );
         // Re-scanning now reports nothing under that folder.
-        let after = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        let after = scan_and_record(&state, &last, &ids).unwrap();
         assert!(
             !after[0]
                 .paths
@@ -3043,7 +3644,7 @@ mod tests {
         let store = std::path::Path::new(&summary.root).join(crate::exclusions::EXCLUSIONS_FILE);
         std::fs::write(&store, "[[exclusion]]\nrule_id = = broken").unwrap();
 
-        let scan_err = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap_err();
+        let scan_err = scan_and_record(&state, &last, &ids).unwrap_err();
         assert!(scan_err.contains("exclusions"), "{scan_err}");
 
         let clean_err =
@@ -3076,27 +3677,62 @@ mod tests {
         )
         .unwrap();
 
-        let err = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap_err();
+        let err = scan_and_record(&state, &last, &ids).unwrap_err();
         assert!(err.contains("WINDIR"), "{err}");
 
         leave_sandbox(&state).unwrap();
     }
 
-    /// Excluding the same file twice is a no-op, not a second row.
+    /// A repeated click cannot reuse a handle from before the protection edit.
     #[test]
-    fn excluding_the_same_file_twice_stores_one_entry() {
+    fn an_exclusion_invalidates_the_scan_and_refuses_a_repeated_click() {
         let state = SandboxState::default();
         enter_sandbox(&state).unwrap();
         let last = LastPaths::default();
         let ids = vec!["windows.temp".to_string()];
 
-        scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
+        scan_and_record(&state, &last, &ids).unwrap();
         add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap();
-        add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap();
+        assert_eq!(
+            add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap_err(),
+            crate::analysis::STALE_ANALYSIS
+        );
 
         assert_eq!(list_exclusions_in(&state).unwrap().len(), 1);
 
         leave_sandbox(&state).unwrap();
+    }
+
+    /// A file whose pattern is already stored (two windows, or an edit made
+    /// before this analysis) is excluded again as a no-op, not a second row.
+    /// The stored list is put back by hand after a fresh scan, so the handle
+    /// is current and only the duplicate check stands in the way.
+    #[test]
+    fn excluding_the_same_file_twice_stores_one_entry() {
+        let state = SandboxState::default();
+        let summary = enter_sandbox(&state).unwrap();
+        let last = LastPaths::default();
+        let ids = vec!["windows.temp".to_string()];
+        let store = std::path::Path::new(&summary.root).join(crate::exclusions::EXCLUSIONS_FILE);
+
+        scan_and_record(&state, &last, &ids).unwrap();
+        let path = last.path_at("windows.temp", 0).unwrap();
+        let first = add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap();
+        let stored = std::fs::read_to_string(&store).unwrap();
+        std::fs::remove_file(&store).unwrap();
+
+        scan_and_record(&state, &last, &ids).unwrap();
+        let index = (0..)
+            .find(|&i| last.path_at("windows.temp", i).is_none_or(|p| p == path))
+            .unwrap();
+        assert_eq!(last.path_at("windows.temp", index), Some(path));
+        std::fs::write(&store, &stored).unwrap();
+        let second = add_exclusion_in(&state, &last, "windows.temp", index, Scope::File);
+        let listed = list_exclusions_in(&state).unwrap();
+        leave_sandbox(&state).unwrap();
+
+        assert_eq!(second.unwrap().pattern, first.pattern);
+        assert_eq!(listed.len(), 1);
     }
 
     /// Two Settings writes must not both load the same old list, nor contend
@@ -3181,118 +3817,40 @@ mod tests {
         let last = LastPaths::default();
 
         let err = add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap_err();
-        assert!(err.contains("analyze again"), "{err}");
+        assert_eq!(err, crate::analysis::STALE_ANALYSIS);
 
         leave_sandbox(&state).unwrap();
     }
 
-    // Space.
-
-    /// Stands in for `launch_explorer`: the test proves the index and the
-    /// existence check, and no Explorer window opens on the machine running it.
-    fn recording_launcher(
-        seen: &Mutex<Vec<(String, bool)>>,
-    ) -> impl Fn(&std::path::Path, bool) -> Result<(), String> + '_ {
-        move |path, select| {
-            seen.lock()
-                .unwrap()
-                .push((path.to_string_lossy().to_string(), select));
+    #[test]
+    fn a_startup_operation_prevents_a_profile_transition_until_it_finishes() {
+        let state = SandboxState::default();
+        startup_operation(&state, || {
+            assert_eq!(enter_sandbox(&state).unwrap_err(), OPERATION_IN_PROGRESS);
             Ok(())
-        }
-    }
-
-    fn last_space_of(files: &[&std::path::Path], folders: &[&std::path::Path]) -> LastSpace {
-        let last = LastSpace::default();
-        last.record(&SpaceResult {
-            roots: Vec::new(),
-            files: files
-                .iter()
-                .enumerate()
-                .map(|(index, p)| crate::space::SpaceFile {
-                    index,
-                    path: p.to_string_lossy().to_string(),
-                    bytes: 0,
-                    modified: None,
-                })
-                .collect(),
-            folders: folders
-                .iter()
-                .enumerate()
-                .map(|(index, p)| crate::space::SpaceFolder {
-                    index,
-                    path: p.to_string_lossy().to_string(),
-                    bytes: 0,
-                    files: 0,
-                })
-                .collect(),
-            skipped_files: 0,
-            skipped_roots: Vec::new(),
-        });
-        last
+        })
+        .unwrap();
+        assert!(operation_lock(&state).is_ok());
     }
 
     #[test]
-    fn revealing_a_file_selects_it_and_a_folder_opens_it() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let file = dir.path().join("big.bin");
-        std::fs::write(&file, b"x").unwrap();
-        let last = last_space_of(&[&file], &[dir.path()]);
-        let seen = Mutex::new(Vec::new());
-
-        space_reveal_with(&last, RevealKind::File, 0, &recording_launcher(&seen)).unwrap();
-        space_reveal_with(&last, RevealKind::Folder, 0, &recording_launcher(&seen)).unwrap();
-
-        let seen = seen.into_inner().unwrap();
-        assert_eq!(seen[0], (file.to_string_lossy().to_string(), true));
-        assert_eq!(
-            seen[1],
-            (dir.path().to_string_lossy().to_string(), false),
-            "a folder is opened, not selected inside its parent"
-        );
-    }
-
-    #[test]
-    fn revealing_an_index_outside_the_last_measurement_is_an_error() {
-        let last = LastSpace::default();
-        let seen = Mutex::new(Vec::new());
-        let err =
-            space_reveal_with(&last, RevealKind::File, 3, &recording_launcher(&seen)).unwrap_err();
-        assert!(err.contains("measure again"), "{err}");
-        assert!(
-            seen.into_inner().unwrap().is_empty(),
-            "nothing was launched"
-        );
-    }
-
-    #[test]
-    fn revealing_a_file_that_has_gone_is_an_error() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let file = dir.path().join("gone.bin");
-        std::fs::write(&file, b"x").unwrap();
-        let last = last_space_of(&[&file], &[]);
-        std::fs::remove_file(&file).unwrap();
-
-        let seen = Mutex::new(Vec::new());
-        let err =
-            space_reveal_with(&last, RevealKind::File, 0, &recording_launcher(&seen)).unwrap_err();
-        assert!(err.contains("no longer exists"), "{err}");
-        assert!(
-            seen.into_inner().unwrap().is_empty(),
-            "nothing was launched"
-        );
-    }
-
-    /// The known folders are real: measuring them from inside a sandbox would
-    /// be the one screen that ignores the banner over it.
-    #[test]
-    fn space_refuses_to_measure_while_a_sandbox_is_active() {
+    fn exclusion_edits_refuse_a_conflicting_operation_without_changing_the_store() {
         let state = SandboxState::default();
         enter_sandbox(&state).unwrap();
-        let last = LastSpace::default();
+        let last = LastPaths::default();
+        scan_and_record(&state, &last, &["windows.temp".to_string()]).unwrap();
+        let added = add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap();
 
-        let err = space_scan_in(&state, &last, &mut |_| {}).unwrap_err();
-        assert_eq!(err, SPACE_IN_SANDBOX);
-
+        {
+            let _operation = operation_lock(&state).unwrap();
+            let err = add_exclusion_in(&state, &last, "windows.temp", 1, Scope::File).unwrap_err();
+            assert_eq!(err, OPERATION_IN_PROGRESS);
+            let err = remove_exclusion_in(&state, "windows.temp", &added.pattern).unwrap_err();
+            assert_eq!(err, OPERATION_IN_PROGRESS);
+        }
+        let stored = list_exclusions_in(&state).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].pattern, added.pattern);
         leave_sandbox(&state).unwrap();
     }
 }

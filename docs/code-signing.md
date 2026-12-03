@@ -28,19 +28,28 @@ source projects through its OSS programme. The procedure:
 
 ## Use in the release workflow
 
-`.github/workflows/release.yml` checks that the four secrets above are present
-before submitting a signing request. If any of the four is missing, the signing
-step is simply skipped and the release published by `tauri-apps/tauri-action`
-stays unsigned, with a note in the release body. Once the secrets are set, the
-workflow uploads the installers as a build artifact, submits a signing request
-through `signpath/github-action-submit-signing-request`, waits for the signing
-to complete (`wait-for-completion: true`) and retrieves the signed installer
-into `signed-installers/`. It then re-uploads those signed files onto the
-release created by `tauri-apps/tauri-action` with
-`gh release upload ... --clobber`, replacing the unsigned `.msi`/`.exe`
-assets, and edits the release notes to drop the "unsigned" sentence and add
-"Installers signed via SignPath Foundation." Both steps are idempotent, so
-re-running the workflow for the same tag is safe.
+`.github/workflows/release.yml` accepts either all four secrets or none. With
+none, it publishes an explicitly unsigned release and keeps the unsigned note.
+A partial configuration fails before building, identifying missing secret names
+without logging values. Secrets are passed as environment values or action
+inputs, never inserted into executable shell text.
+
+With all four secrets, the workflow uploads both installers as a build artifact,
+submits a request through the pinned
+`signpath/github-action-submit-signing-request` action (v3; the read-only build
+job grants it `actions: read` and `contents: read`, the permissions SignPath's
+documentation lists for fetching that artifact), waits for completion
+(`wait-for-completion: true`) and retrieves the output into `signed-installers/`.
+The staging helper accepts nested artifact directories but requires exactly one
+expected MSI and one expected NSIS executable. `scripts/verify-signatures.ps1`
+then checks both with Windows `Get-AuthenticodeSignature`: each must have status
+`Valid` and a signer certificate. Only these verified installers enter the draft
+release; the portable executable remains unsigned, and the notes state that.
+
+Publication happens after the workflow downloads all draft assets and verifies
+their SHA-256 hashes against the final local files. A failed run leaves no public
+release. A rerun can resume an unpublished draft, but refuses to alter an already
+published release. See [Releasing](releasing.md) for the complete sequence.
 
 ## Alternative: Azure Trusted Signing
 

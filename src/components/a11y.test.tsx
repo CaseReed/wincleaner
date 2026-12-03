@@ -3,16 +3,23 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe, { type Result } from "axe-core";
 
+import { createScanFixture } from "@/test/scan-fixture";
+
+const snapshot = createScanFixture();
+
 const api = {
   listRules: vi.fn(),
   rulesSummary: vi.fn(),
   scan: vi.fn(),
+  scanSelection: vi.fn(),
+  scanPaths: vi.fn(),
   clean: vi.fn(),
   runningBrowsers: vi.fn(),
   onScanProgress: vi.fn(),
   listStartup: vi.fn(),
   setStartupEnabled: vi.fn(),
   sandboxOrphans: vi.fn(),
+  spaceScan: vi.fn(),
 };
 
 vi.mock("@/lib/api", async () => {
@@ -21,13 +28,17 @@ vi.mock("@/lib/api", async () => {
     ...actual,
     listRules: () => api.listRules(),
     rulesSummary: () => api.rulesSummary(),
-    scan: (ids: string[]) => api.scan(ids),
-    clean: (ids: string[], mode: string) => api.clean(ids, mode),
+    scan: async (ids: string[]) => snapshot.capture(await api.scan(ids)),
+    scanSelection: (scanId: number, ids: string[]) => api.scanSelection(scanId, ids),
+    scanPaths: (scanId: number, ruleId: string, offset: number) => api.scanPaths(scanId, ruleId, offset),
+    clean: (ids: string[], mode: string, scanId: number) => api.clean(ids, mode, scanId),
     runningBrowsers: () => api.runningBrowsers(),
     onScanProgress: (cb: (p: unknown) => void) => api.onScanProgress(cb),
     listStartup: () => api.listStartup(),
     setStartupEnabled: (id: string, on: boolean) => api.setStartupEnabled(id, on),
     sandboxOrphans: () => api.sandboxOrphans(),
+    spaceScan: () => api.spaceScan(),
+    onSpaceProgress: () => Promise.resolve(() => {}),
   };
 });
 
@@ -37,6 +48,7 @@ import { AppShell } from "./AppShell";
 import { CleanPanel } from "./CleanPanel";
 import { SettingsPanel } from "./SettingsPanel";
 import { StartupPanel } from "./StartupPanel";
+import { SpacePanel } from "./SpacePanel";
 
 const RULES = [
   { id: "windows.temp", category: "System", label: "Temporary files", risk: "low", kind: "files", default_checked: true },
@@ -134,6 +146,9 @@ function renderScreen(panel: React.ReactNode, sandbox: Parameters<typeof AppShel
 
 describe("accessibility", () => {
   beforeEach(() => {
+    snapshot.reset();
+    api.scanSelection.mockReset().mockImplementation(snapshot.selection);
+    api.scanPaths.mockReset().mockImplementation(snapshot.page);
     api.onScanProgress.mockReset().mockResolvedValue(vi.fn());
     api.listRules.mockReset().mockResolvedValue(RULES);
     api.scan.mockReset().mockResolvedValue(RESULTS);
@@ -148,6 +163,11 @@ describe("accessibility", () => {
     api.listStartup.mockReset().mockResolvedValue(ENTRIES);
     api.setStartupEnabled.mockReset().mockResolvedValue(undefined);
     api.sandboxOrphans.mockReset().mockResolvedValue([]);
+    api.spaceScan.mockReset().mockResolvedValue({
+      roots: [{ name: "downloads", path: "C:\\Users\\T\\Downloads", bytes: 1024, files: 1 }],
+      files: [{ index: 0, path: "C:\\Users\\T\\Downloads\\a.iso", bytes: 1024, modified: null }],
+      folders: [], skipped_files: 0, skipped_roots: [],
+    });
   });
 
   it("the cleanup screen has no violation before a scan", async () => {
@@ -189,6 +209,15 @@ describe("accessibility", () => {
     expect(describeViolations(found)).toBe("");
   });
 
+  it("the Space result and its filters have no violation", async () => {
+    const user = userEvent.setup();
+    const { container } = renderScreen(<SpacePanel />);
+    await user.click(screen.getByRole("button", { name: "Measure" }));
+    await screen.findByTestId("space-files");
+    const found = await violations(container);
+    expect(describeViolations(found)).toBe("");
+  });
+
   it("the settings screen has no violation", async () => {
     const { container } = renderScreen(<SettingsPanel />);
     await screen.findByTestId("app-version");
@@ -214,6 +243,8 @@ describe("accessibility", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
 
+    await user.click(screen.getByTestId("toggle-paths-windows.temp"));
+    await screen.findByTestId("exclude-file-windows.temp-0");
     const stops = tabStops(container);
     expect(stops.length).toBeGreaterThan(5);
     expect(withoutFocusRing(stops)).toEqual([]);

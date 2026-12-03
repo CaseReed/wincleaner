@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const api = {
@@ -19,6 +19,8 @@ vi.mock("@/lib/api", async () => {
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 import { StartupPanel } from "./StartupPanel";
+import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
+import { toast } from "sonner";
 
 const ENTRIES = [
   {
@@ -46,6 +48,7 @@ const ENTRIES = [
 
 describe("StartupPanel", () => {
   beforeEach(() => {
+    localStorage.clear();
     api.listStartup.mockReset().mockResolvedValue(ENTRIES);
     api.setStartupEnabled.mockReset().mockResolvedValue(undefined);
   });
@@ -66,6 +69,13 @@ describe("StartupPanel", () => {
 
   /// A screen reader names a table before reading a cell of it; without a
   /// caption there was nothing to name.
+  it("agrees the enabled count with its own number", async () => {
+    localStorage.setItem(LANGUAGE_KEY, "fr");
+    api.listStartup.mockResolvedValue(ENTRIES.slice(0, 2));
+    render(<I18nProvider><StartupPanel /></I18nProvider>);
+    expect(await screen.findByText("2 programmes, 1 activé")).toBeInTheDocument();
+  });
+
   it("names the table", async () => {
     render(<StartupPanel />);
     expect(await screen.findByRole("table", { name: "Programs that start with your session" }))
@@ -93,6 +103,10 @@ describe("StartupPanel", () => {
         "OneDrive could not be changed"
       )
     );
+    // The back end's own words are the detail, not the message.
+    expect(toast.error).toHaveBeenLastCalledWith("OneDrive could not be changed", {
+      description: "access denied",
+    });
   });
 
   it("reflects the enabled state of each entry", async () => {
@@ -125,6 +139,13 @@ describe("StartupPanel", () => {
     );
   });
 
+  it("says it is reading, not that the list is empty, until the first read returns", () => {
+    api.listStartup.mockReturnValue(new Promise(() => {}));
+    render(<StartupPanel />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading startup programs…");
+    expect(screen.queryByTestId("startup-empty")).toBeNull();
+  });
+
   it("shows a message when the list is empty", async () => {
     api.listStartup.mockResolvedValue([]);
     render(<StartupPanel />);
@@ -135,6 +156,71 @@ describe("StartupPanel", () => {
     api.listStartup.mockRejectedValue("cannot access startup entries: denied");
     render(<StartupPanel />);
     expect(await screen.findByTestId("startup-error")).toHaveTextContent("denied");
+  });
+
+  it("searches commands and filters enabled, disabled and read-only entries", async () => {
+    const user = userEvent.setup();
+    render(<StartupPanel />);
+    await screen.findByText("OneDrive");
+    await user.type(screen.getByRole("searchbox"), "background");
+    expect(screen.getByTestId("startup-row-run:OneDrive")).toBeInTheDocument();
+    expect(screen.queryByTestId("startup-row-folder:Notes.lnk")).toBeNull();
+    await user.clear(screen.getByRole("searchbox"));
+    await user.selectOptions(screen.getByLabelText("Program status"), "disabled");
+    expect(screen.getByTestId("startup-row-folder:Notes.lnk")).toBeInTheDocument();
+    expect(screen.queryByTestId("startup-row-run:OneDrive")).toBeNull();
+    await user.selectOptions(screen.getByLabelText("Program status"), "readOnly");
+    expect(screen.getByTestId("startup-row-run-once:Patch")).toBeInTheDocument();
+    expect(screen.queryByTestId("startup-row-folder:Notes.lnk")).toBeNull();
+    await user.type(screen.getByRole("searchbox"), "missing");
+    expect(screen.getByText("No programs match these filters.")).toBeInTheDocument();
+  });
+
+  it("refreshes from Windows without clearing the active search", async () => {
+    const user = userEvent.setup();
+    render(<StartupPanel />);
+    await screen.findByText("OneDrive");
+    await user.type(screen.getByRole("searchbox"), "OneDrive");
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(api.listStartup).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("searchbox")).toHaveValue("OneDrive");
+  });
+
+  it("offers a retry after the initial read failed", async () => {
+    const user = userEvent.setup();
+    api.listStartup.mockRejectedValueOnce("denied").mockResolvedValue(ENTRIES);
+    render(<StartupPanel />);
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("OneDrive")).toBeInTheDocument();
+  });
+
+  it("locks every switch until a pending change has finished", async () => {
+    const user = userEvent.setup();
+    const onBusyChange = vi.fn();
+    let finish!: () => void;
+    api.setStartupEnabled.mockReturnValue(new Promise<void>((resolve) => { finish = resolve; }));
+    render(<StartupPanel onBusyChange={onBusyChange} />);
+    await user.click(await screen.findByLabelText("Enable OneDrive"));
+    expect(screen.getByLabelText("Enable Notes.lnk")).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    await act(async () => { finish(); });
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(api.setStartupEnabled).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a successful write separately from a failed follow-up read", async () => {
+    const user = userEvent.setup();
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(toast.success).mockClear();
+    render(<StartupPanel />);
+    const toggle = await screen.findByLabelText("Enable OneDrive");
+    api.listStartup.mockRejectedValue("read failed");
+    await user.click(toggle);
+    await screen.findByTestId("startup-error");
+    expect(toast.success).toHaveBeenCalledWith("OneDrive disabled at startup");
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(api.setStartupEnabled).toHaveBeenCalledWith("run:OneDrive", false);
   });
 
   it("puts the switch back when the write fails", async () => {

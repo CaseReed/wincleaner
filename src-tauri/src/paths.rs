@@ -71,7 +71,16 @@ pub fn write_atomically(path: &Path, body: &str) -> Result<(), String> {
             .map_err(|err| format!("{} cannot be created: {err}", dir.display()))?;
     }
     let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, body)
+    std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(body.as_bytes())?;
+            // On disk before the rename. NTFS journals the rename, not the
+            // data: without the flush a power cut right after it can leave
+            // the store renamed into place with no content, which the
+            // exclusions store would then refuse and block every scan.
+            file.sync_all()
+        })
         .map_err(|err| format!("{} cannot be written: {err}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|err| {
         let _ = std::fs::remove_file(&tmp);

@@ -1,7 +1,8 @@
 # Manual verifications
 
-These checks cannot be automated without destroying data on the development
-machine. They are to be replayed before every release.
+These manual scenarios include real-profile operations and remain opt-in.
+Run the [automated native smoke](native-smoke.md) for disposable-profile IPC
+and sentinel verification. It does not replace the visual and real-shell checks.
 
 ## VM-1 — Emptying the recycle bin — to be run by the user
 
@@ -27,11 +28,14 @@ Expected result: no confirmation dialog, no sound, no Windows progress bar
 Not run automatically: it really deletes a file (steps 4-5). Steps 1-3
 (Analyze) were verified read-only, see the Task 10 report.
 
-1. Create `%TEMP%\wincleaner-probe.txt` with a few bytes.
+1. Create `%TEMP%\wincleaner-probe.txt` with a few bytes and set its modification
+   time at least 48 hours in the past. Create a second, freshly modified probe.
 2. Cleanup screen, check only "Temporary files", click Analyze.
-3. Expand the paths and check that `wincleaner-probe.txt` is listed.
+3. Expand the paths and check that the aged probe is listed; the fresh probe
+   must be absent because temporary files younger than 24 hours are preserved.
 4. "Auto" mode, click Clean then "Confirm cleanup".
-5. Check that the file is gone and that the report shows freed bytes. The rule
+5. Check that the aged file is gone, the fresh file remains, and the report
+   shows logical bytes permanently removed. The rule
    risk being "low", the file must NOT be in the recycle bin.
 
 ## VM-3 — Recycle bin mode on a medium-risk rule — to be run by the user
@@ -214,8 +218,8 @@ The only honest check is a real upgrade.
 3. A toast **"What's new in 0.3.0"** must appear once, with a **View** action
    that opens the Settings screen.
 4. On Settings: the version must read 0.3.0, and "What's new in 0.3.0" must
-   show the `CHANGELOG.md` section of 0.3.0 as plain text — bullets as literal
-   `- ` lines, no rendered links, no HTML.
+   show the `CHANGELOG.md` section of 0.3.0 as plain text — list items as
+   `• ` lines, no rendered links, no HTML.
 5. Close and relaunch: the toast must **not** come back.
 
 ## VM-15 — Everything is measured, only the checked rules are cleaned — to be run by the user
@@ -228,18 +232,20 @@ The only honest check is a real upgrade.
    Crash dumps) must show a size and a file count, exactly like the checked
    ones. A rule greyed out as unavailable must still show no result.
 4. The "Reclaimable" total, the gauge and the size on the **Clean** button must
-   equal the sum of the **checked** rules only. Under the total, the line
-   "X more in unchecked rules" must state the rest; it is absent when
-   everything measured is checked.
+   equal the unique files covered by the **checked** rules: a file shared by
+   two community rules counts once. "X more in unchecked rules" must count
+   only files outside that selected set; it is absent when none remain.
 5. Check one rule that was measured but unchecked: the total, the gauge and the
-   Clean label must jump immediately, with **no** new scan (no spinner, no
-   "Analyzing…") and every row keeping the size it was measured at. Uncheck it:
-   everything must go back.
+   Clean label must update without a filesystem rescan and every row must keep
+   its measured size. Clean stays disabled while the backend computes the new
+   union from the retained analysis. Uncheck it: everything must go back.
 6. Uncheck **every** rule: the Clean button must go disabled while the sizes
    stay on screen.
 7. Click Clean with a mix of checked and unchecked measured rules: the
    confirmation must name only checked rules under "No way back", and the
-   cleanup must free at most the checked total.
+   the report must distinguish permanent removal from files sent to the bin.
+   These logical byte counts are not a measurement of free disk space, and a
+   deletion-time rescan can differ from the earlier preview.
 
 ## VM-16 — Progress during Analyze — to be run by the user
 
@@ -356,11 +362,12 @@ takes on a profile that is actually loaded.
 2. Click **Clean**, then **Confirm cleanup**, and watch the hero without
    touching anything else. Start a stopwatch.
 3. Before the first event, the hero reads "Cleaning N rules…" with an empty
-   bar. Within a second it must switch to "Cleaning 1 / N · <rule name>" and
-   the bar must start filling.
+   bar. While the first rule is still being processed, it must show
+   "Cleaning 0 / N · <rule name>". The counter increases to 1 / N only after
+   that rule finishes; file and byte counts can increase before then.
 4. The counter must only ever go up, name a different rule as it goes, and
-   reach exactly N / N. The big number must climb with it — that is what has
-   been freed so far — and the file count under it likewise. A rule holding
+   reach exactly N / N. The big number and file count show what has been
+   processed so far, including files still on disk in the bin. A rule holding
    tens of thousands of files must keep reporting **while** it works: the
    numbers must move several times a second, not once when the rule ends.
 5. The bottom bar must keep its disabled "Cleaning…" button throughout: the
@@ -370,10 +377,11 @@ takes on a profile that is actually loaded.
    replaces was 59,000 files in thirteen minutes, one file per call.
 7. Open the Windows Recycle Bin: every file must be in it, restorable, with the
    right count. Nothing may have been deleted permanently.
-8. Check the report: "X freed · N files deleted", with "Skipped" empty, or
-   naming only files that really are still on disk (open ones, typically a
-   running browser). A file listed under "Skipped" that is no longer there is
-   the bug this item exists to catch.
+8. Check the report: zero permanently removed bytes, N files processed and a
+   separate volume sent to the Recycle Bin, explicitly still on disk. "Skipped"
+   must be empty or name only files still at their original paths (open ones,
+   typically a running browser). A file listed under "Skipped" that has already
+   moved to the bin is the bug this item exists to catch.
 9. Run it again with a browser open so a batch fails: the other files of that
    batch must still be counted as deleted, and only the locked one named.
 10. Turn on **Settings > Ease of Access > Show animations in Windows = Off**
@@ -400,19 +408,14 @@ outside the sandbox on a rule you are happy to clean.
    read **"Exclude &lt;the full path&gt; from &lt;the rule&gt;"** — not just
    "Exclude this file", which would name nothing in particular. Press
    <kbd>Enter</kbd>.
-3. A toast must confirm, naming the pattern in its `%VAR%\…` form. The line
-   must disappear from the list, the rule's **file count must drop by one**,
-   and a "Analyze again to refresh the figures" note must appear under the
-   rule. The byte figure must **not** change: a scan result carries no
-   per-file size, and inventing one would be worse than saying it is stale.
-4. Exclude a second file from the same rule, a few lines down. It must be that
-   line that disappears, not its neighbour — the indices of the remaining rows
-   must not have shifted.
-5. **Clean** that rule without re-analyzing. Once it finishes, look on disk:
-   the two excluded files must still be there, everything else the rule matched
-   must be gone, and the report's deleted count must be exactly the analyzed
-   count minus two. This is the item that matters most: it proves `clean`
-   re-walks the rule instead of trusting what the window was holding.
+3. A toast must confirm, naming the pattern in its `%VAR%\…` form. The entire
+   preview and any pending confirmation must disappear; Clean stays disabled.
+4. Analyze again, open the paths, and exclude a second file. If the list has
+   more than 100 files, go to the next page first and check the chosen file's
+   exact path. The original indices must survive pagination.
+5. Analyze again before cleaning. The two protected files must not appear.
+   **Clean** and confirm: those files must still exist while the other matching
+   files are removed. The engine also rechecks protections at deletion time.
 6. Use **Exclude its folder** on a file sitting in a subdirectory. Analyze
    again: nothing under that folder may appear in the list any more.
 7. Settings > **Exclusions**: every entry must be listed with its pattern, its
@@ -423,8 +426,11 @@ outside the sandbox on a rule you are happy to clean.
    with `%TEMP%`, `%LOCALAPPDATA%`, `%APPDATA%` or `%USERPROFILE%`. A drive
    letter or your account name in that file is the bug this item exists to
    catch.
-9. Remove one entry from the Settings list. The row must go, and a fresh
-   Analyze must count the file it was sparing again.
+9. Remove one entry from the Settings list. Returning to Cleanup must show no
+   usable preview or confirmation. A fresh Analyze must count the file again.
+9b. On a scanned row, enable **Protect across all cleaning rules**, then exclude
+    its file or folder. Settings must label the protection as applying to all
+    rules; every overlapping rule must respect it after a new analysis.
 10. **Fail closed.** With the application closed, replace the store's contents
     with `garbage = = =` and relaunch. Analyze must **fail with an error
     naming the exclusions file**, and Clean likewise — neither may quietly
@@ -461,6 +467,9 @@ offers no way to delete anything.
 6. **Largest folders**: twenty rows at most, none of them one of the six known
    folders themselves, and none more than three levels below one. Click a
    reveal button: Explorer must open **inside** that folder.
+6b. Use **Explore folder** or select a known root. Its own top files and folders
+    must be measured, including items absent from the original global ranking.
+    Return to the overview; stale actions from earlier generations are refused.
 7. Delete one of the listed files in Explorer, come back **without measuring
    again**, and click its reveal button. A toast must say the path no longer
    exists. Nothing may crash, and the row may stay: the list is a snapshot.

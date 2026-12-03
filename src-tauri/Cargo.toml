@@ -5,6 +5,7 @@ description = "Open source Windows cleaner"
 authors = ["Julien Tavernier"]
 license = "MIT"
 edition = "2021"
+default-run = "wincleaner"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -13,7 +14,17 @@ edition = "2021"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "wincleaner_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# rlib only: the `staticlib` and `cdylib` of the Tauri template serve mobile
+# targets, and this application is Windows desktop only.
+
+[features]
+# A separate executable and frontend; never part of the shipping application.
+native-smoke = []
+
+[[bin]]
+name = "native-smoke"
+path = "src/bin/native-smoke.rs"
+required-features = ["native-smoke"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -27,14 +38,16 @@ walkdir = "2"
 globset = "0.4"
 trash = "5"
 winreg = "0.52"
-sysinfo = "0.33"
+# Process listing only (`system`): no disk, network, component or user
+# enumeration, and no rayon pool behind `multithread`.
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 # One GET to the GitHub REST API for the manual update check (src/update.rs).
 # rustls only: no OpenSSL to build, and no system-proxy lookup.
 ureq = { version = "3.4.1", default-features = false, features = ["rustls"] }
 semver = "1.0.28"
-# One window per user session: the operation permit and the exclusions
-# transaction are per-process locks (src/commands.rs), so a second process
-# would run beside them unguarded. A named mutex and a window message, no
+# One window per user session: a second launch focuses the first instead of
+# opening beside it. Copies in other sessions are refused by the operation
+# permit's lock file (src/commands.rs). A named mutex and a window message, no
 # network, no JavaScript API.
 tauri-plugin-single-instance = "2.5"
 

@@ -39,6 +39,8 @@ export interface RulesSummary {
 }
 
 export interface ScanResult {
+  scan_id?: number;
+  path_count?: number;
   rule_id: string;
   file_count: number;
   total_bytes: number;
@@ -86,6 +88,7 @@ export interface CleanProgress {
   label: string;
   files_deleted: number;
   bytes_freed: number;
+  bytes_recycled?: number;
 }
 
 export interface SkippedItem {
@@ -100,7 +103,10 @@ export interface SkippedItem {
 }
 
 export interface CleanReport {
+  cancelled?: boolean;
+  /// Logical bytes permanently removed; not measured free disk space.
   freed_bytes: number;
+  recycled_bytes?: number;
   deleted: number;
   skipped: SkippedItem[];
 }
@@ -167,8 +173,12 @@ export function listRules(): Promise<RuleSummary[]> {
   return invoke<RuleSummary[]>("list_rules");
 }
 
-export function scan(ruleIds: string[]): Promise<ScanResult[]> {
-  return invoke<ScanResult[]>("scan", { ruleIds });
+export function scan(ruleIds: string[], operationId: string): Promise<ScanResult[]> {
+  return invoke<ScanResult[]>("scan", { ruleIds, operationId });
+}
+
+export function cancelOperation(operationId: string): Promise<boolean> {
+  return invoke("cancel_operation", { operationId });
 }
 
 /// Subscribes to the progress of the running `scan`. Resolves with the
@@ -182,8 +192,28 @@ export function onScanProgress(
   return listen<ScanProgress>("scan-progress", (event) => cb(event.payload));
 }
 
-export function clean(ruleIds: string[], mode: CleanMode): Promise<CleanReport> {
-  return invoke<CleanReport>("clean", { ruleIds, mode });
+export function clean(ruleIds: string[], mode: CleanMode, scanId: number | undefined, operationId: string): Promise<CleanReport> {
+  return invoke<CleanReport>("clean", { ruleIds, mode, scanId, operationId });
+}
+
+export interface SelectionTotals {
+  file_count: number;
+  total_bytes: number;
+  by_rule: Record<string, number>;
+}
+
+export interface PathPage {
+  total: number;
+  offset: number;
+  rows: { index: number; path: string; bytes: number }[];
+}
+
+export function scanSelection(scanId: number | undefined, ruleIds: string[]): Promise<SelectionTotals> {
+  return invoke("scan_selection", { scanId, ruleIds });
+}
+
+export function scanPaths(scanId: number | undefined, ruleId: string, offset: number): Promise<PathPage> {
+  return invoke("scan_paths", { scanId, ruleId, offset });
 }
 
 /// `scan` and `clean` reject with this stable code — not a sentence — when
@@ -198,6 +228,14 @@ export function onCleanProgress(
   cb: (progress: CleanProgress) => void,
 ): Promise<() => void> {
   return listen<CleanProgress>("clean-progress", (event) => cb(event.payload));
+}
+
+/// The window refused to close because a Clean is deleting
+/// (`src-tauri/src/lib.rs::CLOSE_BLOCKED_EVENT`, no payload). Without a
+/// listener the close button would seem dead. Same contract as
+/// `onScanProgress`: resolves with the function that stops listening.
+export function onCloseBlocked(cb: () => void): Promise<() => void> {
+  return listen("close-blocked", () => cb());
 }
 
 /// Mirrors `src-tauri/src/commands.rs::RunningBrowser`. `processes` is how
@@ -323,8 +361,10 @@ export function addExclusion(
   ruleId: string,
   index: number,
   scope: ExclusionScope,
+  scanId: number | undefined,
+  global = false,
 ): Promise<Exclusion> {
-  return invoke<Exclusion>("add_exclusion", { ruleId, index, scope });
+  return invoke<Exclusion>("add_exclusion", { ruleId, index, scope, scanId, global });
 }
 
 export function listExclusions(): Promise<Exclusion[]> {
@@ -335,75 +375,7 @@ export function removeExclusion(ruleId: string, pattern: string): Promise<void> 
   return invoke<void>("remove_exclusion", { ruleId, pattern });
 }
 
-/// Mirrors `src-tauri/src/space.rs::SpaceRoot`. `name` is a stable id
-/// (`downloads`, `desktop`, …), not a label: the dictionary turns it into one.
-export interface SpaceRoot {
-  name: string;
-  path: string;
-  bytes: number;
-  files: number;
-}
-
-/// Mirrors `src-tauri/src/space.rs::SpaceFile`. `index` is the row's position
-/// in this result and the only handle `spaceReveal` takes — no path ever goes
-/// back to Rust, the same invariant `scan` and `addExclusion` obey.
-export interface SpaceFile {
-  index: number;
-  path: string;
-  bytes: number;
-  /// Milliseconds since the Unix epoch, or null when the filesystem reports
-  /// no modification time.
-  modified: number | null;
-}
-
-export interface SpaceFolder {
-  index: number;
-  path: string;
-  bytes: number;
-  files: number;
-}
-
-export interface SpaceResult {
-  roots: SpaceRoot[];
-  files: SpaceFile[];
-  folders: SpaceFolder[];
-  skipped_files: number;
-  /// Known folders refused because they resolve outside the profile. Named so
-  /// the user knows the total is short.
-  skipped_roots: string[];
-}
-
-/// Mirrors `src-tauri/src/space.rs::SpaceProgress`, emitted as each root
-/// finishes. `total_bytes` is the running total since the start.
-export interface SpaceProgress {
-  done: number;
-  total: number;
-  root: string;
-  total_bytes: number;
-}
-
-/// Which of the two lists `spaceReveal` counts the index against.
-export type RevealKind = "file" | "folder";
-
-/// Measures the user's known folders. Read-only: this screen deletes nothing,
-/// and the back end offers it no way to. Rejects while a sandbox is active.
-export function spaceScan(): Promise<SpaceResult> {
-  return invoke<SpaceResult>("space_scan");
-}
-
-/// Same contract as `onScanProgress`: resolves with the function that stops
-/// listening.
-export function onSpaceProgress(
-  cb: (progress: SpaceProgress) => void,
-): Promise<() => void> {
-  return listen<SpaceProgress>("space-progress", (event) => cb(event.payload));
-}
-
-/// Shows the row at `index` in Explorer. Rejects when the measurement is stale
-/// (no such index) or the path has since gone.
-export function spaceReveal(kind: RevealKind, index: number): Promise<void> {
-  return invoke<void>("space_reveal", { kind, index });
-}
+export * from "./space-api";
 
 /// Groups rules by category, preserving the order of rules.toml.
 export function groupByCategory(rules: RuleSummary[]): [string, RuleSummary[]][] {
@@ -432,55 +404,6 @@ export function filterRules(rules: RuleSummary[], query: string): RuleSummary[] 
       rule.label.toLowerCase().includes(needle) ||
       (rule.label_fr?.toLowerCase().includes(needle) ?? false),
   );
-}
-
-/// What Clean is now expected to free for one rule: its last Analyze, less the
-/// rows excluded since (`hidden`, indices into `result.paths`).
-export interface Remaining {
-  bytes: number;
-  files: number;
-  /// False when `bytes` still counts excluded files and is only an upper
-  /// bound. The window then says "up to" rather than state the figure flat.
-  exact: boolean;
-}
-
-/// A scan result carries no per-file size, so the bytes of a hidden row are
-/// unknown: the measured total is kept and flagged inexact. An upper bound,
-/// never an estimate — before an irreversible deletion, a figure that may
-/// overstate is the safe error, one that may understate is not. The one exact
-/// case is every listed file hidden: nothing of the rule is left to delete.
-export function remainingAfterExclusions(
-  result: ScanResult,
-  hidden: ReadonlySet<number> | undefined,
-): Remaining {
-  const count = hidden?.size ?? 0;
-  if (count === 0) {
-    return { bytes: result.total_bytes, files: result.file_count, exact: true };
-  }
-  const files = Math.max(0, result.file_count - count);
-  // `paths` lists every file the walk found (`scan.rs`). Checked rather than
-  // assumed: were the list ever capped, hiding all of it would no longer mean
-  // the rule is empty.
-  if (files === 0 && result.paths.length === result.file_count) {
-    return { bytes: 0, files: 0, exact: true };
-  }
-  return { bytes: result.total_bytes, files, exact: false };
-}
-
-/// `remainingAfterExclusions` over several rules: exact only if every one of
-/// them is.
-export function sumRemaining(
-  results: ScanResult[],
-  excluded: ReadonlyMap<string, ReadonlySet<number>>,
-): { bytes: number; exact: boolean } {
-  let bytes = 0;
-  let exact = true;
-  for (const result of results) {
-    const remaining = remainingAfterExclusions(result, excluded.get(result.rule_id));
-    bytes += remaining.bytes;
-    exact &&= remaining.exact;
-  }
-  return { bytes, exact };
 }
 
 /// Biggest wins first: rules by reclaimable size inside each category, then

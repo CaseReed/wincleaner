@@ -5,28 +5,67 @@ on:
     tags:
       - "v*"
 
+# Never let two attempts for the same tag upload over one another. A completed
+# public release is immutable to this workflow; only failed drafts can resume.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Each job asks for what it needs: the build never holds a token that can
+# write to the repository, and the job that can publish runs no build.
+permissions: {}
+
 jobs:
-  release:
+  build:
+    name: Build, test and sign
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read # Also enough to see published releases in the preflight.
+      actions: read # SignPath inspects this run and downloads its build artifact.
+    outputs:
+      signed: ${{ steps.signpath.outputs.configured }}
+      # Named after this job's attempt: a rerun of the publish job alone still
+      # downloads what this attempt built and verified.
+      artifact: wincleaner-release-${{ github.run_attempt }}
+    env:
+      RELEASE_DIR: release-artifacts
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+      # The full history brings `origin/main`, which the preflight checks the
+      # tagged commit against. No credentials are left in the checkout.
+      - name: Checkout tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          workspaces: src-tauri
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
+      # No npm or Rust cache anywhere in the release: a cache written by another
+      # workflow run must not be able to change what gets signed and published.
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-          cache: npm
+
+      - name: Refuse published releases, mismatched tags and commits not on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-assets.mjs preflight
+
+      # Secrets are data in the environment, never interpolated into shell code.
+      # No secrets means an explicitly unsigned release; a partial setup fails.
+      - name: Validate SignPath configuration
+        id: signpath
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: node scripts/release-assets.mjs check-signing
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: clippy, rustfmt
 
       - name: Install dependencies
         run: npm ci
@@ -34,147 +73,120 @@ jobs:
       - name: Check version consistency
         run: npm run version:check
 
-      # Derived from CHANGELOG.md and not committed; `tauri-action` reaches it
-      # through `beforeBuildCommand` → `npm run build` → `prebuild`, but a
-      # missing CHANGELOG section must fail before a release is created.
       - name: Generate the What's new asset
         run: npm run whats-new
 
-      - name: Check tag matches package version
-        id: version
-        shell: bash
-        run: |
-          tag_version="${GITHUB_REF_NAME#v}"
-          pkg_version="$(node -p "require('./package.json').version")"
-          if [ "$tag_version" != "$pkg_version" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match package.json version $pkg_version" >&2
-            exit 1
-          fi
-          echo "version=$tag_version" >> "$GITHUB_OUTPUT"
+      - name: Test frontend and release guards on the tagged commit
+        run: npm test
 
-      # The release body is the CHANGELOG.md section for this version, as
-      # written (markdown, not the plain-text conversion the app embeds),
-      # plus the unsigned-installers note and a link to the full changelog —
-      # see `scripts/release-notes.mjs`. Passed to tauri-action through a
-      # step output rather than inline, since the body spans multiple lines.
-      - name: Generate release notes
-        id: notes
-        shell: bash
-        run: |
-          node scripts/release-notes.mjs "${{ steps.version.outputs.version }}" release-notes.md
-          {
-            echo "body<<RELEASE_NOTES_EOF"
-            cat release-notes.md
-            echo "RELEASE_NOTES_EOF"
-          } >> "$GITHUB_OUTPUT"
+      # Registry tests share HKCU\Software\wincleaner-test. They remain serial.
+      - name: Test Rust and safety harness on the tagged commit
+        run: cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
 
-      - name: Build and create release
-        id: tauri
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      # Tauri's beforeBuildCommand runs the TypeScript/Vite production build.
+      - name: Build installers and portable executable
+        run: npm run tauri build
+
+      - name: Native WebView2 sandbox smoke
+        run: npm run test:native
+
+      - name: Require and stage all three release binaries
+        run: node scripts/release-assets.mjs stage
+
+      - name: Upload installers for signing
+        if: steps.signpath.outputs.configured == 'true'
+        id: unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "WinCleaner ${{ github.ref_name }}"
-          releaseBody: ${{ steps.notes.outputs.body }}
-          releaseDraft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
-
-      # The bare executable from the build tauri-action has just run, attached
-      # next to the MSI and the NSIS installer. It is what "portable" means
-      # here: dropping a `portable.txt` beside it moves the stores next to it
-      # (`src-tauri/src/paths.rs`, README "Portable"). tauri-action publishes
-      # only the bundles, so this renames the exe to the documented asset name
-      # and uploads it with the same `gh` the signing steps below use.
-      # `--clobber` keeps a re-run idempotent.
-      - name: Attach the portable executable
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          asset="WinCleaner_${{ steps.version.outputs.version }}_x64-portable.exe"
-          cp src-tauri/target/release/wincleaner.exe "$asset"
-          gh release upload "${{ github.ref_name }}" "$asset" --clobber
-
-      # --- SignPath signing skeleton (free for OSS) --------------------------
-      #
-      # This job only runs when the four SignPath secrets are set in the
-      # repository settings (Settings > Secrets and variables > Actions). While
-      # they are missing, this step is simply skipped and the release published
-      # by tauri-action above stays unsigned — see `docs/code-signing.md` for
-      # the SignPath OSS programme sign-up procedure and the details of the
-      # four secrets to set:
-      #   SIGNPATH_API_TOKEN, SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG,
-      #   SIGNPATH_SIGNING_POLICY_SLUG.
-      #
-      # Inputs checked on 2026-09-10 in the action.yml of
-      # signpath/github-action-submit-signing-request (main branch):
-      # api-token, organization-id, project-slug, signing-policy-slug,
-      # github-artifact-id (required); artifact-configuration-slug, parameters,
-      # output-artifact-directory (optional); wait-for-completion (bool,
-      # default true). Useful output: signed-artifact-download-url.
-      - name: Check SignPath secrets
-        id: signpath-check
-        shell: bash
-        run: |
-          if [ -n "${{ secrets.SIGNPATH_API_TOKEN }}" ] && \
-             [ -n "${{ secrets.SIGNPATH_ORGANIZATION_ID }}" ] && \
-             [ -n "${{ secrets.SIGNPATH_PROJECT_SLUG }}" ] && \
-             [ -n "${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}" ]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Upload installers as build artifact (for signing)
-        if: steps.signpath-check.outputs.configured == 'true'
-        id: upload-for-signing
-        uses: actions/upload-artifact@v4
-        with:
-          name: wincleaner-unsigned-installers
+          name: wincleaner-unsigned-installers-${{ github.run_attempt }}
           path: |
-            src-tauri/target/release/bundle/**/*.msi
-            src-tauri/target/release/bundle/**/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+            src-tauri/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
 
-      - name: Submit SignPath signing request
-        if: steps.signpath-check.outputs.configured == 'true'
-        uses: signpath/github-action-submit-signing-request@v1
+      # The output keeps the artifact's `msi/` and `nsis/` folders: the staging
+      # step below walks them.
+      - name: Sign installers with SignPath
+        if: steps.signpath.outputs.configured == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
           project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
-          github-artifact-id: ${{ steps.upload-for-signing.outputs.artifact-id }}
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: signed-installers
 
-      # Replace the unsigned assets on the release created by tauri-action
-      # above with the signed ones from `signed-installers/`, then update the
-      # release body to drop the "unsigned" note. Only the installers are
-      # submitted to SignPath, so the note says so: the portable exe uploaded
-      # earlier stays unsigned. `--clobber` makes the upload idempotent (safe
-      # to re-run), and the notes edit only rewrites the one sentence so
-      # re-running it is a no-op once already applied.
-      - name: Upload signed installers to release
-        if: steps.signpath-check.outputs.configured == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "${{ github.ref_name }}" signed-installers/*.msi signed-installers/*.exe --clobber
-        shell: bash
+      - name: Require the complete signed installer set
+        if: steps.signpath.outputs.configured == 'true'
+        run: node scripts/release-assets.mjs stage-signed
 
-      - name: Update release notes for signed installers
-        if: steps.signpath-check.outputs.configured == 'true'
+      - name: Verify trusted Authenticode signatures
+        if: steps.signpath.outputs.configured == 'true'
+        shell: pwsh
+        run: ./scripts/verify-signatures.ps1 -Directory $env:RELEASE_DIR
+
+      - name: Generate checksums for the final binaries
+        run: node scripts/release-assets.mjs checksums
+
+      - name: Hand the final binaries to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wincleaner-release-${{ github.run_attempt }}
+          path: release-artifacts/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attest and publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Create, fill and publish the draft release.
+      id-token: write # Sign the build provenance attestation.
+      attestations: write # Store it.
+    env:
+      RELEASE_DIR: release-artifacts
+    steps:
+      # The helper, CHANGELOG.md and package.json of the tagged commit; nothing
+      # here is built.
+      - name: Checkout tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - name: Download the final binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release-artifacts
+
+      - name: Require exactly the three binaries and a matching SHA256SUMS.txt
+        run: node scripts/release-assets.mjs verify
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: release-artifacts/WinCleaner_*
+
+      # The helper creates/updates a DRAFT, downloads its complete asset set and
+      # compares SHA-256 hashes against the final local files. Publication is its
+      # last mutation. Any error leaves the release unpublished for investigation.
+      - name: Upload draft, verify uploaded bytes, then publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          notes="$(gh release view "${{ github.ref_name }}" --json body --jq .body)"
-          signed_note="Installers signed via SignPath Foundation; the portable executable is unsigned."
-          if [ "${notes#*"$signed_note"}" = "$notes" ]; then
-            notes="$(printf '%s\n' "$notes" | grep -v 'Installers are unsigned until SignPath signing is configured')"
-            notes="$(printf '%s\n\n%s\n' "$notes" "$signed_note")"
-            printf '%s' "$notes" > "$RUNNER_TEMP/release-notes.md"
-            gh release edit "${{ github.ref_name }}" --notes-file "$RUNNER_TEMP/release-notes.md"
-          fi
-        shell: bash
+          SIGNED_INSTALLERS: ${{ needs.build.outputs.signed }}
+        run: node scripts/release-assets.mjs publish
