@@ -24,12 +24,15 @@ import {
   listRules,
   onCleanProgress,
   onScanProgress,
+  OPERATION_IN_PROGRESS,
   quitBrowser,
   rulesSummary,
   runningBrowsers,
   sandboxVerify,
   scan,
+  remainingAfterExclusions,
   sortGrouped,
+  sumRemaining,
   type CleanMode,
   type CleanProgress,
   type ExclusionScope,
@@ -148,6 +151,24 @@ const ANNOUNCE_INTERVAL_MS = 5000;
 /// scan and clean, whose progress shapes differ only in field names.
 function shouldAnnounce(lastAnnouncedAt: number, now: number, done: number, total: number): boolean {
   return done >= total || now - lastAnnouncedAt >= ANNOUNCE_INTERVAL_MS;
+}
+
+/// A refused or failed engine operation, as the inline alert shows it.
+interface OperationError {
+  action: "scan" | "clean";
+  /// The rejection as the back end worded it, kept verbatim under the
+  /// translated sentence.
+  message: string;
+}
+
+/// The sentence for a failed operation. A refusal for a busy engine is its
+/// own case: the call never started, so a refused clean has deleted nothing
+/// and can say so. Any other clean failure cannot tell from here how far it
+/// got, so it warns that files may already be gone.
+function operationErrorKey({ action, message }: OperationError): TranslationKey {
+  const busy = message === OPERATION_IN_PROGRESS;
+  if (action === "scan") return busy ? "clean.scanBusy" : "clean.scanFailed";
+  return busy ? "clean.cleanBusy" : "clean.cleanFailed";
 }
 
 /// Whether this mode will destroy this rule's content with no way back. The
@@ -339,7 +360,14 @@ export function CleanPanel({
   const i18n = useI18n();
   const { language, t, tn, tx, formatBytes, formatCount } = i18n;
   const [rules, setRules] = useState<RuleSummary[]>([]);
+  /// The catalogue could not be loaded: the screen has nothing to show but
+  /// that. Only `listRules` sets it.
   const [rulesError, setRulesError] = useState<string | null>(null);
+  /// An Analyze or a Clean that was refused or failed. Not `rulesError`: the
+  /// catalogue is fine, and the results, the selection and the hidden rows
+  /// still describe the last Analyze, so they stay on screen under an alert
+  /// of their own. The next Analyze or Clean clears it.
+  const [operationError, setOperationError] = useState<OperationError | null>(null);
   /// Always called: the branch below picks between two ready values, it never
   /// skips a hook.
   const ownState = useState<CleanSession>(emptyCleanSession);
@@ -707,16 +735,32 @@ export function CleanPanel({
     () => (results ?? []).filter((r) => selected.has(r.rule_id)),
     [results, selected]
   );
-  const total = useMemo(
-    () => checkedResults.reduce((sum, r) => sum + r.total_bytes, 0),
-    [checkedResults]
+  /// Net of what was excluded since the last Analyze: Clean re-walks each
+  /// rule with the exclusions merged in, so an excluded file is not part of
+  /// what it frees. `exact` is false while an excluded row's size is unknown,
+  /// and every figure built on it then reads "up to".
+  const checkedTotal = useMemo(
+    () => sumRemaining(checkedResults, excluded),
+    [checkedResults, excluded]
+  );
+  const total = checkedTotal.bytes;
+  /// The same net figures, rule by rule, for the gauge that sits under the
+  /// total: a rule whose every file was excluded leaves the bar with it.
+  const netCheckedResults = useMemo(
+    () =>
+      checkedResults.map((r) => {
+        const remaining = remainingAfterExclusions(r, excluded.get(r.rule_id));
+        return { ...r, total_bytes: remaining.bytes, file_count: remaining.files };
+      }),
+    [checkedResults, excluded]
   );
   const uncheckedTotal = useMemo(
     () =>
-      (results ?? [])
-        .filter((r) => !selected.has(r.rule_id))
-        .reduce((sum, r) => sum + r.total_bytes, 0),
-    [results, selected]
+      sumRemaining(
+        (results ?? []).filter((r) => !selected.has(r.rule_id)),
+        excluded
+      ),
+    [results, selected, excluded]
   );
   const cleanIds = useMemo(() => checkedResults.map((r) => r.rule_id), [checkedResults]);
   const recycleBinChecked = useMemo(
@@ -734,6 +778,8 @@ export function CleanPanel({
   /// results stand until the next Analyze. A confirmation raised on the old
   /// total no longer describes the new one, so it steps back.
   function toggleRule(id: string) {
+    // The list is disabled while an operation runs; this is the backstop.
+    if (operationPending.current) return;
     setSession((prev) => {
       const next = new Set(prev.selected ?? NOTHING_SELECTED);
       if (next.has(id)) next.delete(id);
@@ -744,6 +790,19 @@ export function CleanPanel({
   }
 
   async function excludePath(ruleId: string, index: number, scope: ExclusionScope) {
+    // The index means something only against the list the back end recorded
+    // at the last Analyze. While a scan runs that list is about to be
+    // rewritten, so the same number could name another file: refused, like
+    // any other call made while an operation is pending.
+    if (operationPending.current || operationDisabled) return;
+    // Held for the call itself too, so Analyze or Clean cannot start until
+    // the exclusion is on disk: a Clean that loaded the store a moment
+    // earlier would delete the very file being excluded.
+    operationPending.current = true;
+    // The total drops with the row, so a confirmation raised on the old one
+    // no longer describes what Clean would do. Closed now, not on success:
+    // its Confirm button must not stay reachable while the call is in flight.
+    setConfirming(false);
     try {
       const added = await addExclusion(ruleId, index, scope);
       // Rows are hidden by index rather than removed from `results`: the index
@@ -768,6 +827,8 @@ export function CleanPanel({
           ? t("exclusions.rootFolder")
           : String(err) || t("exclusions.addFailed"),
       );
+    } finally {
+      operationPending.current = false;
     }
   }
 
@@ -814,6 +875,7 @@ export function CleanPanel({
     setBusyAction("scan");
     onBusyChange?.(true);
     patch({ report: null });
+    setOperationError(null);
     setVerdict(null);
     setVerdictError(null);
     setConfirming(false);
@@ -842,7 +904,12 @@ export function CleanPanel({
         })
       );
     } catch (err) {
-      setRulesError(String(err));
+      // `results` and `excluded` are left alone: the back end records the
+      // paths only when a scan succeeds, so the indices on screen still
+      // resolve to the files they name.
+      setOperationError({ action: "scan", message: String(err) });
+      // "Analyzing…" is no longer true; the alert speaks for itself.
+      setAnnouncement("");
     } finally {
       scanPending.current = false;
       operationPending.current = false;
@@ -857,6 +924,7 @@ export function CleanPanel({
     setConfirming(false);
     setBusyAction("clean");
     onBusyChange?.(true);
+    setOperationError(null);
     setVerdict(null);
     setVerdictError(null);
     setCleanProgress(null);
@@ -897,7 +965,11 @@ export function CleanPanel({
         }
       }
     } catch (err) {
-      setRulesError(String(err));
+      // No report to show, and no way to tell from here how far the clean
+      // got: the alert says files may already be gone, and the results stay
+      // as measured until the next Analyze.
+      setOperationError({ action: "clean", message: String(err) });
+      setAnnouncement("");
     } finally {
       cleanPending.current = false;
       operationPending.current = false;
@@ -1114,24 +1186,52 @@ export function CleanPanel({
                 </p>
               ) : results ? (
                 <>
-                  <p
-                    data-testid="total-bytes"
-                    className="mt-1.5 font-mono tnum text-[2rem] leading-none font-semibold"
-                  >
-                    {formatBytes(total)}
-                  </p>
-                  {uncheckedTotal > 0 && (
+                  {checkedTotal.exact ? (
+                    <p
+                      data-testid="total-bytes"
+                      className="mt-1.5 font-mono tnum text-[2rem] leading-none font-semibold"
+                    >
+                      {formatBytes(total)}
+                    </p>
+                  ) : (
+                    // An upper bound reads as one: the qualifier sits in body
+                    // text beside the figure, and the line under it says why.
+                    <>
+                      <p
+                        data-testid="total-bytes"
+                        className="mt-1.5 leading-none text-muted-foreground"
+                      >
+                        {tx("clean.upTo", {
+                          bytes: (
+                            <span className="font-mono tnum text-[2rem] font-semibold text-foreground">
+                              {formatBytes(total)}
+                            </span>
+                          ),
+                        })}
+                      </p>
+                      <p
+                        data-testid="total-approximate"
+                        className="mt-1.5 text-sm text-muted-foreground"
+                      >
+                        {t("clean.upToNote")}
+                      </p>
+                    </>
+                  )}
+                  {uncheckedTotal.bytes > 0 && (
                     <p
                       data-testid="unchecked-bytes"
                       className="mt-1.5 text-sm text-muted-foreground"
                     >
-                      {tx("clean.moreUnchecked", {
-                        bytes: (
-                          <span className="font-mono tnum">
-                            {formatBytes(uncheckedTotal)}
-                          </span>
-                        ),
-                      })}
+                      {tx(
+                        uncheckedTotal.exact ? "clean.moreUnchecked" : "clean.moreUncheckedUpTo",
+                        {
+                          bytes: (
+                            <span className="font-mono tnum">
+                              {formatBytes(uncheckedTotal.bytes)}
+                            </span>
+                          ),
+                        }
+                      )}
                     </p>
                   )}
                 </>
@@ -1142,16 +1242,18 @@ export function CleanPanel({
               )}
             </div>
             <div className="flex shrink-0 items-center gap-4">
-              <span className="flex items-center gap-2 text-sm text-muted-foreground">
+              {/* A real label: clicking the words toggles the box, and they
+                  are its one accessible name — base-ui points the checkbox at
+                  a wrapping <label> through `aria-labelledby`. */}
+              <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground has-disabled:cursor-default">
                 <Checkbox
                   data-testid="sort-by-size"
-                  aria-label={t("clean.sortBySize")}
                   checked={sortBySize}
                   disabled={!results}
                   onCheckedChange={toggleSortBySize}
                 />
-                <span aria-hidden="true">{t("clean.sortBySize")}</span>
-              </span>
+                {t("clean.sortBySize")}
+              </label>
               <Button
                 size="lg"
                 ref={analyzeRef}
@@ -1214,11 +1316,32 @@ export function CleanPanel({
               </p>
             </div>
           ) : results ? (
-            <ReclaimGauge rules={rules} results={checkedResults} />
+            <ReclaimGauge
+              rules={rules}
+              results={netCheckedResults}
+              exact={checkedTotal.exact}
+            />
           ) : (
             <p className="text-sm text-muted-foreground">{t("clean.empty")}</p>
           )}
         </section>
+
+        {operationError && (
+          <div
+            data-testid="operation-error"
+            /// Inserted where the progress just was, in answer to the click:
+            /// it interrupts, like the rules error, but leaves the screen to
+            /// the list and the results it is about.
+            role="alert"
+            className="flex flex-col items-start gap-1.5 rounded-lg border border-destructive/40 bg-destructive/8 p-5"
+          >
+            <p className="font-medium">{t(operationErrorKey(operationError))}</p>
+            {operationError.action === "scan" && results && (
+              <p className="text-sm text-muted-foreground">{t("clean.scanPrevious")}</p>
+            )}
+            <p className="font-mono text-xs text-muted-foreground">{operationError.message}</p>
+          </div>
+        )}
 
         <div className="flex flex-col gap-1.5">
           <input
@@ -1264,26 +1387,37 @@ export function CleanPanel({
 
         <div
           data-testid="rule-list"
+          /// The pointer is kept off by the class; the keyboard by `disabled`
+          /// on every control below. `aria-busy` tells a screen reader the
+          /// list is being rewritten rather than simply greyed out.
+          aria-busy={busy}
           className={cn(
             "flex flex-col gap-6",
             busy && "pointer-events-none opacity-60"
           )}
         >
         {grouped.map(([category, catRules]) => {
-          const catBytes = (results ?? [])
-            .filter((r) => catRules.some((rule) => rule.id === r.rule_id))
-            .reduce((sum, r) => sum + r.total_bytes, 0);
-          const open = isOpen(category, catBytes);
+          const catResults = (results ?? []).filter((r) =>
+            catRules.some((rule) => rule.id === r.rule_id)
+          );
+          // Folding follows the measured figure, not the net one: excluding
+          // the last file of a category must not fold it away under the
+          // pointer that clicked.
+          const measured = catResults.reduce((sum, r) => sum + r.total_bytes, 0);
+          const net = sumRemaining(catResults, excluded);
+          const open = isOpen(category, measured);
           return (
             <RuleCategory
               key={category}
               category={category}
               rules={catRules}
               results={results}
-              catBytes={catBytes}
+              catBytes={net.bytes}
+              catExact={net.exact}
               open={open}
               selected={selected}
               openPaths={openPaths}
+              disabled={busy}
               onToggleCategory={() => toggleCategory(category, open)}
               onToggleRule={toggleRule}
               onTogglePaths={togglePaths}
@@ -1396,7 +1530,7 @@ export function CleanPanel({
               className="min-w-0 flex-1 outline-none focus-visible:ring-3 focus-visible:ring-ring"
             >
               <p id={confirmTitleId} className="text-sm font-medium">
-                {tx("confirm.title", {
+                {tx(checkedTotal.exact ? "confirm.title" : "confirm.titleUpTo", {
                   bytes: <span className="font-mono tnum">{formatBytes(total)}</span>,
                   mode: t(MODE_LABEL[mode]),
                 })}
@@ -1456,9 +1590,21 @@ export function CleanPanel({
               ) : (
                 <>
                   {t("clean.clean")}
-                  {results && total > 0 && (
-                    <span className="font-mono tnum">{formatBytes(total)}</span>
-                  )}
+                  {/* Collapsed between flex items, so invisible; it keeps the
+                      label and the figure two words in the accessible name
+                      ("Clean up to 2 KB", not "Cleanup to 2 KB"). */}
+                  {results && total > 0 && " "}
+                  {results &&
+                    total > 0 &&
+                    (checkedTotal.exact ? (
+                      <span className="font-mono tnum">{formatBytes(total)}</span>
+                    ) : (
+                      <span>
+                        {tx("clean.upTo", {
+                          bytes: <span className="font-mono tnum">{formatBytes(total)}</span>,
+                        })}
+                      </span>
+                    ))}
                 </>
               )}
             </Button>

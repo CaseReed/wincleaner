@@ -136,7 +136,9 @@ export function SpacePanel({
   /// every root, and making that live would read it six times over.
   const [announcement, setAnnouncement] = useState("");
   /// Events keep arriving for a moment after the command resolves; only a
-  /// measurement this panel started may move the bar.
+  /// measurement this panel started may move the bar. Also what refuses a
+  /// second Measure: `busy` takes a render to disable the button, and a fast
+  /// double click lands inside that gap.
   const pending = useRef(false);
   const inSandbox = sandbox !== null;
 
@@ -184,6 +186,7 @@ export function SpacePanel({
   }
 
   async function onMeasure() {
+    if (pending.current) return;
     setBusy(true);
     setError(null);
     setProgress(null);

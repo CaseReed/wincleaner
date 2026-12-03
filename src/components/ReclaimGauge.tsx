@@ -58,6 +58,7 @@ export function describeSegments(
   segments: GaugeSegment[],
   total: number,
   { t, tn, formatBytes }: I18n,
+  exact = true,
 ): string {
   const ranked = [...segments].sort((a, b) => b.bytes - a.bytes);
   const named = ranked
@@ -66,15 +67,21 @@ export function describeSegments(
     .join(", ");
   const rest = ranked.length - 3;
   const tail = rest > 0 ? tn("gauge.more", rest) : "";
-  return t("gauge.description", { bytes: formatBytes(total), named }) + tail;
+  // Said the way the hero shows it: an upper bound is read as one.
+  const bytes = exact ? formatBytes(total) : t("clean.upTo", { bytes: formatBytes(total) });
+  return t("gauge.description", { bytes, named }) + tail;
 }
 
 export function ReclaimGauge({
   rules,
   results,
+  exact = true,
 }: {
   rules: RuleSummary[];
   results: ScanResult[];
+  /// False when the figures still count files excluded since the last
+  /// Analyze (see `remainingAfterExclusions`): the total is an upper bound.
+  exact?: boolean;
 }) {
   const i18n = useI18n();
   const { t, formatBytes } = i18n;
@@ -95,7 +102,7 @@ export function ReclaimGauge({
     <div data-testid="reclaim-gauge" className="flex flex-col gap-3">
       <div
         role="img"
-        aria-label={describeSegments(segments, total, i18n)}
+        aria-label={describeSegments(segments, total, i18n, exact)}
         className="flex h-2.5 w-full gap-[2px] overflow-hidden rounded-[5px] bg-muted"
       >
         {segments.map((segment) => (

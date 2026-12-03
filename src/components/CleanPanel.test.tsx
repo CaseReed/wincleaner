@@ -390,7 +390,7 @@ describe("CleanPanel", () => {
     });
 
     /// A scan result carries no per-file size, so the byte figure cannot be
-    /// corrected. Saying it is stale beats inventing a number.
+    /// corrected. An "up to" with its reason beats inventing a number.
     it("drops the file count by one and flags the figures as stale", async () => {
       const user = await openPaths();
       expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("2 files");
@@ -403,10 +403,10 @@ describe("CleanPanel", () => {
         expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("1 file"),
       );
       expect(screen.getByTestId("stale-windows.temp")).toHaveTextContent(
-        "Analyze again to refresh the figures",
+        "Still counts the excluded files: analyze again for the exact size.",
       );
-      // The byte total is left exactly as measured.
-      expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("2 KB");
+      // The byte total is left as measured, and read as the upper bound it is.
+      expect(screen.getByTestId("bytes-windows.temp")).toHaveTextContent("up to 2 KB");
     });
 
     /// A folder exclusion stores `%VAR%\folder\**`: everything under that
@@ -487,6 +487,160 @@ describe("CleanPanel", () => {
       await user.click(screen.getByRole("button", { name: /Analyze/ }));
       await waitFor(() => expect(screen.queryByTestId("stale-windows.temp")).toBeNull());
       expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("2 files");
+    });
+
+    /// Clean re-walks the rule with the exclusion merged in, so the excluded
+    /// file is not part of what it frees. Its size is unknown: every figure
+    /// Clean is announced with says "up to" rather than a total known to be
+    /// too high.
+    it("reads every total as an upper bound once a file is excluded", async () => {
+      const user = await openPaths();
+      expect(screen.getByTestId("total-bytes")).toHaveTextContent(/^2 KB$/);
+      expect(screen.queryByTestId("total-approximate")).toBeNull();
+
+      await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
+
+      await waitFor(() =>
+        expect(screen.getByTestId("total-bytes")).toHaveTextContent("up to 2 KB"),
+      );
+      expect(screen.getByTestId("total-approximate")).toHaveTextContent(
+        "Still counts files excluded since the last Analyze",
+      );
+      // The gauge, the row and the category header agree with the hero.
+      expect(screen.getByRole("img")).toHaveAccessibleName(
+        "Reclaimable up to 2 KB: Temporary files 2 KB",
+      );
+      expect(screen.getByTestId("bytes-windows.temp")).toHaveTextContent("up to 2 KB");
+      expect(
+        screen.getByTestId("toggle-category-System").closest("div"),
+      ).toHaveTextContent("1 rule · up to 2 KB");
+      expect(screen.getByRole("button", { name: /^Clean/ })).toHaveAccessibleName(
+        "Clean up to 2 KB",
+      );
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+      expect(await screen.findByTestId("confirm-clean")).toHaveTextContent(
+        "Clean up to 2 KB in Auto mode?",
+      );
+    });
+
+    /// Every listed file excluded is the one case the figure is exact: the
+    /// rule has nothing left to delete, and the hero drops by all of it.
+    it("takes a rule off the totals exactly when all its files are excluded", async () => {
+      const user = userEvent.setup();
+      api.scan.mockResolvedValue([
+        ...TWO_PATHS,
+        { rule_id: "edge.cache", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 },
+      ]);
+      render(<CleanPanel />);
+      await screen.findByLabelText("Temporary files");
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+      await user.click(await screen.findByTestId("toggle-paths-windows.temp"));
+      expect(screen.getByTestId("total-bytes")).toHaveTextContent("3 KB");
+
+      // Both files sit in the same folder.
+      await user.click(screen.getByTestId("exclude-folder-windows.temp-0"));
+
+      await waitFor(() => expect(screen.getByTestId("total-bytes")).toHaveTextContent(/^1 KB$/));
+      expect(screen.queryByTestId("total-approximate")).toBeNull();
+      // The gauge under it loses the emptied rule as well.
+      expect(screen.getAllByTestId("gauge-segment")).toHaveLength(1);
+      expect(screen.getByRole("img")).toHaveAccessibleName(
+        "Reclaimable 1 KB: Microsoft Edge cache 1 KB",
+      );
+      expect(screen.getByTestId("bytes-windows.temp")).toHaveTextContent(/^0 B$/);
+      expect(screen.getByTestId("result-windows.temp")).toHaveTextContent("0 files");
+      expect(screen.queryByTestId("stale-windows.temp")).toBeNull();
+      // The category stays open under the pointer that emptied it.
+      expect(screen.getByTestId("toggle-category-System")).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+      expect(screen.getByRole("button", { name: /^Clean/ })).toHaveAccessibleName("Clean 1 KB");
+    });
+
+    it("marks the unchecked line as an upper bound too", async () => {
+      const user = await openPaths();
+      await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
+      await waitFor(() => expect(screen.getByTestId("stale-windows.temp")).toBeInTheDocument());
+
+      await user.click(screen.getByLabelText("Temporary files"));
+
+      expect(screen.getByTestId("unchecked-bytes")).toHaveTextContent(
+        "Up to 2 KB more in unchecked rules",
+      );
+    });
+
+    /// The confirmation was raised on the old total: once a row goes, it no
+    /// longer says what Clean would do, and its Confirm button must not stay
+    /// reachable while the exclusion is still being written.
+    it("steps the confirmation back when a file is excluded", async () => {
+      const user = await openPaths();
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+      await screen.findByTestId("confirm-clean");
+
+      await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
+
+      expect(screen.queryByTestId("confirm-clean")).toBeNull();
+      expect(api.clean).not.toHaveBeenCalled();
+    });
+
+    /// One call at a time: a second Exclude, an Analyze or a Clean started
+    /// while an exclusion is still being written is refused, so a Clean can
+    /// never load the store a moment before the file it protects lands in it.
+    it("refuses other calls while an exclusion is in flight", async () => {
+      let finish: (value: unknown) => void = () => {};
+      api.addExclusion.mockImplementation(
+        () => new Promise((resolve) => { finish = resolve; }),
+      );
+      const user = await openPaths();
+      expect(api.scan).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
+      await user.click(screen.getByTestId("exclude-file-windows.temp-1"));
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+
+      expect(api.addExclusion).toHaveBeenCalledTimes(1);
+      expect(api.scan).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        finish({
+          rule_id: "windows.temp",
+          rule_label: "Temporary files",
+          pattern: String.raw`%TEMP%\a.txt`,
+          added: "2026-09-12",
+        });
+      });
+      await user.click(screen.getByTestId("exclude-file-windows.temp-1"));
+      expect(api.addExclusion).toHaveBeenCalledTimes(2);
+    });
+
+    /// During a scan the back end rewrites the list the indices point into:
+    /// an Exclude pressed from the keyboard then could name another file.
+    /// The whole list is disabled, not just out of the pointer's reach.
+    it("disables the checkboxes and the Exclude buttons while an analysis runs", async () => {
+      const user = await openPaths();
+      let release: (results: unknown[]) => void = () => {};
+      api.scan.mockImplementation(
+        () => new Promise((resolve) => { release = resolve as typeof release; }),
+      );
+
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+
+      expect(screen.getByTestId("rule-list")).toHaveAttribute("aria-busy", "true");
+      expect(screen.getByRole("checkbox", { name: "Temporary files" })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeDisabled();
+      expect(screen.getByTestId("exclude-folder-windows.temp-1")).toBeDisabled();
+      expect(screen.getByTestId("toggle-category-System")).toBeDisabled();
+      // Clicking the label text does not toggle the rule either.
+      await user.click(screen.getByText("Temporary files"));
+      expect(screen.getByRole("checkbox", { name: "Temporary files" })).toBeChecked();
+
+      await act(async () => release(TWO_PATHS));
+      expect(screen.getByTestId("rule-list")).toHaveAttribute("aria-busy", "false");
+      expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeEnabled();
     });
   });
 
@@ -757,6 +911,122 @@ describe("CleanPanel", () => {
 
     expect(await screen.findByLabelText("Temporary files")).toBeInTheDocument();
     expect(screen.queryByTestId("rules-error")).toBeNull();
+  });
+
+  describe("a failed Analyze or Clean", () => {
+    const MEASURED = [
+      { rule_id: "windows.temp", file_count: 2, total_bytes: 2048, paths: [], skipped: 0 },
+      { rule_id: "edge.cache", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 },
+    ];
+
+    async function analyzed() {
+      const user = userEvent.setup();
+      api.scan.mockResolvedValue(MEASURED);
+      render(<CleanPanel />);
+      await screen.findByLabelText("Temporary files");
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+      await screen.findByTestId("total-bytes");
+      return user;
+    }
+
+    /// It used to land in the rules-error screen: "Could not load the rules",
+    /// the list gone, and a Retry that threw the results away.
+    it("keeps the list and the previous results under an alert of its own", async () => {
+      const user = await analyzed();
+      await user.click(screen.getByLabelText("Microsoft Edge cache"));
+      api.scan.mockRejectedValue("exclusions.toml is not a valid exclusions file");
+
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+
+      const alert = await screen.findByTestId("operation-error");
+      expect(alert).toHaveAttribute("role", "alert");
+      expect(alert).toHaveTextContent("The analysis could not be completed.");
+      expect(alert).toHaveTextContent("still those of the previous analysis");
+      expect(alert).toHaveTextContent("exclusions.toml is not a valid exclusions file");
+      expect(screen.queryByTestId("rules-error")).toBeNull();
+      expect(screen.queryByText("Could not load the rules.")).toBeNull();
+      // The list, the results and the selection are all still there.
+      expect(screen.getByTestId("total-bytes")).toHaveTextContent("2 KB");
+      expect(screen.getByTestId("result-edge.cache")).toHaveTextContent("1 KB");
+      expect(screen.getByLabelText("Microsoft Edge cache")).not.toBeChecked();
+      expect(screen.getByLabelText("Temporary files")).toBeChecked();
+    });
+
+    it("clears the alert on the next Analyze", async () => {
+      const user = await analyzed();
+      api.scan.mockRejectedValueOnce("boom");
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+      await screen.findByTestId("operation-error");
+
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+
+      await waitFor(() => expect(screen.queryByTestId("operation-error")).toBeNull());
+      expect(api.scan).toHaveBeenCalledTimes(3);
+    });
+
+    /// The front end cannot tell how far a failed clean got: it says files
+    /// may already be gone, and the results stay until the user re-analyzes.
+    it("warns that files may already be gone when a clean fails", async () => {
+      const user = await analyzed();
+      api.clean.mockRejectedValue("the cleanup task panicked");
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+
+      const alert = await screen.findByTestId("operation-error");
+      expect(alert).toHaveTextContent(
+        "The cleanup did not complete. Some files may already have been removed: analyze again before cleaning.",
+      );
+      expect(alert).toHaveTextContent("the cleanup task panicked");
+      expect(screen.queryByTestId("rules-error")).toBeNull();
+      expect(screen.queryByTestId("clean-report")).toBeNull();
+      expect(screen.getByTestId("total-bytes")).toHaveTextContent("3 KB");
+      expect(screen.getByLabelText("Temporary files")).toBeChecked();
+
+      // A new Clean starts afresh.
+      api.clean.mockResolvedValue({ freed_bytes: 3072, deleted: 3, skipped: [] });
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await screen.findByTestId("clean-report");
+      expect(screen.queryByTestId("operation-error")).toBeNull();
+    });
+
+    /// A refusal for a busy engine happens before anything is touched: the
+    /// clean can say nothing was deleted, in the user's language.
+    it("says nothing was deleted when the engine refused a busy clean", async () => {
+      const user = await analyzed();
+      api.clean.mockRejectedValue("operation-in-progress");
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+
+      const alert = await screen.findByTestId("operation-error");
+      expect(alert).toHaveTextContent("The cleanup did not start");
+      expect(alert).toHaveTextContent("Nothing was deleted");
+      expect(alert).not.toHaveTextContent("may already have been removed");
+    });
+
+    it("explains a refused Analyze in French", async () => {
+      window.localStorage.setItem(LANGUAGE_KEY, "fr");
+      try {
+        const user = userEvent.setup();
+        api.scan.mockRejectedValue("operation-in-progress");
+        render(
+          <I18nProvider>
+            <CleanPanel />
+          </I18nProvider>,
+        );
+        await screen.findByLabelText("Fichiers temporaires");
+        await user.click(screen.getByRole("button", { name: /Analyser/ }));
+
+        const alert = await screen.findByTestId("operation-error");
+        expect(alert).toHaveTextContent(
+          "L’analyse n’a pas démarré : une autre opération est encore en cours.",
+        );
+        // No previous analysis: nothing to say about older figures.
+        expect(alert).not.toHaveTextContent("analyse précédente");
+      } finally {
+        window.localStorage.removeItem(LANGUAGE_KEY);
+      }
+    });
   });
 
   it("explains the auto mode under the selector", async () => {
@@ -1133,11 +1403,12 @@ describe("CleanPanel", () => {
     await screen.findByLabelText("Temporary files");
 
     // Off by default, and only usable once there is something to sort.
-    expect(screen.getByLabelText("Sort by size")).not.toBeChecked();
+    const sortBox = () => screen.getByRole("checkbox", { name: "Sort by size" });
+    expect(sortBox()).not.toBeChecked();
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
 
-    await user.click(screen.getByLabelText("Sort by size"));
+    await user.click(sortBox());
     // Browsers (4 KB) now comes before System (1 KB).
     const headings = screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent);
     expect(headings).toEqual(["Browsers", "System"]);
@@ -1145,7 +1416,27 @@ describe("CleanPanel", () => {
 
     unmount();
     render(<CleanPanel />);
-    expect(await screen.findByLabelText("Sort by size")).toBeChecked();
+    expect(await screen.findByRole("checkbox", { name: "Sort by size" })).toBeChecked();
+  });
+
+  /// The words next to the box used to be `aria-hidden` decoration: the box
+  /// had a name, but clicking "Sort by size" itself did nothing.
+  it("toggles the sort from its visible label, which is also its only name", async () => {
+    const user = userEvent.setup();
+    window.localStorage.clear();
+    api.scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 },
+      { rule_id: "edge.cache", file_count: 1, total_bytes: 4096, paths: [], skipped: 0 },
+    ]);
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("total-bytes");
+
+    const box = screen.getByRole("checkbox", { name: "Sort by size" });
+    expect(box).not.toHaveAttribute("aria-label");
+    await user.click(screen.getByText("Sort by size"));
+    expect(box).toBeChecked();
   });
 
   it("keeps the rules.toml order when the toggle is off", async () => {

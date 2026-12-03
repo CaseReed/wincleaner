@@ -233,7 +233,7 @@ describe("the Cleanup screen across a navigation", () => {
     await screen.findByLabelText("Temporary files");
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
-    await user.click(screen.getByRole("button", { name: "Clean2 KB" }));
+    await user.click(screen.getByRole("button", { name: "Clean 2 KB" }));
     await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
     await waitFor(() => expect(clean).toHaveBeenCalledTimes(1));
 
@@ -265,7 +265,7 @@ describe("the Cleanup screen across a navigation", () => {
     await screen.findByLabelText("Temporary files");
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
-    await user.click(screen.getByRole("button", { name: "Clean2 KB" }));
+    await user.click(screen.getByRole("button", { name: "Clean 2 KB" }));
     await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
     await screen.findByTestId("clean-report");
 

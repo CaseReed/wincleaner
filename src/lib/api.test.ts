@@ -13,7 +13,10 @@ import {
   groupByCategory,
   filterRules,
   sortGrouped,
+  remainingAfterExclusions,
+  sumRemaining,
   type RuleSummary,
+  type ScanResult,
 } from "./api";
 
 describe("api", () => {
@@ -124,6 +127,75 @@ describe("api", () => {
       const sorted = sortGrouped(grouped, [results[0]]);
       expect(sorted.map(([category]) => category)).toEqual(["System", "Applications"]);
       expect(sorted[0][1].map((r) => r.id)).toEqual(["a", "b"]);
+    });
+  });
+
+  describe("remainingAfterExclusions", () => {
+    const TEMP: ScanResult = {
+      rule_id: "windows.temp",
+      file_count: 3,
+      total_bytes: 3072,
+      paths: ["a", "b", "c"],
+      skipped: 0,
+    };
+
+    it("is the measured figure, exact, when nothing is hidden", () => {
+      expect(remainingAfterExclusions(TEMP, undefined)).toEqual({
+        bytes: 3072,
+        files: 3,
+        exact: true,
+      });
+      expect(remainingAfterExclusions(TEMP, new Set())).toEqual({
+        bytes: 3072,
+        files: 3,
+        exact: true,
+      });
+    });
+
+    /// No per-file size: the bytes stay as an upper bound, never an estimate
+    /// that could understate what an irreversible clean deletes.
+    it("drops the files exactly and keeps the bytes as an upper bound", () => {
+      expect(remainingAfterExclusions(TEMP, new Set([1]))).toEqual({
+        bytes: 3072,
+        files: 2,
+        exact: false,
+      });
+    });
+
+    it("is exactly empty once every listed file is hidden", () => {
+      expect(remainingAfterExclusions(TEMP, new Set([0, 1, 2]))).toEqual({
+        bytes: 0,
+        files: 0,
+        exact: true,
+      });
+    });
+
+    /// Were the path list ever capped, hiding every row on screen would not
+    /// mean the rule is empty: the figure stays an upper bound.
+    it("does not call a capped list empty", () => {
+      const capped = { ...TEMP, file_count: 10, total_bytes: 10240 };
+      expect(remainingAfterExclusions(capped, new Set([0, 1, 2]))).toEqual({
+        bytes: 10240,
+        files: 7,
+        exact: false,
+      });
+    });
+
+    it("sums several rules, exact only if all of them are", () => {
+      const edge: ScanResult = {
+        rule_id: "edge.cache",
+        file_count: 1,
+        total_bytes: 1024,
+        paths: ["d"],
+        skipped: 0,
+      };
+      expect(sumRemaining([TEMP, edge], new Map())).toEqual({ bytes: 4096, exact: true });
+      expect(
+        sumRemaining([TEMP, edge], new Map([["edge.cache", new Set([0])]])),
+      ).toEqual({ bytes: 3072, exact: true });
+      expect(
+        sumRemaining([TEMP, edge], new Map([["windows.temp", new Set([0])]])),
+      ).toEqual({ bytes: 4096, exact: false });
     });
   });
 });

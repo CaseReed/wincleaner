@@ -432,6 +432,23 @@ describe("SettingsPanel — updates", () => {
       expect(within(section).getByText(/12 sept\. 2026/)).toBeInTheDocument();
     });
 
+    /// The same locale source as every other date and number on screen: the
+    /// full `en-US` / `fr-FR`, not the bare language code.
+    it("formats the date with the interface's full locale", async () => {
+      const format = vi.spyOn(Intl, "DateTimeFormat");
+      try {
+        mockedExclusions.mockResolvedValue([EXCLUSION]);
+        render(<SettingsPanel />);
+
+        const section = await screen.findByTestId("exclusions");
+        expect(await within(section).findByText(/Sep 12, 2026/)).toBeInTheDocument();
+        expect(format).toHaveBeenCalledWith("en-US", { dateStyle: "medium" });
+        expect(format).not.toHaveBeenCalledWith("en", expect.anything());
+      } finally {
+        format.mockRestore();
+      }
+    });
+
     it("removes an exclusion and re-reads the store rather than assuming", async () => {
       mockedExclusions.mockResolvedValueOnce([EXCLUSION]).mockResolvedValueOnce([]);
       render(<SettingsPanel />);
