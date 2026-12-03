@@ -19,7 +19,7 @@
 //! rule, same concurrent `scan_rules_with`, same Recycle Bin cache. A figure
 //! printed here is the figure the window would show.
 
-use crate::commands::{catalogue, scan_rules_in, LastPaths, SandboxState};
+use crate::commands::{catalogue, scan_rules_in, SandboxState};
 use crate::exclusions;
 use crate::rules::{Risk, Rule};
 use crate::scan::ScanResult;
@@ -119,7 +119,14 @@ pub fn select_ids(rules: &[Rule], requested: Option<&[String]>) -> Result<Vec<St
     if !unknown.is_empty() {
         return Err(format!("unknown rule id: {}", unknown.join(", ")));
     }
-    Ok(requested.to_vec())
+    // Once each, in the order asked: the scan keeps a repeated id once, and
+    // the report pairs each id with its result by position.
+    let mut seen = std::collections::HashSet::new();
+    Ok(requested
+        .iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .cloned()
+        .collect())
 }
 
 /// One rule of the report. Deliberately the same fields the window shows, and
@@ -247,7 +254,7 @@ pub fn render_table(report: &AnalyzeReport) -> String {
 /// `YYYY-MM-DDTHH:MM:SSZ`. Same reasoning as `exclusions::today`, whose date
 /// arithmetic this reuses: a timestamp a human reads in a ticket, not a value
 /// anything computes against, so it does not pull in a date crate.
-fn generated_at() -> String {
+pub(crate) fn generated_at() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -289,15 +296,10 @@ fn analyze(json: bool, requested: Option<Vec<String>>) -> Result<i32, (i32, Stri
     let exclusions = exclusions::load(&store).map_err(|e| (EXIT_ERROR, e))?.len();
 
     if !json {
-        eprintln!("Analyzing {} rules…", ids.len());
+        to_stderr(&format!("Analyzing {} rules…\n", ids.len()));
     }
-    let results = scan_rules_in(
-        &SandboxState::default(),
-        &LastPaths::default(),
-        &ids,
-        &mut |_| {},
-    )
-    .map_err(|e| (EXIT_ERROR, e))?;
+    let results =
+        scan_rules_in(&SandboxState::default(), &ids, &mut |_| {}).map_err(|e| (EXIT_ERROR, e))?;
 
     // `scan_rules_with` assembles its `Vec` by index, so the results come back
     // in the order of the ids handed to it, which is the order of `picked`.
@@ -317,6 +319,19 @@ fn analyze(json: bool, requested: Option<Vec<String>>) -> Result<i32, (i32, Stri
     };
     write_out(&mut std::io::stdout().lock(), &text).map_err(|e| (EXIT_ERROR, e))?;
     Ok(EXIT_OK)
+}
+
+/// Writes a diagnostic without `eprint!`, which panics when standard error
+/// cannot be written (closed with `2>&-`, or a pipe whose reader is gone): in
+/// a release build that panic aborts, and the documented exit code is lost
+/// with it. A message nobody can receive is dropped; the exit code still says
+/// what happened.
+fn write_err(err: &mut impl std::io::Write, text: &str) {
+    let _ = err.write_all(text.as_bytes()).and_then(|()| err.flush());
+}
+
+fn to_stderr(text: &str) {
+    write_err(&mut std::io::stderr().lock(), text);
 }
 
 /// Writes the output without `print!`, which panics when the reader has gone
@@ -357,23 +372,23 @@ pub fn main(args: &[OsString]) -> i32 {
         Ok(Command::Help) => match write_out(&mut std::io::stdout().lock(), USAGE) {
             Ok(()) => EXIT_OK,
             Err(message) => {
-                eprintln!("wincleaner: {message}");
+                to_stderr(&format!("wincleaner: {message}\n"));
                 EXIT_ERROR
             }
         },
         Ok(Command::Analyze { json, rules }) => match analyze(json, rules) {
             Ok(code) => code,
             Err((code, message)) => {
-                eprintln!("wincleaner: {message}");
+                to_stderr(&format!("wincleaner: {message}\n"));
                 if code == EXIT_USAGE {
-                    eprint!("{USAGE}");
+                    to_stderr(USAGE);
                 }
                 code
             }
         },
         Err(message) => {
-            eprintln!("wincleaner: {message}");
-            eprint!("{USAGE}");
+            to_stderr(&format!("wincleaner: {message}\n"));
+            to_stderr(USAGE);
             EXIT_USAGE
         }
     }
@@ -408,6 +423,16 @@ mod tests {
         let mut buf = Vec::new();
         write_out(&mut buf, "report\n").unwrap();
         assert_eq!(buf, b"report\n");
+    }
+
+    /// A diagnostic that cannot be written is dropped, never a panic.
+    #[test]
+    fn an_unwritable_standard_error_is_ignored() {
+        write_err(&mut Failing(std::io::ErrorKind::BrokenPipe), "x");
+        write_err(&mut Failing(std::io::ErrorKind::InvalidInput), "x");
+        let mut buf = Vec::new();
+        write_err(&mut buf, "wincleaner: oops\n");
+        assert_eq!(buf, b"wincleaner: oops\n");
     }
 
     fn rule(id: &str) -> Rule {
@@ -533,6 +558,16 @@ mod tests {
         assert_eq!(
             select_ids(&catalogue, Some(&asked)).unwrap_err(),
             "unknown rule id: typo"
+        );
+    }
+
+    #[test]
+    fn a_rule_asked_twice_is_measured_once() {
+        let catalogue = [rule("temp"), rule("cache")];
+        let asked = ["cache", "temp", "cache"].map(str::to_string);
+        assert_eq!(
+            select_ids(&catalogue, Some(&asked)).unwrap(),
+            vec!["cache".to_string(), "temp".to_string()]
         );
     }
 

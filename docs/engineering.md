@@ -102,12 +102,14 @@ repository root.
   whatever outlived it. That second pass re-lists the browser by name and
   keeps the intersection with the pids found at the start
   (`commands::leftovers`): a pid alone proves nothing, Windows reuses them
-  during the three-second wait. `Machine::list` also keeps only the current
-  logon session (`ProcessIdToSessionId`), so the same account logged on twice
-  (console plus RDP) does not lose the other session's browser; a session that
-  cannot be read is skipped, the opposite of the owner check next to it,
-  because such a process is not provably ours. The machine is behind
-  `ProcessControl`, so no test ever terminates anything.
+  during the three-second wait. Both `Machine::list` and `running_browsers`
+  keep only this user's processes in the current logon session
+  (`commands::is_ours`, `ProcessIdToSessionId`), so the banner never counts
+  another user's browser and the same account logged on twice (console plus
+  RDP) does not lose the other session's browser; a session that cannot be
+  read is skipped, the opposite of the owner check next to it, because such a
+  process is not provably ours. The machine is behind `ProcessControl`, so no
+  test ever terminates anything.
 
 ## Rules and deletion guards
 
@@ -169,6 +171,15 @@ repository root.
   already in flight finishes before stopping. Trash batches stay bounded at
   500. Cancelled scans produce no usable preview. Cancelled cleanups return
   committed counts with `cancelled: true`, without claiming rollback.
+- While a Clean deletes (`commands::is_cleaning`), a close request is
+  refused with `prevent_close` and the window receives `close-blocked`; the
+  front end points at Cancel. Exiting would lose the report mid-run. Scans
+  and Space measurements close normally: they only read.
+- `space_scan` and `space_explore` take an optional `operationId` registered
+  the same way. A cancelled measurement returns `operation-cancelled` before
+  `LastSpace` moves to a new generation, so the rows on screen keep their
+  `scan_id` and stay revealable. Without an id the measurement cannot be
+  stopped.
 - `freed_bytes` means logical bytes permanently removed; `recycled_bytes`
   means logical bytes moved to the bin and still on disk. Neither is measured
   free-space gain. Progress counts a rule as done only when it finishes. JSON
@@ -184,6 +195,12 @@ repository root.
   could empty files the previous clean just moved into the bin. The Cleanup
   panel stays mounted across navigation so its pending state survives; a
   report stores the mode used by its clean rather than reading the picker.
+- The application's permit also holds `<config_dir>\operation.lock` open
+  without sharing (`SandboxState::with_user_lock`), so a copy in another
+  session, or another build sharing the config directory, gets
+  `operation-in-progress` too. A lock file that cannot be opened for any
+  other reason leaves the in-process permit alone in charge. The command
+  line keeps an in-process permit: it only analyses.
 - That permit also covers Space measurements, startup reads and writes, and
   exclusion additions/removals. Keep it until the operation finishes, including
   the sandbox check and LastSpace recording. Space stays mounted across
@@ -200,24 +217,38 @@ repository root.
 
 - `%TEMP%` may be an 8.3 short path: `system_env` resolves it to its long form
   via `GetLongPathNameW`.
+- The release binary has no console and aborts on panic. `run` installs a
+  panic hook that appends one line to `<config_dir>\crash.log` and shows it
+  in a message box; a window Tauri cannot create gets a message box too,
+  pointing at the WebView2 Runtime. The command line keeps the default hook.
 - The **Space screen is read-only**, and not merely by convention: there is no
   command behind it that deletes, moves or writes anything
   (`src-tauri/src/space.rs`, `space_commands.rs`). It
   measures the six known folders (`SHGetKnownFolderPath`, so an
   OneDrive-redirected folder is honoured), ranks what it finds and hands
-  Explorer a path to show. Its roots go through `scan.rs::confined_root` like
-  any walk root — one that resolves outside the profile, or is a reparse point,
-  is refused and reported by name in `skipped_roots` — and `space_reveal` takes
-  a generation and **index** into `space_commands::LastSpace`, never a path, exactly like
-  `add_exclusion`. It refuses while a sandbox is active: the folders it
-  measures are the user's real ones.
+  Explorer a path to show. Being read-only, its walk has its own reparse rule
+  rather than the deletion guards (`space.rs::footprint`, `space_root`): it
+  reads each reparse tag and refuses only name surrogates (junctions, symbolic
+  links, mount points), so OneDrive Files On-Demand folders, whose cloud tag
+  redirects nothing, are measured; an online-only file counts for its
+  allocated size, not its logical one. A root must still resolve under the
+  canonical profile, or it is refused and reported by name in
+  `skipped_roots`. `space_reveal` takes a generation and **index** into
+  `space_commands::LastSpace`, never a path, exactly like `add_exclusion`. It
+  refuses while a sandbox is active: the folders it measures are the user's
+  real ones.
 - Space exploration resolves only a root/folder index in the current generation,
   rechecks containment, then measures that folder's own top 100 files and top
   20 subfolders. It retains only the overview and current bounded ranking;
   navigation invalidates older handles. Explorer reveal rechecks the path on
-  disk, including junction ancestors, before launching.
+  disk before launching: the row's kind (`is_file`/`is_dir`, false for a link),
+  the same tag rule, and where it resolves.
 - Never a registry cleaner. Startup: we only write the `StartupApproved` blob
-  (bit 0 = disabled), never a deletion, RunOnce is read-only.
+  (bit 0 = disabled), never a deletion, RunOnce is read-only. An entry whose
+  approval value exists but cannot be read is left out of the list rather
+  than shown with a guessed state. `startup.rs::Location` carries every key
+  and the folder, so the tests list and toggle under
+  `HKCU\Software\wincleaner-test` and a `TempDir`.
 - Tests: never against the real profile, the real recycle bin or the real Run
   keys. `TempDir` and `HKCU\Software\wincleaner-test` only.
 - The safety harness (`src-tauri/tests/safety_harness.rs`) must pass; a new
@@ -253,18 +284,27 @@ repository root.
   open a socket.
 - A GitHub release answer is validated, not trusted verbatim
   (`update.rs::parse_release`): `tag_name` must re-parse as `semver::Version`
-  (a non-semver tag is `Malformed`, not silently accepted), and `html_url` is
-  kept only when it starts with
-  `https://github.com/CaseReed/wincleaner/` byte-for-byte — a homoglyph host
-  or a `javascript:` URL becomes `None` instead of reaching the Copy-link
-  button. The response body is capped at 256 KiB and `notes` truncated to
-  20,000 characters before they ever reach the front end.
+  (a non-semver tag is `Malformed`, not silently accepted) and stay within 64
+  bytes, and `html_url` is kept only when it is
+  `https://github.com/CaseReed/wincleaner/releases/tag/<tag>` byte-for-byte,
+  the tag made of `[A-Za-z0-9._+-]` and not dots alone — a homoglyph host, a
+  `javascript:` URL, `..`, `%`, `\`, `?` or `#` becomes `None` instead of
+  reaching the Copy-link button. `published_at` is kept only as a short ISO
+  8601 string. The response body is capped at 256 KiB and `notes` truncated
+  to 20,000 characters before they ever reach the front end; a body over the
+  cap, or not UTF-8, reads as `malformed`, not `offline`.
 - Network-free CSP: `default-src 'self'; connect-src 'self' ipc:
   http://ipc.localhost; style-src 'self'; style-src-attr 'unsafe-inline';
   object-src/base-uri/frame-ancestors/form-action 'none'`. A distinct `devCsp`
   covers Vite HMR. Capabilities limited to `core:event:default` +
   `core:window:allow-set-theme`. `src/lib/tauri-config.test.ts` fails if the
   policy is loosened.
+- The CSP does not cover top-level navigation. The `navigation-policy` plugin
+  (`lib.rs::navigation_policy`) refuses any navigation whose origin is not
+  `http://tauri.localhost`, plus `devUrl` only where Tauri loads it
+  (`tauri::is_dev()`). It is a plugin hook so the `tauri.conf.json` window is
+  covered too; `npm run test:native` has the page attempt a navigation and
+  fails if it goes through.
 - Fonts and icons are embedded (fontsource, lucide).
 - Heavy commands (`scan`, `clean`, startup) run `async` + `spawn_blocking`: a
   sync command blocks the window.

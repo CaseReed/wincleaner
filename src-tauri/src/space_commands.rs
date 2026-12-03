@@ -1,8 +1,11 @@
 //! IPC for read-only Space navigation. Only generation-bound row indices enter.
+use crate::cancellation::{Cancellation, Operation};
 use crate::commands::{blocking, operation_lock, sandbox_status_of, SandboxState};
 use crate::rules::{canonical_profile_with, system_env};
-use crate::scan::{confined_root, is_reparse_point, Containment};
-use crate::space::{launch_explorer, scan_space, scan_space_with, SpaceProgress, SpaceResult};
+use crate::scan::Containment;
+use crate::space::{
+    launch_explorer, scan_space, scan_space_cancellable, space_root, SpaceProgress, SpaceResult,
+};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -62,6 +65,9 @@ impl LastSpace {
             .ok_or_else(|| STALE_SPACE.to_string())
     }
 
+    // The command's own arguments plus the profile, progress and stop
+    // signal it is run with; a struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
     fn explore_with(
         &self,
         scan_id: u64,
@@ -70,6 +76,7 @@ impl LastSpace {
         index: usize,
         profile: &Path,
         progress: &mut (dyn FnMut(SpaceProgress) + Send),
+        cancellation: &Cancellation,
     ) -> Result<SpaceResult, String> {
         let (overview, target) = {
             let snapshot = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -111,12 +118,16 @@ impl LastSpace {
             )
         };
         let mut result = if let Some(target) = target {
-            if !std::fs::symlink_metadata(&target.1)
-                .is_ok_and(|md| md.is_dir() && !is_reparse_point(&md))
-            {
+            // `is_dir` is false for a junction or a directory symbolic link;
+            // the walk's own `space_root` then rechecks the tag and the
+            // profile, so a cloud folder can be explored and a redirection
+            // cannot.
+            if !std::fs::symlink_metadata(&target.1).is_ok_and(|md| md.is_dir()) {
                 return Err("This folder can no longer be measured: measure again".to_string());
             }
-            let mut local = scan_space_with(&[target], profile, progress);
+            // A cancelled walk returns before the generation moves: the
+            // previous measurement stays the one the rows refer to.
+            let mut local = scan_space_cancellable(&[target], profile, progress, cancellation)?;
             let scope = local.roots.pop().ok_or_else(|| {
                 "This folder can no longer be measured: measure again".to_string()
             })?;
@@ -164,15 +175,35 @@ pub fn space_scan_in(
     state: &SandboxState,
     last: &LastSpace,
     progress: &mut (dyn FnMut(SpaceProgress) + Send),
+    cancellation: &Cancellation,
 ) -> Result<SpaceResult, String> {
     let _operation = operation_lock(state)?;
     check_profile(state)?;
-    let result = scan_space(progress).map_err(|e| e.to_string())?;
+    let result = scan_space(progress, cancellation)?;
     Ok(last.record_overview(result, state.revision()))
 }
 
+/// Registers `operation_id` with `cancel_operation`, like `scan` and `clean`.
+/// Optional: a caller that sends none gets a measurement nobody can stop.
+fn register(
+    state: &SandboxState,
+    operation_id: Option<String>,
+) -> Result<(Option<Operation>, Cancellation), String> {
+    let operation = operation_id
+        .map(|id| state.cancellations.start(id))
+        .transpose()?;
+    let cancellation = operation
+        .as_ref()
+        .map(|operation| operation.cancellation.clone())
+        .unwrap_or_default();
+    Ok((operation, cancellation))
+}
+
 /// Recheck the on-disk path before Explorer receives it: a known row may have
-/// become a junction after its measurement. The launcher stays injected in tests.
+/// become a junction, or a folder a file Explorer would open, after its
+/// measurement. `is_file`/`is_dir` are false for a symbolic link or a junction;
+/// `space_root` applies the walk's own tag rule, so a OneDrive placeholder can
+/// be revealed. The launcher stays injected in tests.
 fn reveal_with(
     path: &Path,
     kind: RevealKind,
@@ -186,9 +217,8 @@ fn reveal_with(
         RevealKind::Folder => md.is_dir(),
     };
     if !expected_kind
-        || is_reparse_point(&md)
         || !matches!(
-            confined_root(&path.to_string_lossy(), profile),
+            space_root(&path.to_string_lossy(), profile),
             Containment::Walkable
         )
     {
@@ -202,13 +232,21 @@ pub async fn space_scan(
     app: tauri::AppHandle,
     state: tauri::State<'_, SandboxState>,
     last: tauri::State<'_, LastSpace>,
+    operation_id: Option<String>,
 ) -> Result<SpaceResult, String> {
     let state = state.inner().clone();
     let last = last.inner().clone();
+    let (operation, cancellation) = register(&state, operation_id)?;
     blocking(move || {
-        space_scan_in(&state, &last, &mut |step| {
-            let _ = app.emit("space-progress", step);
-        })
+        let _operation = operation;
+        space_scan_in(
+            &state,
+            &last,
+            &mut |step| {
+                let _ = app.emit("space-progress", step);
+            },
+            &cancellation,
+        )
     })
     .await
 }
@@ -221,10 +259,13 @@ pub async fn space_explore(
     scan_id: u64,
     kind: ExploreKind,
     index: usize,
+    operation_id: Option<String>,
 ) -> Result<SpaceResult, String> {
     let state = state.inner().clone();
     let last = last.inner().clone();
+    let (operation, cancellation) = register(&state, operation_id)?;
     blocking(move || {
+        let _registration = operation;
         let _operation = operation_lock(&state)?;
         check_profile(&state)?;
         let profile = canonical_profile_with(&system_env).map_err(|e| e.to_string())?;
@@ -237,6 +278,7 @@ pub async fn space_explore(
             &mut |step| {
                 let _ = app.emit("space-progress", step);
             },
+            &cancellation,
         )
     })
     .await
@@ -266,6 +308,7 @@ pub async fn space_reveal(
 mod tests {
     use super::*;
     use crate::commands::{enter_sandbox, leave_sandbox, OPERATION_IN_PROGRESS};
+    use crate::space::scan_space_with;
     use std::fs;
     use tempfile::TempDir;
 
@@ -313,6 +356,7 @@ mod tests {
                 0,
                 &profile,
                 &mut |_| {},
+                &Cancellation::default(),
             )
             .unwrap();
         assert_eq!(local.files.len(), 1);
@@ -327,6 +371,7 @@ mod tests {
                 0,
                 &profile,
                 &mut |_| {},
+                &Cancellation::default(),
             )
             .unwrap();
         assert!(nested.scope.as_ref().unwrap().path.ends_with("small"));
@@ -339,6 +384,7 @@ mod tests {
                 0,
                 &profile,
                 &mut |_| {},
+                &Cancellation::default(),
             )
             .unwrap();
         assert!(restored.scope.is_none());
@@ -361,7 +407,8 @@ mod tests {
                 ExploreKind::Root,
                 999,
                 &profile,
-                &mut |_| {}
+                &mut |_| {},
+                &Cancellation::default(),
             )
             .is_err());
         let second = last
@@ -372,6 +419,7 @@ mod tests {
                 0,
                 &profile,
                 &mut |_| {},
+                &Cancellation::default(),
             )
             .unwrap();
         assert_eq!(
@@ -391,7 +439,8 @@ mod tests {
                 ExploreKind::Root,
                 0,
                 &profile,
-                &mut |_| {}
+                &mut |_| {},
+                &Cancellation::default(),
             )
             .is_err());
         assert!(last
@@ -429,6 +478,7 @@ mod tests {
                 0,
                 &profile,
                 &mut |_| {},
+                &Cancellation::default(),
             )
             .unwrap();
         let original = PathBuf::from(&roots[0].1).join("small");
@@ -441,7 +491,8 @@ mod tests {
                 ExploreKind::Folder,
                 0,
                 &profile,
-                &mut |_| {}
+                &mut |_| {},
+                &Cancellation::default(),
             )
             .is_err());
         assert!(
@@ -485,12 +536,30 @@ mod tests {
         assert_eq!(seen[1], (PathBuf::from(&roots[0].1), false));
     }
 
+    /// A Folder row that has since become a file is not handed to Explorer,
+    /// which would open it rather than show it; the reverse is refused too.
+    #[test]
+    fn a_row_whose_kind_changed_on_disk_is_never_revealed() {
+        let (dir, profile, _roots) = fixture();
+        let folder = dir.path().join("Downloads").join("small");
+        let file = folder.join("deep").join("local.bin");
+        let never = |_: &Path, _| -> Result<(), String> { panic!("must never launch") };
+        assert!(reveal_with(&file, RevealKind::Folder, &profile, &never).is_err());
+        assert!(reveal_with(&folder, RevealKind::File, &profile, &never).is_err());
+    }
+
     #[test]
     fn space_refuses_to_measure_while_a_sandbox_is_active() {
         let state = SandboxState::default();
         enter_sandbox(&state).unwrap();
         assert_eq!(
-            space_scan_in(&state, &LastSpace::default(), &mut |_| {}).unwrap_err(),
+            space_scan_in(
+                &state,
+                &LastSpace::default(),
+                &mut |_| {},
+                &Cancellation::default()
+            )
+            .unwrap_err(),
             SPACE_IN_SANDBOX
         );
         assert_eq!(check_profile(&state).unwrap_err(), SPACE_IN_SANDBOX);
@@ -502,8 +571,69 @@ mod tests {
         let state = SandboxState::default();
         let _operation = operation_lock(&state).unwrap();
         assert_eq!(
-            space_scan_in(&state, &LastSpace::default(), &mut |_| {}).unwrap_err(),
+            space_scan_in(
+                &state,
+                &LastSpace::default(),
+                &mut |_| {},
+                &Cancellation::default()
+            )
+            .unwrap_err(),
             OPERATION_IN_PROGRESS
         );
+    }
+
+    /// Leaving a folder mid-measurement cancels it; the rows on screen still
+    /// belong to the last complete measurement and stay usable.
+    #[test]
+    fn a_cancelled_exploration_keeps_the_previous_measurement() {
+        let (_dir, profile, roots) = fixture();
+        let last = LastSpace::default();
+        let overview = last.record_overview(scan_space_with(&roots, &profile, &mut |_| {}), 0);
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        assert_eq!(
+            last.explore_with(
+                overview.scan_id,
+                0,
+                ExploreKind::Root,
+                0,
+                &profile,
+                &mut |_| {},
+                &cancelled,
+            )
+            .unwrap_err(),
+            crate::cancellation::CANCELLED
+        );
+        assert!(last
+            .path_at(overview.scan_id, 0, RevealKind::Folder, 0)
+            .is_ok());
+        let local = last
+            .explore_with(
+                overview.scan_id,
+                0,
+                ExploreKind::Root,
+                0,
+                &profile,
+                &mut |_| {},
+                &Cancellation::default(),
+            )
+            .unwrap();
+        assert_eq!(local.scan_id, overview.scan_id + 1);
+    }
+
+    #[test]
+    fn an_operation_id_registers_the_measurement_for_cancel_operation() {
+        let state = SandboxState::default();
+        let (operation, cancellation) = register(&state, Some("space-1".into())).unwrap();
+        assert!(operation.is_some());
+        assert!(state.cancellations.cancel("space-1"));
+        assert!(cancellation.is_cancelled());
+        assert_eq!(
+            register(&state, Some("space-2".into())).err().unwrap(),
+            OPERATION_IN_PROGRESS
+        );
+        drop(operation);
+        let (none, uncancelled) = register(&state, None).unwrap();
+        assert!(none.is_none() && !uncancelled.is_cancelled());
     }
 }

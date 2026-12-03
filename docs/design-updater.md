@@ -51,8 +51,14 @@ an opt-out default is not.
 **The CSP does not need to change.** `tauri-plugin-updater` builds a `reqwest`
 client in Rust (`ClientBuilder::new().user_agent(UPDATER_USER_AGENT)`,
 `updater.rs`); the webview never issues the request, so `connect-src 'self'
-ipc: http://ipc.localhost` stays exactly as it is. A defensible property: a
-compromised front end still cannot reach the network.
+ipc: http://ipc.localhost` stays exactly as it is. The CSP alone does not
+make the front end network-free: it governs what a page fetches, not where
+the window navigates, so a compromised script could still carry data away in
+a top-level navigation. The `navigation-policy` plugin (`lib.rs`) closes that
+path by refusing every navigation outside the app's own origin. What remains
+defensible: a compromised front end can neither fetch from nor navigate to
+another host. Browser-level side channels (DNS prefetch, for instance) are
+not claimed either way.
 
 ## 2. Architecture
 
@@ -348,7 +354,8 @@ What shipped instead:
   other command, rejecting with a stable code (`offline`, `not-available`,
   `rate-limited`, `malformed`) that the front end turns into a sentence.
 - **No new capability and no CSP change.** The HTTP happens in Rust; a
-  compromised front end still cannot reach the network, and
+  compromised front end can neither fetch from another host (CSP) nor
+  navigate to one (`navigation-policy`), and
   `src/lib/tauri-config.test.ts` is untouched and still green.
 - Front end: `src/lib/updates.ts` (plain-text flattening of the notes, the
   once-per-version rule, the `localStorage` accessors) and the Updates section

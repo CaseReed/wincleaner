@@ -26,9 +26,83 @@ pub fn startup_error_message(err: &rules::RuleError) -> String {
     )
 }
 
-/// Shows the startup failure message. In release the binary has no console:
-/// without a dialog box, the application would close silently.
-fn show_startup_error(message: &str) {
+/// Text shown when Tauri cannot open the window at all, most often because
+/// the WebView2 Runtime is missing or damaged.
+pub fn launch_error_message(err: &str) -> String {
+    format!(
+        "WinCleaner cannot start.\n\n\
+         The window could not be created:\n{err}\n\n\
+         Installing or repairing the Microsoft Edge WebView2 Runtime usually \
+         fixes this. No file has been touched."
+    )
+}
+
+/// Name of the file under the config directory that keeps one line per crash.
+pub const CRASH_LOG: &str = "crash.log";
+
+/// A panic's message and place, on one line. The payload is a `&str` or a
+/// `String` for every `panic!` with a message; anything else says so.
+fn panic_text(payload: &(dyn std::any::Any + Send), location: Option<(&str, u32)>) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("panic without a message");
+    let place = location
+        .map(|(file, line)| format!(" ({file}:{line})"))
+        .unwrap_or_default();
+    format!("{message}{place}").replace(['\r', '\n'], " ")
+}
+
+/// Appends `line` to `<dir>\crash.log`, creating both if needed.
+fn append_crash_line(dir: &std::path::Path, line: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(CRASH_LOG);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    writeln!(file, "{line}")?;
+    Ok(path)
+}
+
+/// What the crash dialog says: the panic, and where its line was written.
+fn crash_message(text: &str, log: Option<&std::path::Path>) -> String {
+    let logged = match log {
+        Some(path) => format!("This line was added to {}:", path.display()),
+        None => "It could not be written to the crash log:".to_string(),
+    };
+    format!("WinCleaner hit an internal error and has to close.\n\n{logged}\n{text}")
+}
+
+/// Release builds abort on panic and have no console: without this hook, a
+/// panic anywhere closes the window with no trace. It writes one line to the
+/// crash log and shows it. It must not panic itself, so nothing here unwraps.
+/// Installed by `run` only: the command line keeps the default hook, which
+/// prints to its console.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let text = panic_text(
+            info.payload(),
+            info.location().map(|place| (place.file(), place.line())),
+        );
+        let line = format!(
+            "{} WinCleaner {}: {text}",
+            cli::generated_at(),
+            env!("CARGO_PKG_VERSION")
+        );
+        let log = paths::config_dir()
+            .ok()
+            .and_then(|dir| append_crash_line(&dir, &line).ok());
+        show_error(&crash_message(&line, log.as_deref()));
+    }));
+}
+
+/// Shows a fatal error. In release the binary has no console: without a
+/// dialog box, the application would close silently.
+fn show_error(message: &str) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
@@ -45,6 +119,37 @@ fn show_startup_error(message: &str) {
             MB_OK | MB_ICONERROR,
         );
     }
+}
+
+/// Whether the webview may navigate to `url`: the bundled front end, served on
+/// Windows from `http://tauri.localhost`, and `dev_url` when Tauri itself loads
+/// the dev server. The CSP governs what a page fetches, not where the window
+/// goes: without this check, a compromised front end could carry data away in
+/// a top-level navigation, or swap the window for a remote page dressed as
+/// WinCleaner. `about:`, `data:`, `file:` and every other origin are refused.
+pub fn navigation_allowed(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+    let app =
+        url.scheme() == "http" && url.host_str() == Some("tauri.localhost") && url.port().is_none();
+    app || dev_url.is_some_and(|dev| dev.origin() == url.origin())
+}
+
+/// `navigation_allowed` on every navigation of every webview. A plugin hook
+/// rather than a per-window handler: it also covers the window created from
+/// `tauri.conf.json`, which no builder of ours ever sees. `devUrl` counts only
+/// where Tauri loads it (`tauri::is_dev`, the build without the
+/// `custom-protocol` feature); a bundled release never trusts localhost.
+pub fn navigation_policy<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("navigation-policy")
+        .on_navigation(|webview, url| {
+            use tauri::Manager;
+            let dev_url = if tauri::is_dev() {
+                webview.config().build.dev_url.as_ref()
+            } else {
+                None
+            };
+            navigation_allowed(url, dev_url)
+        })
+        .build()
 }
 
 /// How long the window close waits for the sandbox to be removed. Long enough
@@ -96,13 +201,37 @@ fn leave_on_close(window: &tauri::Window) {
     }
 }
 
+/// Event the window receives when its close was refused because a Clean is
+/// deleting. The front end says why and points at Cancel.
+pub const CLOSE_BLOCKED_EVENT: &str = "close-blocked";
+
+/// Keeps the window open while a Clean runs, and tells the front end why.
+/// Closing it would end the process between two files: nothing unsafe, since
+/// each file is either gone or intact, but the report of what was already
+/// removed would vanish, and a trash batch would stop half done. The Clean
+/// screen offers Cancel, which ends the run at the next file; the close then
+/// goes through. Hiding the window and exiting once the Clean ends was the
+/// alternative, rejected: a cleaner that keeps deleting after it seems closed
+/// is the impression this one cannot give.
+fn refuse_close_while_cleaning(window: &tauri::Window) -> bool {
+    use tauri::{Emitter, Manager};
+
+    if !commands::is_cleaning(&window.state::<commands::SandboxState>()) {
+        return false;
+    }
+    let _ = window.emit(CLOSE_BLOCKED_EVENT, ());
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_hook();
+
     // Blocking load: an invalid rules.toml forbids startup.
     if let Err(err) = rules::embedded_rules() {
         let message = startup_error_message(&err);
         eprintln!("{message}");
-        show_startup_error(&message);
+        show_error(&message);
         std::process::exit(1);
     }
 
@@ -129,12 +258,13 @@ pub fn run() {
         }
     });
 
-    tauri::Builder::default()
-        // First, as the plugin requires. A second launch focuses this window
-        // instead of opening another: the operation permit that refuses a
-        // Clean during a Clean, and the lock around every exclusions update,
-        // only exist inside one process. The command line is answered before
-        // this builder and is not affected.
+    let launched = tauri::Builder::default()
+        // First, as the plugin requires. A second launch in this session
+        // focuses this window instead of opening another. A copy started from
+        // another session, or another build, is not stopped here: the
+        // operation permit's lock file (`SandboxState::with_user_lock`) is
+        // what refuses its Clean during this one's. The command line is
+        // answered before this builder and is not affected.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             use tauri::Manager;
             if let Some(window) = app.get_webview_window("main") {
@@ -143,22 +273,30 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
+        .plugin(navigation_policy())
         // Empty until the user asks for a sandbox in Settings: the engine runs
-        // against the real profile, as it always has.
-        .manage(commands::SandboxState::default())
+        // against the real profile, as it always has. Without a config
+        // directory (no %APPDATA%) the permit stays in-process.
+        .manage(match paths::config_dir() {
+            Ok(dir) => commands::SandboxState::with_user_lock(&dir),
+            Err(_) => commands::SandboxState::default(),
+        })
         // Paths of the last analysis, per rule: what lets `add_exclusion` take
         // an index instead of a path.
         .manage(commands::LastPaths::default())
         // Paths of the last Space measurement, ranked: what lets
         // `space_reveal` take a row index instead of a path.
         .manage(commands::LastSpace::default())
-        .on_window_event(|window, event| {
-            if matches!(
-                event,
-                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-            ) {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if refuse_close_while_cleaning(window) {
+                    api.prevent_close();
+                    return;
+                }
                 leave_on_close(window);
             }
+            tauri::WindowEvent::Destroyed => leave_on_close(window),
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_mode,
@@ -187,8 +325,11 @@ pub fn run() {
             space_commands::space_reveal,
             space_commands::space_explore,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while launching WinCleaner");
+        .run(tauri::generate_context!());
+    if let Err(err) = launched {
+        show_error(&launch_error_message(&err.to_string()));
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -202,5 +343,77 @@ mod tests {
         assert!(msg.starts_with("WinCleaner cannot start"));
         assert!(msg.contains("rules.toml"));
         assert!(msg.contains("%WINDIR%"));
+    }
+
+    #[test]
+    fn a_launch_failure_names_the_error_and_the_usual_cause() {
+        let msg = launch_error_message("WebView2 not found");
+        assert!(msg.starts_with("WinCleaner cannot start"));
+        assert!(msg.contains("WebView2 not found"));
+        assert!(msg.contains("WebView2 Runtime"));
+    }
+
+    #[test]
+    fn a_panic_becomes_one_line_with_its_place() {
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("index 3\nout of range"));
+        assert_eq!(
+            panic_text(owned.as_ref(), Some((r"src\scan.rs", 42))),
+            r"index 3 out of range (src\scan.rs:42)"
+        );
+        let literal: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(panic_text(literal.as_ref(), None), "boom");
+        let other: Box<dyn std::any::Any + Send> = Box::new(7u32);
+        assert_eq!(panic_text(other.as_ref(), None), "panic without a message");
+    }
+
+    #[test]
+    fn each_crash_appends_one_line_to_the_log() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = dir.path().join("WinCleaner");
+        let path = append_crash_line(&config, "first").unwrap();
+        append_crash_line(&config, "second").unwrap();
+        assert_eq!(path, config.join(CRASH_LOG));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        assert!(crash_message("first", Some(&path)).contains(&path.display().to_string()));
+        assert!(crash_message("first", None).contains("could not be written"));
+    }
+
+    #[test]
+    fn the_webview_navigates_only_to_the_app_and_the_dev_server() {
+        let url = |s: &str| tauri::Url::parse(s).unwrap();
+        for allowed in [
+            "http://tauri.localhost/",
+            "http://tauri.localhost/index.html#/space",
+            "http://tauri.localhost:80/assets/x.js",
+        ] {
+            assert!(navigation_allowed(&url(allowed), None), "{allowed}");
+        }
+        for refused in [
+            "https://tauri.localhost/",
+            "http://tauri.localhost:8080/",
+            "http://evil.tauri.localhost/",
+            "http://tauri.localhost.example.com/",
+            "https://example.com/?data=leak",
+            "http://localhost:1420/",
+            "about:blank",
+            "data:text/html,<p>x</p>",
+            "file:///C:/Windows/win.ini",
+            "tauri://localhost/",
+        ] {
+            assert!(!navigation_allowed(&url(refused), None), "{refused}");
+        }
+        let dev = url("http://localhost:1420");
+        assert!(navigation_allowed(
+            &url("http://localhost:1420/"),
+            Some(&dev)
+        ));
+        assert!(!navigation_allowed(
+            &url("http://localhost:1421/"),
+            Some(&dev)
+        ));
+        assert!(!navigation_allowed(
+            &url("https://localhost:1420/"),
+            Some(&dev)
+        ));
     }
 }
