@@ -20,7 +20,7 @@
 //!    the failure mode of a silently ignored exclusion is deleting the very
 //!    file the user asked to keep.
 
-use crate::rules::{Rule, ALLOWED_VARS, EnvLookup};
+use crate::rules::{EnvLookup, Rule, ALLOWED_VARS};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -286,17 +286,24 @@ mod tests {
 
     #[test]
     fn a_file_becomes_a_variable_pattern_not_an_absolute_path() {
-        let got = pattern_for(r"C:\Users\jo\AppData\Local\Temp\a\b.log", Scope::File, &env)
-            .unwrap();
+        let got =
+            pattern_for(r"C:\Users\jo\AppData\Local\Temp\a\b.log", Scope::File, &env).unwrap();
         assert_eq!(got, r"%LOCALAPPDATA%\Temp\a\b.log");
-        assert!(!got.contains("C:\\"), "no absolute path may be stored: {got}");
+        assert!(
+            !got.contains("C:\\"),
+            "no absolute path may be stored: {got}"
+        );
         assert!(!got.contains("jo"), "no account name may be stored: {got}");
     }
 
     #[test]
     fn a_folder_becomes_a_recursive_pattern_on_the_parent() {
-        let got = pattern_for(r"C:\Users\jo\AppData\Local\Temp\a\b.log", Scope::Folder, &env)
-            .unwrap();
+        let got = pattern_for(
+            r"C:\Users\jo\AppData\Local\Temp\a\b.log",
+            Scope::Folder,
+            &env,
+        )
+        .unwrap();
         assert_eq!(got, r"%LOCALAPPDATA%\Temp\a\**");
     }
 
@@ -328,8 +335,12 @@ mod tests {
             "TEMP" => Some(r"C:\Users\jo\AppData\Local\Temp\2".to_string()),
             other => env(other),
         };
-        let got = pattern_for(r"C:\Users\jo\AppData\Local\Temp\2\keep.dat", Scope::File, &rdp)
-            .unwrap();
+        let got = pattern_for(
+            r"C:\Users\jo\AppData\Local\Temp\2\keep.dat",
+            Scope::File,
+            &rdp,
+        )
+        .unwrap();
         assert_eq!(got, r"%LOCALAPPDATA%\Temp\2\keep.dat");
 
         // The same pattern resolves to the same file from the console session.
@@ -337,7 +348,9 @@ mod tests {
         assert!(
             crate::scan::build_set(&[resolved])
                 .unwrap()
-                .is_match(crate::scan::to_slash(r"C:\Users\jo\AppData\Local\Temp\2\keep.dat")),
+                .is_match(crate::scan::to_slash(
+                    r"C:\Users\jo\AppData\Local\Temp\2\keep.dat"
+                )),
             "{got}"
         );
 
@@ -355,8 +368,12 @@ mod tests {
     /// in `rules::expand_env_with`.
     #[test]
     fn glob_metacharacters_in_the_relative_part_are_escaped() {
-        let got = pattern_for(r"C:\Users\jo\AppData\Local\Temp\report[1]*.txt", Scope::File, &env)
-            .unwrap();
+        let got = pattern_for(
+            r"C:\Users\jo\AppData\Local\Temp\report[1]*.txt",
+            Scope::File,
+            &env,
+        )
+        .unwrap();
         assert_eq!(got, r"%LOCALAPPDATA%\Temp\report[[]1[]][*].txt");
 
         // And it survives the trip back through the rule pipeline as a literal.
@@ -455,7 +472,9 @@ mod tests {
         }];
         save(&path, &list).unwrap();
         assert_eq!(load(&path).unwrap(), list);
-        assert!(crate::paths::tests::no_temporary_left(&dir.path().join("sub")));
+        assert!(crate::paths::tests::no_temporary_left(
+            &dir.path().join("sub")
+        ));
     }
 
     #[test]

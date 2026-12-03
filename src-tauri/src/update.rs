@@ -352,7 +352,10 @@ mod tests {
             release.html_url.as_deref(),
             Some("https://github.com/CaseReed/wincleaner/releases/tag/v0.3.0")
         );
-        assert_eq!(release.published_at.as_deref(), Some("2026-09-10T12:00:00Z"));
+        assert_eq!(
+            release.published_at.as_deref(),
+            Some("2026-09-10T12:00:00Z")
+        );
     }
 
     #[test]
@@ -467,7 +470,10 @@ mod tests {
     #[test]
     fn a_404_reads_as_no_public_release() {
         assert_eq!(
-            fetch_latest_release(answer(404, "{\"message\":\"Not Found\"}"), LATEST_RELEASE_URL),
+            fetch_latest_release(
+                answer(404, "{\"message\":\"Not Found\"}"),
+                LATEST_RELEASE_URL
+            ),
             Err(UpdateError::NotAvailable("No public release found".into()))
         );
     }
@@ -486,7 +492,10 @@ mod tests {
     #[test]
     fn a_403_that_is_not_about_the_quota_reads_as_offline() {
         assert_eq!(
-            fetch_latest_release(answer(403, "{\"message\":\"Forbidden\"}"), LATEST_RELEASE_URL),
+            fetch_latest_release(
+                answer(403, "{\"message\":\"Forbidden\"}"),
+                LATEST_RELEASE_URL
+            ),
             Err(UpdateError::Offline)
         );
     }

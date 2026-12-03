@@ -342,9 +342,9 @@ fn write_out(out: &mut impl std::io::Write, text: &str) -> Result<(), String> {
 fn to_utf8(args: &[OsString]) -> Result<Vec<String>, String> {
     args.iter()
         .map(|arg| {
-            arg.clone().into_string().map_err(|bad| {
-                format!("argument is not valid text: \"{}\"", bad.to_string_lossy())
-            })
+            arg.clone()
+                .into_string()
+                .map_err(|bad| format!("argument is not valid text: \"{}\"", bad.to_string_lossy()))
         })
         .collect()
 }
@@ -397,7 +397,10 @@ mod tests {
 
     #[test]
     fn a_reader_that_went_away_is_not_an_error_but_a_failed_write_is() {
-        assert_eq!(write_out(&mut Failing(std::io::ErrorKind::BrokenPipe), "x"), Ok(()));
+        assert_eq!(
+            write_out(&mut Failing(std::io::ErrorKind::BrokenPipe), "x"),
+            Ok(())
+        );
         let err = write_out(&mut Failing(std::io::ErrorKind::PermissionDenied), "x").unwrap_err();
         assert!(err.contains("cannot be written"), "{err}");
 

@@ -183,11 +183,7 @@ pub fn catalogue() -> Result<&'static Catalogue, String> {
 /// id turns "clean everything selected" into thousands of scans of thousands of
 /// rules. The index is built once per call and dropped with it.
 fn pick_rules(catalogue: &Catalogue, rule_ids: &[String]) -> Result<Vec<Rule>, String> {
-    let by_id: HashMap<&str, &Rule> = catalogue
-        .rules
-        .iter()
-        .map(|r| (r.id.as_str(), r))
-        .collect();
+    let by_id: HashMap<&str, &Rule> = catalogue.rules.iter().map(|r| (r.id.as_str(), r)).collect();
     rule_ids
         .iter()
         .map(|id| {
@@ -227,7 +223,10 @@ pub fn rule_summaries() -> Result<Vec<RuleSummary>, String> {
 /// browsers we track, counting their processes and asking `has_window`
 /// (injected so this needs no real desktop) whether any of a browser's pids
 /// still owns a visible top-level window.
-pub fn summarise(processes: &[(String, u32)], has_window: &dyn Fn(u32) -> bool) -> Vec<RunningBrowser> {
+pub fn summarise(
+    processes: &[(String, u32)],
+    has_window: &dyn Fn(u32) -> bool,
+) -> Vec<RunningBrowser> {
     let mut order: Vec<String> = Vec::new();
     let mut pids: HashMap<String, Vec<u32>> = HashMap::new();
     for (name, pid) in processes {
@@ -492,17 +491,13 @@ pub fn app_mode() -> bool {
 /// the startup warm-up has not finished yet, and that must not happen on the
 /// thread pumping the window events.
 #[tauri::command]
-pub async fn list_rules(
-    state: tauri::State<'_, SandboxState>,
-) -> Result<Vec<RuleSummary>, String> {
+pub async fn list_rules(state: tauri::State<'_, SandboxState>) -> Result<Vec<RuleSummary>, String> {
     let state = state.inner().clone();
     blocking(move || rule_summaries_in(&state)).await
 }
 
 #[tauri::command]
-pub async fn rules_summary(
-    state: tauri::State<'_, SandboxState>,
-) -> Result<RulesSummary, String> {
+pub async fn rules_summary(state: tauri::State<'_, SandboxState>) -> Result<RulesSummary, String> {
     let state = state.inner().clone();
     blocking(move || rules_summary_in(&state)).await
 }
@@ -741,7 +736,9 @@ pub fn clean_rules_with(
                 bytes += partial.freed_bytes;
                 report.merge(partial);
             }
-            Err(reason) => report.skipped.push(SkippedItem::new(rule.id.clone(), reason)),
+            Err(reason) => report
+                .skipped
+                .push(SkippedItem::new(rule.id.clone(), reason)),
         }
         progress(step(files, bytes));
     }
@@ -878,7 +875,6 @@ pub async fn set_startup_enabled(
     })
     .await
 }
-
 
 // ---------------------------------------------------------------------------
 // Sandbox mode.
@@ -1076,10 +1072,7 @@ pub fn sandbox_status_of(state: &SandboxState) -> Option<SandboxSummary> {
 /// `rule_ids` are the rules the user just cleaned: the junk counts are scoped
 /// to them, so a partial selection reads correctly instead of red. The
 /// sentinels and the junction baits are checked whatever the selection.
-pub fn verify_sandbox(
-    state: &SandboxState,
-    rule_ids: &[String],
-) -> Result<SandboxVerdict, String> {
+pub fn verify_sandbox(state: &SandboxState, rule_ids: &[String]) -> Result<SandboxVerdict, String> {
     let guard = lock(state);
     let active = guard.as_ref().ok_or("No sandbox is active.")?;
     Ok(verify(&active.manifest, rule_ids))
@@ -1310,7 +1303,8 @@ fn scan_rules_resolved(
             return scan_rules_with(
                 &rules,
                 |r| {
-                    scan_rule_with_api(r, &lookup, &sandbox_recycle_query).map_err(|e| e.to_string())
+                    scan_rule_with_api(r, &lookup, &sandbox_recycle_query)
+                        .map_err(|e| e.to_string())
                 },
                 progress,
             );
@@ -1320,7 +1314,10 @@ fn scan_rules_resolved(
     // analysis. Carrying on would silently scan — and then offer to delete —
     // the very files the user asked to keep.
     let mut rules = find_rules(rule_ids)?;
-    exclusions::apply(&mut rules, &exclusions::load(&exclusions::store_path(None)?)?);
+    exclusions::apply(
+        &mut rules,
+        &exclusions::load(&exclusions::store_path(None)?)?,
+    );
     // One cache per Analyze, so the fingerprint is taken once for the whole
     // run. Only the Recycle Bin rule ever reaches it, and only it can come
     // back marked `cached`.
@@ -1384,7 +1381,10 @@ pub fn clean_rules_in(
     // trusting the paths the front end is holding, so an exclusion added after
     // the last Analyze is honoured by the deletion that follows it.
     let mut rules = find_rules(rule_ids)?;
-    exclusions::apply(&mut rules, &exclusions::load(&exclusions::store_path(None)?)?);
+    exclusions::apply(
+        &mut rules,
+        &exclusions::load(&exclusions::store_path(None)?)?,
+    );
     Ok(clean_rules_with(
         rules,
         mode,
@@ -1566,9 +1566,7 @@ pub async fn sandbox_verify(
 }
 
 #[tauri::command]
-pub async fn sandbox_orphans(
-    state: tauri::State<'_, SandboxState>,
-) -> Result<Vec<Orphan>, String> {
+pub async fn sandbox_orphans(state: tauri::State<'_, SandboxState>) -> Result<Vec<Orphan>, String> {
     let state = state.inner().clone();
     // Measuring the trees is disk work: off the window thread like every other
     // sandbox command.
@@ -1839,7 +1837,9 @@ mod tests {
         // The way Firefox actually spells it on the line.
         assert!(marks_child_process("-contentproc-tab"));
         assert!(!marks_child_process("--new-window"));
-        assert!(!marks_child_process(r"C:\Program Files\Mozilla Firefox\firefox.exe"));
+        assert!(!marks_child_process(
+            r"C:\Program Files\Mozilla Firefox\firefox.exe"
+        ));
     }
 
     /// No pid ever owns a window: the default stand-in for `has_window` in
@@ -1870,10 +1870,11 @@ mod tests {
 
     #[test]
     fn duplicate_processes_are_counted_not_deduplicated() {
-        let names: Vec<(String, u32)> = [("firefox.exe", 1), ("firefox.exe", 2), ("firefox.exe", 3)]
-            .iter()
-            .map(|(name, pid)| (name.to_string(), *pid))
-            .collect();
+        let names: Vec<(String, u32)> =
+            [("firefox.exe", 1), ("firefox.exe", 2), ("firefox.exe", 3)]
+                .iter()
+                .map(|(name, pid)| (name.to_string(), *pid))
+                .collect();
         let got = summarise(&names, &no_windows);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].process, "firefox.exe");
@@ -1890,7 +1891,8 @@ mod tests {
 
     #[test]
     fn a_process_owning_a_window_marks_the_browser_as_having_a_window() {
-        let names: Vec<(String, u32)> = [("chrome.exe".to_string(), 7), ("chrome.exe".to_string(), 8)].to_vec();
+        let names: Vec<(String, u32)> =
+            [("chrome.exe".to_string(), 7), ("chrome.exe".to_string(), 8)].to_vec();
         let got = summarise(&names, &|pid| pid == 8);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].processes, 2);
@@ -2016,7 +2018,11 @@ mod tests {
     #[test]
     fn scanning_an_unknown_id_is_an_error() {
         let err = tauri::async_runtime::block_on(blocking(|| {
-            scan_rules_resolved(&SandboxState::default(), &["nonexistent".to_string()], &mut |_| {})
+            scan_rules_resolved(
+                &SandboxState::default(),
+                &["nonexistent".to_string()],
+                &mut |_| {},
+            )
         }))
         .unwrap_err();
         assert!(err.contains("nonexistent"));
@@ -2145,7 +2151,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         // One worker means no rule can be in flight while another reports:
         // there is nothing to assert on such a machine.
-        if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) < 2 {
+        if std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            < 2
+        {
             return;
         }
         let rules = vec![rule("fast"), rule("slow")];
@@ -2193,7 +2203,10 @@ mod tests {
         let seen = seen.into_inner().unwrap();
         let fast = seen.iter().find(|p| p.rule_id == "fast").unwrap();
         assert_eq!(
-            fast.running.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            fast.running
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>(),
             ["slow"],
             "the event names what is still being measured, not only what finished"
         );
@@ -2341,10 +2354,19 @@ mod tests {
             seen.iter().map(|p| p.rule_id.as_str()).collect::<Vec<_>>(),
             ["windows.recycle-bin", "a", "b"]
         );
-        assert_eq!(seen.iter().map(|p| p.done_rules).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(
+            seen.iter().map(|p| p.done_rules).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
         assert!(seen.iter().all(|p| p.total_rules == 3));
-        assert_eq!(seen.iter().map(|p| p.files_deleted).collect::<Vec<_>>(), [2, 4, 6]);
-        assert_eq!(seen.iter().map(|p| p.bytes_freed).collect::<Vec<_>>(), [100, 200, 300]);
+        assert_eq!(
+            seen.iter().map(|p| p.files_deleted).collect::<Vec<_>>(),
+            [2, 4, 6]
+        );
+        assert_eq!(
+            seen.iter().map(|p| p.bytes_freed).collect::<Vec<_>>(),
+            [100, 200, 300]
+        );
         let last = seen.last().unwrap();
         assert_eq!(last.done_rules, last.total_rules);
         assert_eq!(last.label, "b");
@@ -2382,12 +2404,7 @@ mod tests {
             seen.iter()
                 .map(|p| (p.rule_id.as_str(), p.done_rules, p.files_deleted))
                 .collect::<Vec<_>>(),
-            [
-                ("a", 1, 1),
-                ("b", 2, 501),
-                ("b", 2, 1_001),
-                ("b", 2, 1_201),
-            ]
+            [("a", 1, 1), ("b", 2, 501), ("b", 2, 1_001), ("b", 2, 1_201),]
         );
         assert_eq!(seen[1].bytes_freed, 5_010);
     }
@@ -2518,7 +2535,6 @@ mod tests {
         assert_eq!(calls.get(), 2);
     }
 
-
     // -----------------------------------------------------------------------
     // Sandbox mode.
     //
@@ -2605,7 +2621,10 @@ mod tests {
         let summary = enter_sandbox(&state).unwrap();
         let rules = rule_summaries_in(&state).unwrap();
 
-        let native = rules.iter().filter(|r| !r.id.starts_with("winapp2.")).count();
+        let native = rules
+            .iter()
+            .filter(|r| !r.id.starts_with("winapp2."))
+            .count();
         assert_eq!(native, 10, "rules.toml declares ten native rules");
         assert!(
             summary.winapp2_rules >= 10,
@@ -2808,7 +2827,8 @@ mod tests {
 
         let moved = std::fs::read_dir(&bin).unwrap().count();
         assert_eq!(
-            moved as u64, report.deleted,
+            moved as u64,
+            report.deleted,
             "every file Trash mode removed must be in {}",
             bin.display()
         );
@@ -2867,7 +2887,12 @@ mod tests {
     fn cleaning_an_unknown_id_is_an_error() {
         let state = SandboxState::default();
         let err = tauri::async_runtime::block_on(blocking(move || {
-            clean_rules_in(&state, &["nonexistent".to_string()], CleanMode::Auto, &mut |_| {})
+            clean_rules_in(
+                &state,
+                &["nonexistent".to_string()],
+                CleanMode::Auto,
+                &mut |_| {},
+            )
         }))
         .unwrap_err();
         assert!(err.contains("nonexistent"));
@@ -2928,7 +2953,10 @@ mod tests {
 
         let before = scan_rules_in(&state, &last, &ids, &mut |_| {}).unwrap();
         let scanned = before[0].file_count;
-        assert!(scanned >= 2, "the fixture must hold more than one junk file");
+        assert!(
+            scanned >= 2,
+            "the fixture must hold more than one junk file"
+        );
 
         let spared = last.path_at("windows.temp", 0).unwrap();
         let doomed = last.path_at("windows.temp", 1).unwrap();
@@ -2975,7 +3003,10 @@ mod tests {
             .position(|p| p.contains(r"\nested\") && !p.contains(r"\deeper\"))
             .expect("the fixture must hold a nested temp file");
         let picked = last.path_at("windows.temp", index).unwrap();
-        let folder = std::path::Path::new(&picked).parent().unwrap().to_path_buf();
+        let folder = std::path::Path::new(&picked)
+            .parent()
+            .unwrap()
+            .to_path_buf();
 
         let added = add_exclusion_in(&state, &last, "windows.temp", index, Scope::Folder).unwrap();
         assert!(added.pattern.ends_with(r"\**"), "{}", added.pattern);
@@ -3131,8 +3162,13 @@ mod tests {
             );
         });
 
-        assert_eq!(crate::exclusions::load(&store).unwrap(), vec![first, second]);
-        assert!(crate::paths::tests::no_temporary_left(store.parent().unwrap()));
+        assert_eq!(
+            crate::exclusions::load(&store).unwrap(),
+            vec![first, second]
+        );
+        assert!(crate::paths::tests::no_temporary_left(
+            store.parent().unwrap()
+        ));
         leave_sandbox(&state).unwrap();
     }
 
@@ -3219,10 +3255,13 @@ mod tests {
     fn revealing_an_index_outside_the_last_measurement_is_an_error() {
         let last = LastSpace::default();
         let seen = Mutex::new(Vec::new());
-        let err = space_reveal_with(&last, RevealKind::File, 3, &recording_launcher(&seen))
-            .unwrap_err();
+        let err =
+            space_reveal_with(&last, RevealKind::File, 3, &recording_launcher(&seen)).unwrap_err();
         assert!(err.contains("measure again"), "{err}");
-        assert!(seen.into_inner().unwrap().is_empty(), "nothing was launched");
+        assert!(
+            seen.into_inner().unwrap().is_empty(),
+            "nothing was launched"
+        );
     }
 
     #[test]
@@ -3234,10 +3273,13 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
 
         let seen = Mutex::new(Vec::new());
-        let err = space_reveal_with(&last, RevealKind::File, 0, &recording_launcher(&seen))
-            .unwrap_err();
+        let err =
+            space_reveal_with(&last, RevealKind::File, 0, &recording_launcher(&seen)).unwrap_err();
         assert!(err.contains("no longer exists"), "{err}");
-        assert!(seen.into_inner().unwrap().is_empty(), "nothing was launched");
+        assert!(
+            seen.into_inner().unwrap().is_empty(),
+            "nothing was launched"
+        );
     }
 
     /// The known folders are real: measuring them from inside a sandbox would

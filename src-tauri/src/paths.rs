@@ -43,7 +43,10 @@ pub fn config_dir_with(exe_dir: Option<&Path>, appdata: Option<&str>) -> Result<
 }
 
 fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe().ok()?.parent().map(Path::to_path_buf)
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(Path::to_path_buf)
 }
 
 /// The directory this run's stores live in.

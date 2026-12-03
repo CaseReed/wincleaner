@@ -341,18 +341,16 @@ fn file_key_globs(value: &str) -> Result<Vec<String>, PathDrop> {
     if specs.is_empty() {
         return Err(PathDrop::AppContent);
     }
-    Ok(
-        specs
-            .into_iter()
-            .map(|spec| {
-                if recurse {
-                    format!(r"{base}\**\{spec}")
-                } else {
-                    format!(r"{base}\{spec}")
-                }
-            })
-            .collect(),
-    )
+    Ok(specs
+        .into_iter()
+        .map(|spec| {
+            if recurse {
+                format!(r"{base}\**\{spec}")
+            } else {
+                format!(r"{base}\{spec}")
+            }
+        })
+        .collect())
 }
 
 /// Why an `ExcludeKey` could not be turned into globs. Both drop the entry —
@@ -735,7 +733,6 @@ pub fn convert_with(
     (out, report)
 }
 
-
 /// A detection probe, injected so that tests never depend on what happens to
 /// be installed on the machine running them.
 pub type Probe<'a> = &'a dyn Fn(&str) -> bool;
@@ -792,7 +789,12 @@ fn expand_raw(mapped: &str, lookup: EnvLookup) -> Option<String> {
 /// resolves outside the profile, or (for the "any child" case) is the bare
 /// variable root itself — `%LocalAppData%\*` would otherwise always be true,
 /// since the profile root is never empty.
-fn confined_probe_dir(dir_part: &str, lookup: EnvLookup, profile: &str, bare_variable_ok: bool) -> Option<String> {
+fn confined_probe_dir(
+    dir_part: &str,
+    lookup: EnvLookup,
+    profile: &str,
+    bare_variable_ok: bool,
+) -> Option<String> {
     if dir_part.is_empty() {
         return None;
     }
@@ -1097,7 +1099,8 @@ FileKey1=%AppData%\\Cafe|*.*\r
             Some(r"%USERPROFILE%\.foo\*\cache")
         );
 
-        let src = "[GnuCash *]\nFileKey1=%UserProfile%\\*|*.gnucash.*.gnucash;translog.*.log|RECURSE\n";
+        let src =
+            "[GnuCash *]\nFileKey1=%UserProfile%\\*|*.gnucash.*.gnucash;translog.*.log|RECURSE\n";
         let (converted, report) = convert_with(src, &[], &fake_env);
         assert!(converted.is_empty());
         assert_eq!(report.dropped_user_data, 1);
@@ -1150,7 +1153,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         assert_eq!(report.retained, 1);
         assert_eq!(report.app_content_keys, 2);
         assert_eq!(report.dropped_app_content, 0);
-        assert_eq!(converted[0].rule.paths, vec![r"%LOCALAPPDATA%\App\Cache\**\*"]);
+        assert_eq!(
+            converted[0].rule.paths,
+            vec![r"%LOCALAPPDATA%\App\Cache\**\*"]
+        );
 
         // Nothing else left: the entry goes too, under its own counter.
         let src = "[Updater]\nFileKey1=%LocalAppData%\\Vortex-Updater\\*|*|REMOVESELF\n";
@@ -1170,7 +1176,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         let (converted, report) = convert_with(src, &[], &fake_env);
         assert_eq!(report.retained, 1);
         assert_eq!(report.app_content_keys, 0);
-        assert_eq!(converted[0].rule.paths, vec![r"%LOCALAPPDATA%\A\packages\*.log"]);
+        assert_eq!(
+            converted[0].rule.paths,
+            vec![r"%LOCALAPPDATA%\A\packages\*.log"]
+        );
     }
 
     /// The prefix denies a directory and its children, never a sibling that
@@ -1234,7 +1243,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         assert_eq!(rule.category, "Applications");
         assert_eq!(rule.risk, crate::rules::Risk::Medium);
         assert!(!rule.default_checked);
-        assert_eq!(rule.note.as_deref(), Some("This deletes the saved sessions."));
+        assert_eq!(
+            rule.note.as_deref(),
+            Some("This deletes the saved sessions.")
+        );
         assert_eq!(
             rule.paths,
             vec![
@@ -1266,7 +1278,8 @@ FileKey1=%AppData%\\Cafe|*.*\r
     /// the entry goes instead.
     #[test]
     fn an_exclude_we_cannot_represent_drops_the_whole_entry() {
-        let src = "[A]\nFileKey1=%LocalAppData%\\A|*.*\nExcludeKey1=FILE|%ProgramFiles%\\A|keep.dat\n";
+        let src =
+            "[A]\nFileKey1=%LocalAppData%\\A|*.*\nExcludeKey1=FILE|%ProgramFiles%\\A|keep.dat\n";
         let (converted, report) = convert_with(src, &[], &fake_env);
         assert!(converted.is_empty());
         assert_eq!(report.dropped_variable, 1);
@@ -1393,10 +1406,7 @@ FileKey1=%AppData%\\Cafe|*.*\r
         let (converted, _) = convert_with(src, &[], &fake_env);
         assert_eq!(
             converted[0].rule.exclude,
-            vec![
-                r"%LOCALAPPDATA%\A\keep\**\*",
-                r"%LOCALAPPDATA%\A\keep.dat",
-            ]
+            vec![r"%LOCALAPPDATA%\A\keep\**\*", r"%LOCALAPPDATA%\A\keep.dat",]
         );
     }
 
@@ -1541,7 +1551,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         std::fs::create_dir(dir.path().join("Empty")).unwrap();
 
         assert!(detect_file_exists_with(r"%LocalAppData%\App", &lookup));
-        assert!(detect_file_exists_with(r"%LocalAppData%\App\x.dat", &lookup));
+        assert!(detect_file_exists_with(
+            r"%LocalAppData%\App\x.dat",
+            &lookup
+        ));
         // A trailing `\*` means "any child": the empty directory does not
         // count as an installed application.
         assert!(detect_file_exists_with(r"%LocalAppData%\App\*", &lookup));
@@ -1597,7 +1610,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         ));
         assert!(!detect_file_exists_with(r"%LocalAppData%\Nope*", &lookup));
         // `*` in a middle segment, not trailing the last one: fail closed.
-        assert!(!detect_file_exists_with(r"%LocalAppData%\*\Bridge", &lookup));
+        assert!(!detect_file_exists_with(
+            r"%LocalAppData%\*\Bridge",
+            &lookup
+        ));
     }
 
     /// `%LocalAppData%\*` has no literal segment between the variable and the

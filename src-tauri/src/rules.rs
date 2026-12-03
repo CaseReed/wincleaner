@@ -128,10 +128,9 @@ impl fmt::Display for RuleError {
                 write!(f, "the user profile does not resolve on disk: {m}")
             }
             RuleError::DuplicateId(id) => write!(f, "rule id \"{id}\" is duplicated"),
-            RuleError::EmptyPaths(id) => write!(
-                f,
-                "rule \"{id}\" is of kind \"files\" but declares no path"
-            ),
+            RuleError::EmptyPaths(id) => {
+                write!(f, "rule \"{id}\" is of kind \"files\" but declares no path")
+            }
             RuleError::Toml(m) => write!(f, "rules.toml is invalid: {m}"),
             RuleError::Glob { pattern, cause } => {
                 write!(f, "invalid glob \"{pattern}\": {cause}")
@@ -276,7 +275,10 @@ pub fn resolved_paths_with(rule: &Rule, lookup: EnvLookup) -> Result<Vec<String>
 }
 
 pub fn resolved_excludes_with(rule: &Rule, lookup: EnvLookup) -> Result<Vec<String>, RuleError> {
-    rule.exclude.iter().map(|p| resolve_one(p, lookup)).collect()
+    rule.exclude
+        .iter()
+        .map(|p| resolve_one(p, lookup))
+        .collect()
 }
 
 /// The resolved, confined form of a rule: its paths and its excludes, both
@@ -742,9 +744,8 @@ default_checked = false"#,
 
         let mut wide: Vec<u16> = long_dir.encode_utf16().chain(std::iter::once(0)).collect();
         let mut buf = vec![0u16; 260];
-        let len = unsafe {
-            GetShortPathNameW(windows::core::PCWSTR(wide.as_mut_ptr()), Some(&mut buf))
-        };
+        let len =
+            unsafe { GetShortPathNameW(windows::core::PCWSTR(wide.as_mut_ptr()), Some(&mut buf)) };
         assert!(len > 0, "GetShortPathNameW failed");
         let short: String = String::from_utf16_lossy(&buf[..len as usize]);
 
@@ -858,7 +859,9 @@ note = "Closes the saved sessions.""#,
         // just an empty string that would render as a blank row.
         for rule in load_rules_with(RULES_TOML, &fake_env).unwrap() {
             assert!(
-                rule.label_fr.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                rule.label_fr
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
                 "rule \"{}\" has no label_fr",
                 rule.id
             );

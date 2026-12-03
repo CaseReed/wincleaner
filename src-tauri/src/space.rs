@@ -492,7 +492,11 @@ mod tests {
         let (dir, downloads) = profile_with_downloads();
         // 120 files of distinct sizes: the twenty smallest must not survive.
         for size in 1..=120u64 {
-            fs::write(downloads.join(format!("f{size:03}.bin")), vec![0u8; size as usize]).unwrap();
+            fs::write(
+                downloads.join(format!("f{size:03}.bin")),
+                vec![0u8; size as usize],
+            )
+            .unwrap();
         }
         let res = measure(dir.path(), &[("downloads", downloads)]);
         assert_eq!(res.files.len(), TOP_FILES);
@@ -587,7 +591,10 @@ mod tests {
 
         let canon = fs::canonicalize(dir.path()).unwrap();
         let roots = vec![
-            ("downloads".to_string(), downloads.to_string_lossy().to_string()),
+            (
+                "downloads".to_string(),
+                downloads.to_string_lossy().to_string(),
+            ),
             ("desktop".to_string(), desktop.to_string_lossy().to_string()),
         ];
         let mut steps: Vec<SpaceProgress> = Vec::new();

@@ -572,7 +572,10 @@ mod tests {
         let (profile, outside) = profile_and_outside(base.path());
         // %TEMP% is a junction to a directory outside the fake profile:
         // exactly the setup of a machine where Temp has been moved.
-        junction(&profile.join("AppData").join("Local").join("Temp"), &outside);
+        junction(
+            &profile.join("AppData").join("Local").join("Temp"),
+            &outside,
+        );
 
         let lookup = lookup_for(&profile);
         let rule = temp_rule(vec![r"%TEMP%\**\*"], vec![]);
@@ -661,8 +664,14 @@ mod tests {
     /// another drive. Returns the lexical profile.
     fn moved_users_folder(base: &Path) -> std::path::PathBuf {
         let real_users = base.join("real").join("Users");
-        fs::create_dir_all(real_users.join("Bob").join("AppData").join("Local").join("Temp"))
-            .unwrap();
+        fs::create_dir_all(
+            real_users
+                .join("Bob")
+                .join("AppData")
+                .join("Local")
+                .join("Temp"),
+        )
+        .unwrap();
         junction(&base.join("Users"), &real_users);
         base.join("Users").join("Bob")
     }
