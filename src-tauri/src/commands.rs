@@ -3693,6 +3693,38 @@ mod tests {
         leave_sandbox(&state).unwrap();
     }
 
+    /// A file whose pattern is already stored (two windows, or an edit made
+    /// before this analysis) is excluded again as a no-op, not a second row.
+    /// The stored list is put back by hand after a fresh scan, so the handle
+    /// is current and only the duplicate check stands in the way.
+    #[test]
+    fn excluding_the_same_file_twice_stores_one_entry() {
+        let state = SandboxState::default();
+        let summary = enter_sandbox(&state).unwrap();
+        let last = LastPaths::default();
+        let ids = vec!["windows.temp".to_string()];
+        let store = std::path::Path::new(&summary.root).join(crate::exclusions::EXCLUSIONS_FILE);
+
+        scan_and_record(&state, &last, &ids).unwrap();
+        let path = last.path_at("windows.temp", 0).unwrap();
+        let first = add_exclusion_in(&state, &last, "windows.temp", 0, Scope::File).unwrap();
+        let stored = std::fs::read_to_string(&store).unwrap();
+        std::fs::remove_file(&store).unwrap();
+
+        scan_and_record(&state, &last, &ids).unwrap();
+        let index = (0..)
+            .find(|&i| last.path_at("windows.temp", i).is_none_or(|p| p == path))
+            .unwrap();
+        assert_eq!(last.path_at("windows.temp", index), Some(path));
+        std::fs::write(&store, &stored).unwrap();
+        let second = add_exclusion_in(&state, &last, "windows.temp", index, Scope::File);
+        let listed = list_exclusions_in(&state).unwrap();
+        leave_sandbox(&state).unwrap();
+
+        assert_eq!(second.unwrap().pattern, first.pattern);
+        assert_eq!(listed.len(), 1);
+    }
+
     /// Two Settings writes must not both load the same old list, nor contend
     /// for the fixed temporary name used by the atomic writer. The first edit
     /// pauses while it owns the active-state lock; the second is then known to
