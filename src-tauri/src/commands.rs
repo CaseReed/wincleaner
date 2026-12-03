@@ -1256,6 +1256,16 @@ fn build_sandbox(root: &std::path::Path) -> Result<ActiveSandbox, String> {
 /// Creates the sandbox and switches the engine onto it. Refuses if one is
 /// already active: two sandboxes would mean two catalogues and one verdict.
 pub fn enter_sandbox(state: &SandboxState) -> Result<SandboxSummary, String> {
+    enter_sandbox_in(state, None)
+}
+
+/// `enter_sandbox` that also forgets the last analysis's paths, under the same
+/// permit: cleared after the permit is released, a scan that slipped in
+/// between would see its own fresh results wiped.
+fn enter_sandbox_in(
+    state: &SandboxState,
+    last: Option<&LastPaths>,
+) -> Result<SandboxSummary, String> {
     let _operation = operation_lock(state)?;
     state.invalidate_analysis();
     let mut guard = lock(state);
@@ -1279,6 +1289,9 @@ pub fn enter_sandbox(state: &SandboxState) -> Result<SandboxSummary, String> {
         Ok(active) => {
             let summary = active.summary.clone();
             *guard = Some(active);
+            if let Some(last) = last {
+                last.clear();
+            }
             Ok(summary)
         }
         Err(err) => {
@@ -1302,6 +1315,12 @@ pub fn enter_sandbox(state: &SandboxState) -> Result<SandboxSummary, String> {
 /// Clean would then run against the user's own profile with a sandbox banner
 /// on screen.
 pub fn leave_sandbox(state: &SandboxState) -> Result<(), String> {
+    leave_sandbox_in(state, None)
+}
+
+/// `leave_sandbox` that also forgets the sandbox analysis's paths, under the
+/// same permit as the switch itself (see `enter_sandbox_in`).
+fn leave_sandbox_in(state: &SandboxState, last: Option<&LastPaths>) -> Result<(), String> {
     let _operation = operation_lock(state)?;
     let mut guard = lock(state);
     let (root, junctions) = {
@@ -1322,6 +1341,9 @@ pub fn leave_sandbox(state: &SandboxState) -> Result<(), String> {
     })?;
     *guard = None;
     state.invalidate_analysis();
+    if let Some(last) = last {
+        last.clear();
+    }
     Ok(())
 }
 
@@ -1825,12 +1847,7 @@ pub async fn sandbox_enter(
 ) -> Result<SandboxSummary, String> {
     let state = state.inner().clone();
     let last = last.inner().clone();
-    blocking(move || {
-        let summary = enter_sandbox(&state)?;
-        last.clear();
-        Ok(summary)
-    })
-    .await
+    blocking(move || enter_sandbox_in(&state, Some(&last))).await
 }
 
 #[tauri::command]
@@ -1840,12 +1857,7 @@ pub async fn sandbox_leave(
 ) -> Result<(), String> {
     let state = state.inner().clone();
     let last = last.inner().clone();
-    blocking(move || {
-        leave_sandbox(&state)?;
-        last.clear();
-        Ok(())
-    })
-    .await
+    blocking(move || leave_sandbox_in(&state, Some(&last))).await
 }
 
 #[tauri::command]
@@ -3077,6 +3089,35 @@ mod tests {
         let results = scan_rules_in(state, ids, &mut |_| {})?;
         last.record(results.clone(), state.revision());
         Ok(results)
+    }
+
+    /// The switch between the real profile and a sandbox forgets the last
+    /// analysis's paths itself, under its own permit.
+    #[test]
+    fn switching_worlds_forgets_the_last_paths_under_the_same_permit() {
+        let state = SandboxState::default();
+        let last = LastPaths::default();
+        let recorded = |rule_id: &str| {
+            last.record(
+                vec![ScanResult {
+                    rule_id: rule_id.to_string(),
+                    file_count: 1,
+                    total_bytes: 1,
+                    paths: vec![format!(r"C:\{rule_id}.tmp")],
+                    path_bytes: vec![1],
+                    skipped: 0,
+                    cached: false,
+                }],
+                state.revision(),
+            );
+        };
+        recorded("real");
+        enter_sandbox_in(&state, Some(&last)).unwrap();
+        let after_enter = last.path_at("real", 0);
+        recorded("sandboxed");
+        leave_sandbox_in(&state, Some(&last)).unwrap();
+        assert_eq!(after_enter, None);
+        assert_eq!(last.path_at("sandboxed", 0), None);
     }
 
     #[test]
