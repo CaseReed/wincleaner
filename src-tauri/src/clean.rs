@@ -1,4 +1,6 @@
-use crate::rules::{canonical_profile_with, system_env, EnvLookup, Risk, Rule, RuleError, RuleKind};
+use crate::rules::{
+    canonical_profile_with, system_env, EnvLookup, Risk, Rule, RuleError, RuleKind,
+};
 use crate::scan::{
     build_set, confined_root, has_reparse_ancestor, is_reparse_point, query_recycle_bin,
     scan_rule_with_api, to_slash, walk_roots, Containment, RecycleQuery,
@@ -173,7 +175,9 @@ fn send_to_trash(batch: &[Approved], trash: TrashDelete, report: &mut CleanRepor
                 report.deleted += 1;
                 report.freed_bytes += size;
             }
-            Some(reason) => report.skipped.push(SkippedItem::new(scanned.clone(), reason)),
+            Some(reason) => report
+                .skipped
+                .push(SkippedItem::new(scanned.clone(), reason)),
         }
     }
 }
@@ -244,7 +248,14 @@ fn remove_emptied_directories(
         if let Some(depth) = root.depth {
             walk = walk.max_depth(depth);
         }
-        for entry in walk.into_iter().filter_map(|e| e.ok()) {
+        // The same pruning as `scan::collect`: `follow_links(false)` stops
+        // junctions and symbolic links, but `walkdir` still descends into the
+        // other reparse points (cloud placeholders), whose empty subfolders the
+        // pass below would otherwise remove.
+        let walk = walk.into_iter().filter_entry(|e| {
+            !(e.file_type().is_dir() && e.metadata().map(|m| is_reparse_point(&m)).unwrap_or(true))
+        });
+        for entry in walk.filter_map(|e| e.ok()) {
             if !entry.file_type().is_dir() {
                 continue;
             }
@@ -338,7 +349,9 @@ pub fn clean_rule_with_trash(
                         report.deleted += 1;
                         report.freed_bytes += size;
                     }
-                    Err(e) => report.skipped.push(SkippedItem::new(path.clone(), e.to_string())),
+                    Err(e) => report
+                        .skipped
+                        .push(SkippedItem::new(path.clone(), e.to_string())),
                 }
                 tick(report.deleted, report.freed_bytes);
             }
@@ -565,7 +578,10 @@ mod tests {
 
     #[test]
     fn an_explicit_mode_is_not_reinterpreted() {
-        assert_eq!(effective_mode(CleanMode::Trash, Risk::Low), CleanMode::Trash);
+        assert_eq!(
+            effective_mode(CleanMode::Trash, Risk::Low),
+            CleanMode::Trash
+        );
         assert_eq!(
             effective_mode(CleanMode::Permanent, Risk::Medium),
             CleanMode::Permanent
@@ -606,7 +622,9 @@ mod tests {
         // pattern) proves the same thing — the directory is emptied — without
         // ever touching it.
         let trash = |paths: &[PathBuf]| {
-            paths.iter().try_for_each(|p| fs::remove_file(p).map_err(|e| e.to_string()))
+            paths
+                .iter()
+                .try_for_each(|p| fs::remove_file(p).map_err(|e| e.to_string()))
         };
         let report = clean_rule_with_trash(
             &rule,
@@ -645,7 +663,9 @@ mod tests {
         let sizes = std::cell::RefCell::new(Vec::<usize>::new());
         let trash = |paths: &[PathBuf]| {
             sizes.borrow_mut().push(paths.len());
-            paths.iter().try_for_each(|p| fs::remove_file(p).map_err(|e| e.to_string()))
+            paths
+                .iter()
+                .try_for_each(|p| fs::remove_file(p).map_err(|e| e.to_string()))
         };
 
         let report = clean_rule_with_trash(
@@ -679,7 +699,9 @@ mod tests {
         let sizes = std::cell::RefCell::new(Vec::<usize>::new());
         let trash = |paths: &[PathBuf]| {
             sizes.borrow_mut().push(paths.len());
-            paths.iter().try_for_each(|p| fs::remove_file(p).map_err(|e| e.to_string()))
+            paths
+                .iter()
+                .try_for_each(|p| fs::remove_file(p).map_err(|e| e.to_string()))
         };
 
         let report = clean_rule_with_trash(
@@ -789,13 +811,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ticks.len(), TRASH_BATCH + 1);
-        assert_eq!(*ticks.last().unwrap(), ((TRASH_BATCH + 1) as u64, (TRASH_BATCH + 1) as u64 * 4));
+        assert_eq!(
+            *ticks.last().unwrap(),
+            ((TRASH_BATCH + 1) as u64, (TRASH_BATCH + 1) as u64 * 4)
+        );
 
         let dir = TempDir::new().unwrap();
         temp_files(dir.path(), TRASH_BATCH + 1);
         let lookup = lookup_for(dir.path());
         let trash = |paths: &[PathBuf]| {
-            paths.iter().try_for_each(|p| fs::remove_file(p).map_err(|e| e.to_string()))
+            paths
+                .iter()
+                .try_for_each(|p| fs::remove_file(p).map_err(|e| e.to_string()))
         };
         let mut ticks = Vec::<(u64, u64)>::new();
         clean_rule_with_trash(
@@ -922,7 +949,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.deleted, 2);
-        assert!(renamed.exists(), "the renamed exclusion must remain protected");
+        assert!(
+            renamed.exists(),
+            "the renamed exclusion must remain protected"
+        );
         assert_eq!(fs::read(&renamed).unwrap(), b"keep");
     }
 
@@ -1020,7 +1050,10 @@ mod tests {
             SKIP_IN_USE
         );
         assert_eq!(skip_code("locked (os error 33)"), SKIP_IN_USE);
-        assert_eq!(skip_code("Access is denied. (os error 5)"), SKIP_ACCESS_DENIED);
+        assert_eq!(
+            skip_code("Access is denied. (os error 5)"),
+            SKIP_ACCESS_DENIED
+        );
         assert_eq!(skip_code("not found (os error 2)"), SKIP_NOT_FOUND);
         assert_eq!(
             skip_code("not a regular file"),

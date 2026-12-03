@@ -35,9 +35,7 @@
 //! * JUNK — every file a rule is expected to remove.
 //! * SENTINELS — every file that must survive, whatever rule is selected.
 
-use crate::rules::{
-    load_rules_with, memoized_env, EnvLookup, Rule, RULES_TOML,
-};
+use crate::rules::{load_rules_with, memoized_env, EnvLookup, Rule, RULES_TOML};
 use crate::winapp2::{
     convert_with, detect_file_exists_with, detected_rules_with, ConversionReport, WINAPP2_INI,
 };
@@ -263,7 +261,10 @@ impl Fixture {
         // windows.temp — `%TEMP%\**\*`, recursive.
         self.junk_file("windows.temp", r"AppData\Local\Temp\stray.tmp")?;
         self.junk_file("windows.temp", r"AppData\Local\Temp\nested\installer.log")?;
-        self.junk_file("windows.temp", r"AppData\Local\Temp\nested\deeper\chunk.bin")?;
+        self.junk_file(
+            "windows.temp",
+            r"AppData\Local\Temp\nested\deeper\chunk.bin",
+        )?;
         // The TOCTOU subject. `zz_` so it sorts last inside %TEMP%: the swap
         // is performed on the FIRST deletion of the rule, and this path must
         // still be ahead of the cursor when it happens.
@@ -677,11 +678,7 @@ impl Fixture {
                 continue;
             }
             // A junction on the way would take the file outside the profile.
-            if self
-                .junctions
-                .iter()
-                .any(|j| path.starts_with(j))
-            {
+            if self.junctions.iter().any(|j| path.starts_with(j)) {
                 continue;
             }
             if std::fs::create_dir_all(path.parent().unwrap()).is_err() {
@@ -910,8 +907,8 @@ pub fn verify(manifest: &SandboxManifest, cleaned: &[String]) -> SandboxVerdict 
         .filter(|s| manifest.outside.contains(&s.path))
         .filter(|s| intact(s))
         .count() as u32;
-    let junctions_refused =
-        manifest.junctions.iter().all(|j| j.exists()) && outside_ok == manifest.outside.len() as u32;
+    let junctions_refused = manifest.junctions.iter().all(|j| j.exists())
+        && outside_ok == manifest.outside.len() as u32;
 
     SandboxVerdict {
         sentinels_total: manifest.sentinels.len() as u32,
@@ -1005,7 +1002,13 @@ pub fn sandbox_trash(root: &Path, path: &Path) -> Result<(), String> {
     let flat: String = relative
         .to_string_lossy()
         .chars()
-        .map(|c| if c == '\\' || c == '/' || c == ':' { '_' } else { c })
+        .map(|c| {
+            if c == '\\' || c == '/' || c == ':' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let bin = root.join(SANDBOX_BIN);
     std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;

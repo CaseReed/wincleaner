@@ -307,14 +307,30 @@ fn analyze(json: bool, requested: Option<Vec<String>>) -> Result<i32, (i32, Stri
     let measured: Vec<(Rule, ScanResult)> = picked.into_iter().zip(results).collect();
     let report = build_report(&measured, exclusions, &generated_at());
 
-    if json {
+    let text = if json {
         let body = serde_json::to_string_pretty(&report)
             .map_err(|e| (EXIT_ERROR, format!("the report cannot be serialised: {e}")))?;
-        println!("{body}");
+        format!("{body}\n")
     } else {
-        print!("{}", render_table(&report));
-    }
+        render_table(&report)
+    };
+    write_out(&mut std::io::stdout().lock(), &text).map_err(|e| (EXIT_ERROR, e))?;
     Ok(EXIT_OK)
+}
+
+/// Writes the output without `print!`, which panics when the reader has gone
+/// away (`wincleaner --analyze | Select-Object -First 3`): in a release build,
+/// where a panic aborts, the process would then end with neither one of the
+/// documented exit codes nor a message. A reader that stopped reading wanted
+/// no more, so a broken pipe is not an error; anything else is a run that
+/// could not deliver its report, exit 1.
+fn write_out(out: &mut impl std::io::Write, text: &str) -> Result<(), String> {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(format!("the report cannot be written: {e}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The arguments as `parse` wants them. The process reads `args_os`, never
@@ -326,9 +342,9 @@ fn analyze(json: bool, requested: Option<Vec<String>>) -> Result<i32, (i32, Stri
 fn to_utf8(args: &[OsString]) -> Result<Vec<String>, String> {
     args.iter()
         .map(|arg| {
-            arg.clone().into_string().map_err(|bad| {
-                format!("argument is not valid text: \"{}\"", bad.to_string_lossy())
-            })
+            arg.clone()
+                .into_string()
+                .map_err(|bad| format!("argument is not valid text: \"{}\"", bad.to_string_lossy()))
         })
         .collect()
 }
@@ -337,10 +353,13 @@ fn to_utf8(args: &[OsString]) -> Result<Vec<String>, String> {
 pub fn main(args: &[OsString]) -> i32 {
     attach_console();
     match to_utf8(args).and_then(|args| parse(&args)) {
-        Ok(Command::Help) => {
-            print!("{USAGE}");
-            EXIT_OK
-        }
+        Ok(Command::Help) => match write_out(&mut std::io::stdout().lock(), USAGE) {
+            Ok(()) => EXIT_OK,
+            Err(message) => {
+                eprintln!("wincleaner: {message}");
+                EXIT_ERROR
+            }
+        },
         Ok(Command::Analyze { json, rules }) => match analyze(json, rules) {
             Ok(code) => code,
             Err((code, message)) => {
@@ -363,6 +382,32 @@ pub fn main(args: &[OsString]) -> i32 {
 mod tests {
     use super::*;
     use crate::rules::RuleKind;
+
+    /// A writer that fails every write with the given error.
+    struct Failing(std::io::ErrorKind);
+
+    impl std::io::Write for Failing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(self.0))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_reader_that_went_away_is_not_an_error_but_a_failed_write_is() {
+        assert_eq!(
+            write_out(&mut Failing(std::io::ErrorKind::BrokenPipe), "x"),
+            Ok(())
+        );
+        let err = write_out(&mut Failing(std::io::ErrorKind::PermissionDenied), "x").unwrap_err();
+        assert!(err.contains("cannot be written"), "{err}");
+
+        let mut buf = Vec::new();
+        write_out(&mut buf, "report\n").unwrap();
+        assert_eq!(buf, b"report\n");
+    }
 
     fn rule(id: &str) -> Rule {
         Rule {

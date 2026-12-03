@@ -44,10 +44,9 @@ impl fmt::Display for StartupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StartupError::BadId(id) => write!(f, "invalid startup entry id: \"{id}\""),
-            StartupError::ReadOnlySource => write!(
-                f,
-                "RunOnce entries are read-only and cannot be disabled"
-            ),
+            StartupError::ReadOnlySource => {
+                write!(f, "RunOnce entries are read-only and cannot be disabled")
+            }
             StartupError::NotFound(id) => write!(f, "no startup entry \"{id}\""),
             StartupError::Io(m) => write!(f, "cannot access startup entries: {m}"),
         }
@@ -130,10 +129,11 @@ pub fn write_hkcu_binary(subkey: &str, value_name: &str, blob: &[u8]) -> Result<
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = match hkcu.open_subkey_with_flags(subkey, KEY_SET_VALUE) {
         Ok(k) => k,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => hkcu
-            .create_subkey(subkey)
-            .map_err(|e| StartupError::Io(e.to_string()))?
-            .0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            hkcu.create_subkey(subkey)
+                .map_err(|e| StartupError::Io(e.to_string()))?
+                .0
+        }
         Err(e) => return Err(StartupError::Io(e.to_string())),
     };
     let value = RegValue {

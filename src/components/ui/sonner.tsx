@@ -2,16 +2,16 @@
 // `'self'`. Without this import, sonner injects it at runtime into a <style>
 // tag that `style-src 'self'` blocks in release: toasts render unstyled.
 import "sonner/dist/styles.css"
-import { useTheme } from "next-themes"
 import { Toaster as Sonner, type ToasterProps } from "sonner"
 import { CircleCheckIcon, InfoIcon, TriangleAlertIcon, OctagonXIcon, Loader2Icon } from "lucide-react"
 
-const Toaster = ({ ...props }: ToasterProps) => {
-  const { theme = "system" } = useTheme()
-
+// The theme comes in as a prop: `App` owns it (the `.dark` class and the
+// webview theme). The shadcn default read a theme provider this app never
+// mounted, so it always answered "system", whatever the switch said.
+const Toaster = ({ theme = "system", ...props }: ToasterProps) => {
   return (
     <Sonner
-      theme={theme as ToasterProps["theme"]}
+      theme={theme}
       className="toaster group"
       icons={{
         success: (

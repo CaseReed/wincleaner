@@ -291,7 +291,7 @@ function parseLocalDate(isoDate: string): Date {
 }
 
 function ExclusionsSection() {
-  const { t, language } = useI18n();
+  const { t, language, locale } = useI18n();
   const [exclusions, setExclusions] = useState<Exclusion[] | null>(null);
   const [rules, setRules] = useState<RuleSummary[]>([]);
   const [failed, setFailed] = useState(false);
@@ -342,7 +342,9 @@ function ExclusionsSection() {
         // id: the back end’s own (English) label is the honest fallback.
         const rule = rules.find((r) => r.id === exclusion.rule_id);
         const label = rule ? ruleLabel(rule, language) : exclusion.rule_label;
-        const date = new Intl.DateTimeFormat(language, { dateStyle: "medium" }).format(
+        // The full locale (`en-US`, `fr-FR`), as every other date and number
+        // on screen is formatted, not the bare language.
+        const date = new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(
           parseLocalDate(exclusion.added),
         );
         return (

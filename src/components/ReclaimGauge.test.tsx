@@ -94,6 +94,19 @@ describe("ReclaimGauge", () => {
     );
   });
 
+  it("reads an upper bound as one", () => {
+    render(
+      <ReclaimGauge
+        rules={RULES}
+        results={[result("windows.temp", 750), result("edge.cache", 250)]}
+        exact={false}
+      />
+    );
+    expect(screen.getByRole("img")).toHaveAccessibleName(
+      "Reclaimable up to 1000 B: Temporary files 750 B, Microsoft Edge cache 250 B"
+    );
+  });
+
   it("names every segment when there are no more than three", () => {
     render(
       <ReclaimGauge

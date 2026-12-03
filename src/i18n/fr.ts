@@ -37,6 +37,10 @@ export const fr: Dictionary = {
   "clean.reclaimable": "Récupérable",
   "clean.filesDeleted": "{count} fichiers supprimés",
   "clean.moreUnchecked": "{bytes} de plus dans les règles non cochées",
+  "clean.moreUncheckedUpTo": "Jusqu’à {bytes} de plus dans les règles non cochées",
+  "clean.upTo": "jusqu’à {bytes}",
+  "clean.upToNote":
+    "Compte encore des fichiers exclus depuis la dernière analyse : relancez l’analyse pour obtenir le chiffre exact.",
   "clean.sortBySize": "Trier par taille",
   "clean.analyze": "Analyser",
   "clean.analyzing": "Analyse…",
@@ -54,6 +58,14 @@ export const fr: Dictionary = {
   "clean.summary":
     "{native} règles intégrées · {detected} règles Winapp2 détectées sur {retained} converties ({dropped} entrées non prises en charge)",
   "clean.clean": "Nettoyer",
+  "clean.scanFailed": "L’analyse n’a pas pu aboutir.",
+  "clean.scanBusy":
+    "L’analyse n’a pas démarré : une autre opération est encore en cours. Attendez qu’elle se termine, puis réessayez.",
+  "clean.scanPrevious": "Les chiffres affichés sont toujours ceux de l’analyse précédente.",
+  "clean.cleanFailed":
+    "Le nettoyage n’a pas abouti. Certains fichiers ont peut-être déjà été supprimés : relancez l’analyse avant de nettoyer.",
+  "clean.cleanBusy":
+    "Le nettoyage n’a pas démarré : une autre opération est encore en cours. Rien n’a été supprimé ; attendez qu’elle se termine, puis réessayez.",
 
   // Avertissement navigateur
   "browser.open":
@@ -99,6 +111,7 @@ export const fr: Dictionary = {
 
   // Confirmation
   "confirm.title": "Nettoyer {bytes} en mode {mode} ?",
+  "confirm.titleUpTo": "Nettoyer jusqu’à {bytes} en mode {mode} ?",
   "confirm.irreversible": "Sans retour possible : {rules}.",
   "confirm.reversible": "Tout part à la Corbeille et reste récupérable.",
   "confirm.confirm": "Confirmer le nettoyage",
@@ -148,7 +161,8 @@ export const fr: Dictionary = {
   "rules.excludeFileOf": "Exclure {path} de {label}",
   "rules.excludeFolderOf": "Exclure le dossier contenant {path} de {label}",
   "rules.excluded": "Exclu — il ne sera plus nettoyé",
-  "rules.staleCounts": "Relancez l’analyse pour actualiser les chiffres",
+  "rules.staleCounts":
+    "Compte encore les fichiers exclus : relancez l’analyse pour connaître la taille exacte.",
   "rules.winapp2Attribution":
     "Certaines règles de cette catégorie sont des règles communautaires issues de Winapp2 (CC-BY-SA 4.0) — {url}",
 

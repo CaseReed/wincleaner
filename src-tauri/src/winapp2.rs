@@ -259,9 +259,15 @@ fn map_path_with_reason(raw: &str) -> Result<String, PathDrop> {
     let path = normalize_alias(format!("{mapped}{rest}"));
     if let Some(tail) = path.strip_prefix(r"%USERPROFILE%\") {
         let first = tail.split('\\').next().unwrap_or_default();
-        if USER_DATA_SEGMENTS
-            .iter()
-            .any(|folder| folder.eq_ignore_ascii_case(first))
+        // A wildcard first segment is every folder of the profile at once:
+        // `scan.rs::pattern_roots` expands `%USERPROFILE%\*` into Documents,
+        // Desktop and Downloads as readily as into AppData, so the deny-list
+        // above would be compared with a `*` and never match. Upstream's
+        // `[GnuCash *]` reached the user's own book backups that way.
+        if first.contains('*')
+            || USER_DATA_SEGMENTS
+                .iter()
+                .any(|folder| folder.eq_ignore_ascii_case(first))
         {
             return Err(PathDrop::UserData);
         }
@@ -321,6 +327,12 @@ fn file_key_globs(value: &str) -> Result<Vec<String>, PathDrop> {
     }
     let spec_field = parts.next().unwrap_or("*.*");
     let recurse = parts.any(|flag| flag.trim().eq_ignore_ascii_case("RECURSE"));
+    // The profile root itself is fine for its own top-level files
+    // (`%UserProfile%|_viminfo`), but a recursive walk from it descends into
+    // every user-data folder the segment deny-list protects.
+    if recurse && base.eq_ignore_ascii_case("%USERPROFILE%") {
+        return Err(PathDrop::UserData);
+    }
     let specs = specs(spec_field);
     if specs.is_empty() {
         return Err(PathDrop::Other);
@@ -329,18 +341,16 @@ fn file_key_globs(value: &str) -> Result<Vec<String>, PathDrop> {
     if specs.is_empty() {
         return Err(PathDrop::AppContent);
     }
-    Ok(
-        specs
-            .into_iter()
-            .map(|spec| {
-                if recurse {
-                    format!(r"{base}\**\{spec}")
-                } else {
-                    format!(r"{base}\{spec}")
-                }
-            })
-            .collect(),
-    )
+    Ok(specs
+        .into_iter()
+        .map(|spec| {
+            if recurse {
+                format!(r"{base}\**\{spec}")
+            } else {
+                format!(r"{base}\{spec}")
+            }
+        })
+        .collect())
 }
 
 /// Why an `ExcludeKey` could not be turned into globs. Both drop the entry —
@@ -723,7 +733,6 @@ pub fn convert_with(
     (out, report)
 }
 
-
 /// A detection probe, injected so that tests never depend on what happens to
 /// be installed on the machine running them.
 pub type Probe<'a> = &'a dyn Fn(&str) -> bool;
@@ -780,7 +789,12 @@ fn expand_raw(mapped: &str, lookup: EnvLookup) -> Option<String> {
 /// resolves outside the profile, or (for the "any child" case) is the bare
 /// variable root itself — `%LocalAppData%\*` would otherwise always be true,
 /// since the profile root is never empty.
-fn confined_probe_dir(dir_part: &str, lookup: EnvLookup, profile: &str, bare_variable_ok: bool) -> Option<String> {
+fn confined_probe_dir(
+    dir_part: &str,
+    lookup: EnvLookup,
+    profile: &str,
+    bare_variable_ok: bool,
+) -> Option<String> {
     if dir_part.is_empty() {
         return None;
     }
@@ -1069,6 +1083,40 @@ FileKey1=%AppData%\\Cafe|*.*\r
         );
     }
 
+    /// A wildcard first segment expands into every folder of the profile,
+    /// Documents included, and a recursive walk from the profile root reaches
+    /// them all: both are user data, whatever the spec narrows them to.
+    /// Upstream's `[GnuCash *]` is the real case: its backups live next to the
+    /// user's books, in Documents.
+    #[test]
+    fn a_wildcard_or_recursive_profile_root_is_refused() {
+        assert_eq!(map_path(r"%UserProfile%\*"), None);
+        assert_eq!(map_path(r"%UserProfile%\*\Foo"), None);
+        assert_eq!(map_path(r"%UserProfile%\Doc*\Foo"), None);
+        // A wildcard further down stays allowed: the first segment is literal.
+        assert_eq!(
+            map_path(r"%UserProfile%\.foo\*\cache").as_deref(),
+            Some(r"%USERPROFILE%\.foo\*\cache")
+        );
+
+        let src =
+            "[GnuCash *]\nFileKey1=%UserProfile%\\*|*.gnucash.*.gnucash;translog.*.log|RECURSE\n";
+        let (converted, report) = convert_with(src, &[], &fake_env);
+        assert!(converted.is_empty());
+        assert_eq!(report.dropped_user_data, 1);
+        assert_eq!(report.user_data_keys, 1);
+
+        // The profile's own top-level files are not user data...
+        let src = "[Vim]\nFileKey1=%UserProfile%|_viminfo\n";
+        let (converted, _) = convert_with(src, &[], &fake_env);
+        assert_eq!(converted[0].rule.paths, vec![r"%USERPROFILE%\_viminfo"]);
+        // ...but the same root walked recursively is every folder under it.
+        let src = "[Logs]\nFileKey1=%UserProfile%|*.log|RECURSE\n";
+        let (converted, report) = convert_with(src, &[], &fake_env);
+        assert!(converted.is_empty());
+        assert_eq!(report.dropped_user_data, 1);
+    }
+
     /// The whole key goes, and the entry with it when nothing else survives.
     #[test]
     fn a_user_data_file_key_is_dropped_and_counted_apart() {
@@ -1105,7 +1153,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         assert_eq!(report.retained, 1);
         assert_eq!(report.app_content_keys, 2);
         assert_eq!(report.dropped_app_content, 0);
-        assert_eq!(converted[0].rule.paths, vec![r"%LOCALAPPDATA%\App\Cache\**\*"]);
+        assert_eq!(
+            converted[0].rule.paths,
+            vec![r"%LOCALAPPDATA%\App\Cache\**\*"]
+        );
 
         // Nothing else left: the entry goes too, under its own counter.
         let src = "[Updater]\nFileKey1=%LocalAppData%\\Vortex-Updater\\*|*|REMOVESELF\n";
@@ -1125,7 +1176,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         let (converted, report) = convert_with(src, &[], &fake_env);
         assert_eq!(report.retained, 1);
         assert_eq!(report.app_content_keys, 0);
-        assert_eq!(converted[0].rule.paths, vec![r"%LOCALAPPDATA%\A\packages\*.log"]);
+        assert_eq!(
+            converted[0].rule.paths,
+            vec![r"%LOCALAPPDATA%\A\packages\*.log"]
+        );
     }
 
     /// The prefix denies a directory and its children, never a sibling that
@@ -1189,7 +1243,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         assert_eq!(rule.category, "Applications");
         assert_eq!(rule.risk, crate::rules::Risk::Medium);
         assert!(!rule.default_checked);
-        assert_eq!(rule.note.as_deref(), Some("This deletes the saved sessions."));
+        assert_eq!(
+            rule.note.as_deref(),
+            Some("This deletes the saved sessions.")
+        );
         assert_eq!(
             rule.paths,
             vec![
@@ -1221,7 +1278,8 @@ FileKey1=%AppData%\\Cafe|*.*\r
     /// the entry goes instead.
     #[test]
     fn an_exclude_we_cannot_represent_drops_the_whole_entry() {
-        let src = "[A]\nFileKey1=%LocalAppData%\\A|*.*\nExcludeKey1=FILE|%ProgramFiles%\\A|keep.dat\n";
+        let src =
+            "[A]\nFileKey1=%LocalAppData%\\A|*.*\nExcludeKey1=FILE|%ProgramFiles%\\A|keep.dat\n";
         let (converted, report) = convert_with(src, &[], &fake_env);
         assert!(converted.is_empty());
         assert_eq!(report.dropped_variable, 1);
@@ -1348,10 +1406,7 @@ FileKey1=%AppData%\\Cafe|*.*\r
         let (converted, _) = convert_with(src, &[], &fake_env);
         assert_eq!(
             converted[0].rule.exclude,
-            vec![
-                r"%LOCALAPPDATA%\A\keep\**\*",
-                r"%LOCALAPPDATA%\A\keep.dat",
-            ]
+            vec![r"%LOCALAPPDATA%\A\keep\**\*", r"%LOCALAPPDATA%\A\keep.dat",]
         );
     }
 
@@ -1496,7 +1551,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         std::fs::create_dir(dir.path().join("Empty")).unwrap();
 
         assert!(detect_file_exists_with(r"%LocalAppData%\App", &lookup));
-        assert!(detect_file_exists_with(r"%LocalAppData%\App\x.dat", &lookup));
+        assert!(detect_file_exists_with(
+            r"%LocalAppData%\App\x.dat",
+            &lookup
+        ));
         // A trailing `\*` means "any child": the empty directory does not
         // count as an installed application.
         assert!(detect_file_exists_with(r"%LocalAppData%\App\*", &lookup));
@@ -1552,7 +1610,10 @@ FileKey1=%AppData%\\Cafe|*.*\r
         ));
         assert!(!detect_file_exists_with(r"%LocalAppData%\Nope*", &lookup));
         // `*` in a middle segment, not trailing the last one: fail closed.
-        assert!(!detect_file_exists_with(r"%LocalAppData%\*\Bridge", &lookup));
+        assert!(!detect_file_exists_with(
+            r"%LocalAppData%\*\Bridge",
+            &lookup
+        ));
     }
 
     /// `%LocalAppData%\*` has no literal segment between the variable and the

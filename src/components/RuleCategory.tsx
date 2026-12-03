@@ -9,7 +9,12 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { useI18n } from "@/i18n";
-import type { ExclusionScope, RuleSummary, ScanResult } from "@/lib/api";
+import {
+  remainingAfterExclusions,
+  type ExclusionScope,
+  type RuleSummary,
+  type ScanResult,
+} from "@/lib/api";
 import { ruleCategory, ruleDescription, ruleLabel } from "@/lib/rule-i18n";
 
 /// Community rules carry a `winapp2.` id. The attribution is rendered only when
@@ -28,11 +33,13 @@ const WINAPP2_URL = "https://github.com/MoscaDotTo/Winapp2";
 function ExcludeButton({
   testId,
   label,
+  disabled,
   onClick,
   children,
 }: {
   testId: string;
   label: string;
+  disabled: boolean;
   onClick: () => void;
   children: React.ReactNode;
 }) {
@@ -42,6 +49,7 @@ function ExcludeButton({
       data-testid={testId}
       aria-label={label}
       title={label}
+      disabled={disabled}
       onClick={onClick}
       className="shrink-0 cursor-pointer rounded p-1 text-muted-foreground opacity-0 outline-none transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-3 focus-visible:ring-ring group-hover:opacity-100 motion-reduce:transition-none"
     >
@@ -57,10 +65,12 @@ export function RuleCategory({
   rules: catRules,
   results,
   catBytes,
+  catExact,
   open,
   selected,
   openPaths,
   excluded,
+  disabled,
   onToggleCategory,
   onToggleRule,
   onTogglePaths,
@@ -69,7 +79,11 @@ export function RuleCategory({
   category: string;
   rules: RuleSummary[];
   results: ScanResult[] | null;
+  /// What the category's rules are now expected to free, net of exclusions —
+  /// the same figure the hero sums — and whether it is exact or only an upper
+  /// bound (see `remainingAfterExclusions`).
   catBytes: number;
+  catExact: boolean;
   open: boolean;
   selected: Set<string>;
   openPaths: Set<string>;
@@ -78,6 +92,11 @@ export function RuleCategory({
   /// end resolves to a path, so removing an entry from `result.paths` would
   /// shift every later index onto the wrong file.
   excluded: Map<string, Set<number>>;
+  /// An Analyze or a Clean is running. Every control in the category is
+  /// disabled, not merely out of the pointer's reach: an Exclude pressed from
+  /// the keyboard at the end of a scan would send an index into the list the
+  /// back end is rewriting, and could name another file.
+  disabled: boolean;
   onToggleCategory: () => void;
   onToggleRule: (id: string) => void;
   onTogglePaths: (id: string) => void;
@@ -95,7 +114,7 @@ export function RuleCategory({
     <section className="flex flex-col gap-1.5" aria-labelledby={headingId}>
       <div
         className="flex cursor-pointer items-center justify-between gap-6 rounded px-1 py-1 outline-none hover:bg-accent"
-        onClick={onToggleCategory}
+        onClick={disabled ? undefined : onToggleCategory}
       >
         <h2 className="contents" id={headingId}>
           <button
@@ -106,6 +125,7 @@ export function RuleCategory({
             /// (hidden, not unmounted) while folded, so the id this points at
             /// always resolves.
             aria-controls={listId}
+            disabled={disabled}
             className="flex min-w-0 items-center gap-1.5 rounded text-left outline-none focus-visible:ring-3 focus-visible:ring-ring"
           >
             <ChevronRight
@@ -123,7 +143,13 @@ export function RuleCategory({
           {results && (
             <>
               {" · "}
-              <span className="font-mono tnum">{formatBytes(catBytes)}</span>
+              {catExact ? (
+                <span className="font-mono tnum">{formatBytes(catBytes)}</span>
+              ) : (
+                tx("clean.upTo", {
+                  bytes: <span className="font-mono tnum">{formatBytes(catBytes)}</span>,
+                })
+              )}
             </>
           )}
         </p>
@@ -136,11 +162,14 @@ export function RuleCategory({
         {open && catRules.map((rule, index) => {
               const result = (results ?? []).find((r) => r.rule_id === rule.id);
               const unavailable = rule.unavailable_reason;
-              // The file count drops by what was just excluded; the byte total
-              // does NOT. A scan result carries no per-file size, so there is
-              // nothing to subtract — inventing one would be worse than saying
-              // the figure is stale, which is what the hint below does.
-              const justExcluded = excluded.get(rule.id)?.size ?? 0;
+              // Net of what was excluded since the last Analyze, the way the
+              // hero counts it. The file count drops exactly; the bytes only
+              // when nothing is left, since a scan result carries no per-file
+              // size — otherwise they stay as an "up to", which the hint below
+              // explains.
+              const remaining = result
+                ? remainingAfterExclusions(result, excluded.get(rule.id))
+                : null;
               const label = ruleLabel(rule, language);
               const description = ruleDescription(rule, language);
               return (
@@ -153,7 +182,7 @@ export function RuleCategory({
                       id={rule.id}
                       aria-label={label}
                       checked={selected.has(rule.id)}
-                      disabled={!!unavailable}
+                      disabled={!!unavailable || disabled}
                       onCheckedChange={() => onToggleRule(rule.id)}
                     />
                     <span
@@ -162,7 +191,7 @@ export function RuleCategory({
                           ? "min-w-0 flex-1 truncate text-sm text-muted-foreground"
                           : "min-w-0 flex-1 cursor-pointer truncate text-sm select-none"
                       }
-                      onClick={() => !unavailable && onToggleRule(rule.id)}
+                      onClick={() => !unavailable && !disabled && onToggleRule(rule.id)}
                     >
                       {label}
                     </span>
@@ -183,7 +212,7 @@ export function RuleCategory({
                         {t("rules.allVolumes")}
                       </Badge>
                     )}
-                    {result && (
+                    {result && remaining && (
                       <div
                         data-testid={`result-${rule.id}`}
                         className="flex shrink-0 items-baseline gap-3"
@@ -205,21 +234,33 @@ export function RuleCategory({
                             {t("rules.cached")}
                           </span>
                         )}
+                        {/* At least as wide as before, so the exact figures
+                            stay aligned; an "up to" grows to the left. */}
                         <span
+                          data-testid={`bytes-${rule.id}`}
                           className={cn(
-                            "w-24 text-right font-mono tnum text-sm",
-                            justExcluded > 0 && "text-muted-foreground",
+                            "min-w-24 text-right text-sm whitespace-nowrap",
+                            !remaining.exact && "text-muted-foreground",
                           )}
                         >
-                          {formatBytes(result.total_bytes)}
+                          {remaining.exact ? (
+                            <span className="font-mono tnum">
+                              {formatBytes(remaining.bytes)}
+                            </span>
+                          ) : (
+                            tx("clean.upTo", {
+                              bytes: (
+                                <span className="font-mono tnum">
+                                  {formatBytes(remaining.bytes)}
+                                </span>
+                              ),
+                            })
+                          )}
                         </span>
                         <span className="w-20 text-right font-mono tnum text-sm text-muted-foreground">
-                          {/* One index per excluded row, and `file_count` is
-                              that same list's length, so this cannot go
-                              negative. */}
-                          {formatCount(result.file_count - justExcluded)}
+                          {formatCount(remaining.files)}
                           <span className="sr-only">
-                            {tn("rules.filesSr", result.file_count - justExcluded)}
+                            {tn("rules.filesSr", remaining.files)}
                           </span>
                         </span>
                       </div>
@@ -233,7 +274,7 @@ export function RuleCategory({
                       {t("rules.unavailable", { reason: unavailable })}
                     </p>
                   )}
-                  {justExcluded > 0 && (
+                  {remaining && !remaining.exact && (
                     <p
                       data-testid={`stale-${rule.id}`}
                       className="px-4 pb-3 pl-11 text-xs text-muted-foreground"
@@ -263,6 +304,7 @@ export function RuleCategory({
                     <Collapsible
                       open={openPaths.has(rule.id)}
                       onOpenChange={() => onTogglePaths(rule.id)}
+                      disabled={disabled}
                     >
                       <CollapsibleTrigger
                         data-testid={`toggle-paths-${rule.id}`}
@@ -315,6 +357,7 @@ export function RuleCategory({
                                     path: p,
                                     label,
                                   })}
+                                  disabled={disabled}
                                   onClick={() => onExclude(rule.id, index, "file")}
                                 >
                                   <FileX aria-hidden="true" className="size-3.5" />
@@ -325,6 +368,7 @@ export function RuleCategory({
                                     path: p,
                                     label,
                                   })}
+                                  disabled={disabled}
                                   onClick={() => onExclude(rule.id, index, "folder")}
                                 >
                                   <FolderX aria-hidden="true" className="size-3.5" />

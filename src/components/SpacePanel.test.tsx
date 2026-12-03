@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const api = {
@@ -135,6 +135,21 @@ describe("SpacePanel", () => {
     render(<SpacePanel />);
     await measure();
     expect(screen.getByTestId("space-skipped-roots")).toHaveTextContent("Videos");
+  });
+
+  /// `busy` takes a render to disable the button: two clicks landing inside
+  /// that gap both started a measurement.
+  it("starts one measurement for a double click", () => {
+    api.spaceScan.mockImplementation(() => new Promise(() => {}));
+    render(<SpacePanel />);
+    const button = screen.getByRole("button", { name: "Measure" });
+
+    act(() => {
+      button.click();
+      button.click();
+    });
+
+    expect(api.spaceScan).toHaveBeenCalledTimes(1);
   });
 
   it("says so when the measurement fails", async () => {

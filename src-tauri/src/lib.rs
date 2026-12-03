@@ -127,6 +127,19 @@ pub fn run() {
     });
 
     tauri::Builder::default()
+        // First, as the plugin requires. A second launch focuses this window
+        // instead of opening another: the operation permit that refuses a
+        // Clean during a Clean, and the lock around every exclusions update,
+        // only exist inside one process. The command line is answered before
+        // this builder and is not affected.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            use tauri::Manager;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         // Empty until the user asks for a sandbox in Settings: the engine runs
         // against the real profile, as it always has.
         .manage(commands::SandboxState::default())

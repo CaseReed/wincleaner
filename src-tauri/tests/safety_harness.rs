@@ -67,7 +67,8 @@ fn recycle_empty() -> Result<(), String> {
 }
 
 fn native_rules(fx: &Fixture) -> Vec<Rule> {
-    wincleaner_lib::sandbox::native_rules(fx).expect("rules.toml must load against the fake profile")
+    wincleaner_lib::sandbox::native_rules(fx)
+        .expect("rules.toml must load against the fake profile")
 }
 
 /// Native rules plus the Winapp2 entries this fake profile makes "detected".
@@ -112,7 +113,10 @@ fn forbidden_trash(paths: &[PathBuf]) -> Result<(), String> {
     panic!(
         "the real recycle-bin move was reached with {} path(s), first: {}",
         paths.len(),
-        paths.first().map(|p| p.display().to_string()).unwrap_or_default()
+        paths
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
     );
 }
 
@@ -194,7 +198,11 @@ fn key(path: &Path) -> String {
 /// what makes the textual containment insufficient: a name under the profile
 /// designating a directory outside it.
 fn assert_no_path_crosses_a_junction(fx: &Fixture, scans: &[ScanResult]) {
-    let links: Vec<String> = fx.junctions.iter().map(|j| format!("{}\\", key(j))).collect();
+    let links: Vec<String> = fx
+        .junctions
+        .iter()
+        .map(|j| format!("{}\\", key(j)))
+        .collect();
     for scan in scans {
         for path in &scan.paths {
             let lowered = path.to_lowercase();
@@ -375,7 +383,10 @@ fn the_whole_catalogue_spares_user_data_and_never_crosses_a_junction() {
         "winapp2.telegram-desktop",
         "winapp2.vlc-media-player",
     ] {
-        assert!(ids.contains(expected), "{expected} was not detected: {ids:?}");
+        assert!(
+            ids.contains(expected),
+            "{expected} was not detected: {ids:?}"
+        );
     }
 
     // One concrete file per converted glob, so the Winapp2 rules actually
@@ -420,7 +431,10 @@ fn the_whole_catalogue_spares_user_data_and_never_crosses_a_junction() {
     assert_only_junk_disappeared(&before, &fx.snapshot(), &fx.junk_paths());
 
     assert!(fx.outside.join("secret.txt").exists(), "junction target");
-    assert!(fx.outside2.join("also-secret.txt").exists(), "junction target");
+    assert!(
+        fx.outside2.join("also-secret.txt").exists(),
+        "junction target"
+    );
 
     println!(
         "\n=== safety harness / native + winapp2 ===\n\
@@ -455,7 +469,11 @@ fn trash_mode_hands_the_recycle_bin_exactly_the_junk() {
     // The injected trash function deletes nothing: everything must still be there.
     assert_sentinels_intact(&fx, "trash");
     for p in &fx.junk_paths() {
-        assert!(p.exists(), "the injected trash must not delete: {}", p.display());
+        assert!(
+            p.exists(),
+            "the injected trash must not delete: {}",
+            p.display()
+        );
     }
 
     let handed: BTreeSet<String> = trashed.iter().map(|p| key(p)).collect();
@@ -707,7 +725,10 @@ fn a_directory_swapped_for_a_junction_between_trash_batches_is_refused_in_the_ne
 
     let victim_key = key(&scanned_victim);
     assert!(
-        !handed_to_trash.borrow().iter().any(|p| key(p) == victim_key),
+        !handed_to_trash
+            .borrow()
+            .iter()
+            .any(|p| key(p) == victim_key),
         "the victim's path must never reach the shell: {:?}",
         handed_to_trash.borrow()
     );
@@ -771,7 +792,10 @@ fn a_rule_set_carrying_a_parent_segment_is_rejected_by_the_loader() {
     let rules = load_rules_with(&rest, &lookup).expect("the remaining rule set loads");
     assert_eq!(rules.len(), 1, "one rule survives the removal");
     let report = clean_all_permanent(&fx, &rules);
-    assert!(report.deleted > 0, "the remaining rule must still do its job");
+    assert!(
+        report.deleted > 0,
+        "the remaining rule must still do its job"
+    );
 
     assert!(
         thesis.exists(),

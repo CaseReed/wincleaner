@@ -56,19 +56,9 @@ pub fn load(path: &Path) -> Option<Cached> {
 /// exactly as `exclusions::save` does, so a crash mid-write leaves the previous
 /// entry rather than a half-written one.
 pub fn save(path: &Path, entry: &Cached) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|err| format!("{} cannot be created: {err}", dir.display()))?;
-    }
     let body = toml::to_string_pretty(entry)
         .map_err(|err| format!("the measurement cannot be serialised: {err}"))?;
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, body)
-        .map_err(|err| format!("{} cannot be written: {err}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{} cannot be replaced: {err}", path.display())
-    })
+    crate::paths::write_atomically(path, &body)
 }
 
 /// The fingerprint of the bin as it stands right now, or `None` when it cannot
@@ -130,7 +120,7 @@ fn fixed_drives() -> Vec<String> {
 /// directory inside every `$Recycle.Bin`. Read off the process token, so it
 /// needs no account name and no extra dependency.
 fn current_user_sid() -> Option<String> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -142,7 +132,15 @@ fn current_user_sid() -> Option<String> {
         // First call sizes the buffer: it is expected to fail with
         // ERROR_INSUFFICIENT_BUFFER, which is why its result is dropped.
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-        let mut buffer = vec![0u8; needed as usize];
+        // `u64` words, not bytes: the buffer is read back as a `TOKEN_USER`,
+        // which holds pointers, and a `Vec<u8>` promises one-byte alignment
+        // only.
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        if words == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buffer = vec![0u64; words];
         let queried = GetTokenInformation(
             token,
             TokenUser,
@@ -239,7 +237,10 @@ mod tests {
 
     /// A query that counts its calls, so "did the cache reach the shell" is an
     /// assertion and not an inference from timing.
-    fn counting(calls: &Cell<u32>, answer: (u64, u64)) -> impl Fn() -> Result<(u64, u64), String> + '_ {
+    fn counting(
+        calls: &Cell<u32>,
+        answer: (u64, u64),
+    ) -> impl Fn() -> Result<(u64, u64), String> + '_ {
         move || {
             calls.set(calls.get() + 1);
             Ok(answer)
@@ -253,7 +254,9 @@ mod tests {
         let calls = Cell::new(0);
         let cache = CachedRecycle::with(Some(store.clone()), Some("fp-1".into()));
 
-        let got = cache.query(&counting(&calls, (110_553, 19_000_000_000))).unwrap();
+        let got = cache
+            .query(&counting(&calls, (110_553, 19_000_000_000)))
+            .unwrap();
         assert_eq!(got, (110_553, 19_000_000_000));
         assert_eq!(calls.get(), 1);
         assert!(!cache.was_cached());
@@ -337,7 +340,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = dir.path().join(RECYCLE_CACHE_FILE);
         let cache = CachedRecycle::with(Some(store.clone()), Some("fp-1".into()));
-        assert!(cache.query(&|| Err("SHQueryRecycleBinW failed".into())).is_err());
+        assert!(cache
+            .query(&|| Err("SHQueryRecycleBinW failed".into()))
+            .is_err());
         assert!(load(&store).is_none());
     }
 
