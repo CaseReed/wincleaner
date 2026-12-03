@@ -1,10 +1,41 @@
 //! Dedicated, opt-in WebView2/IPC test. It cannot switch to a real profile:
 //! SandboxState is initialized before the webview, and no leave command exists.
 //! Not built or bundled by the normal application build.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::Manager;
-use wincleaner_lib::{analysis, commands};
+use wincleaner_lib::{analysis, commands, navigation_allowed, navigation_policy};
+
+/// Where the page tries to go once loaded. `.invalid` never resolves: even a
+/// policy that let it through would send nothing anywhere.
+const NAVIGATION_PROBE: &str = "https://example.invalid/";
+
+/// What the host saw of the navigation probe: whether the page attempted it,
+/// and every page that actually loaded. The application's own policy, not this
+/// harness, decides whether the attempt goes through.
+#[derive(Clone, Default)]
+struct Navigation {
+    probed: Arc<AtomicBool>,
+    attempted: Arc<AtomicBool>,
+    loaded: Arc<Mutex<Vec<String>>>,
+}
+
+impl Navigation {
+    fn verdict(&self) -> Result<(), String> {
+        if !self.attempted.load(Ordering::SeqCst) {
+            return Err("the navigation probe never reached the webview".into());
+        }
+        let loaded = self.loaded.lock().unwrap();
+        match loaded
+            .iter()
+            .find(|url| !tauri::Url::parse(url).is_ok_and(|url| navigation_allowed(&url, None)))
+        {
+            Some(url) => Err(format!("the webview loaded a page outside the app: {url}")),
+            None => Ok(()),
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 struct Outcome(Arc<Mutex<Option<Result<(), String>>>>);
@@ -35,8 +66,11 @@ fn run() -> Result<(), String> {
     let data_directory = std::path::PathBuf::from(&summary.root).join("webview-data");
     let outcome = Outcome::default();
     let observed = outcome.clone();
+    let navigation = Navigation::default();
+    let watched = navigation.clone();
     let (watchdog_stop, watchdog_wait) = std::sync::mpsc::channel();
     let app = tauri::Builder::default()
+        .plugin(navigation_policy())
         .manage(sandbox.clone())
         .manage(commands::LastPaths::default())
         .manage(outcome)
@@ -49,6 +83,7 @@ fn run() -> Result<(), String> {
                 }
             });
             println!("Native smoke: creating hidden WebView2 window");
+            let attempts = navigation.clone();
             tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -57,7 +92,32 @@ fn run() -> Result<(), String> {
             .title("WinCleaner native smoke")
             .visible(false)
             .data_directory(data_directory)
-            .on_page_load(|_, _| println!("Native smoke: test page load event"))
+            // Runs before the plugin hooks and lets every navigation through
+            // to them: it only records that the probe was attempted.
+            .on_navigation(move |url| {
+                if url.as_str() == NAVIGATION_PROBE {
+                    attempts.attempted.store(true, Ordering::SeqCst);
+                }
+                true
+            })
+            .on_page_load(move |window, payload| {
+                use tauri::webview::PageLoadEvent;
+                println!("Native smoke: test page load event");
+                if payload.event() != PageLoadEvent::Started {
+                    navigation
+                        .loaded
+                        .lock()
+                        .unwrap()
+                        .push(payload.url().to_string());
+                }
+                // Once, from the page itself, as a compromised script would:
+                // were it allowed, the smoke page would be gone with no verdict.
+                if payload.event() == PageLoadEvent::Finished
+                    && !navigation.probed.swap(true, Ordering::SeqCst)
+                {
+                    let _ = window.eval(format!("location.assign('{NAVIGATION_PROBE}')"));
+                }
+            })
             .build()?;
             Ok(())
         })
@@ -89,6 +149,8 @@ fn run() -> Result<(), String> {
                 if exit_code != 0 {
                     return Err(format!("WebView returned exit code {exit_code}"));
                 }
+                watched.verdict()?;
+                println!("Native smoke: navigation to {NAVIGATION_PROBE} refused");
                 // Check on the host too: a frontend transport failure must never
                 // turn an unverified native run into a passing smoke result.
                 let ids = vec!["windows.temp".into(), "windows.thumbnails".into()];

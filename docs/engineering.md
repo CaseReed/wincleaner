@@ -276,6 +276,12 @@ repository root.
   covers Vite HMR. Capabilities limited to `core:event:default` +
   `core:window:allow-set-theme`. `src/lib/tauri-config.test.ts` fails if the
   policy is loosened.
+- The CSP does not cover top-level navigation. The `navigation-policy` plugin
+  (`lib.rs::navigation_policy`) refuses any navigation whose origin is not
+  `http://tauri.localhost`, plus `devUrl` only where Tauri loads it
+  (`tauri::is_dev()`). It is a plugin hook so the `tauri.conf.json` window is
+  covered too; `npm run test:native` has the page attempt a navigation and
+  fails if it goes through.
 - Fonts and icons are embedded (fontsource, lucide).
 - Heavy commands (`scan`, `clean`, startup) run `async` + `spawn_blocking`: a
   sync command blocks the window.

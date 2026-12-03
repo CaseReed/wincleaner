@@ -47,6 +47,37 @@ fn show_startup_error(message: &str) {
     }
 }
 
+/// Whether the webview may navigate to `url`: the bundled front end, served on
+/// Windows from `http://tauri.localhost`, and `dev_url` when Tauri itself loads
+/// the dev server. The CSP governs what a page fetches, not where the window
+/// goes: without this check, a compromised front end could carry data away in
+/// a top-level navigation, or swap the window for a remote page dressed as
+/// WinCleaner. `about:`, `data:`, `file:` and every other origin are refused.
+pub fn navigation_allowed(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+    let app =
+        url.scheme() == "http" && url.host_str() == Some("tauri.localhost") && url.port().is_none();
+    app || dev_url.is_some_and(|dev| dev.origin() == url.origin())
+}
+
+/// `navigation_allowed` on every navigation of every webview. A plugin hook
+/// rather than a per-window handler: it also covers the window created from
+/// `tauri.conf.json`, which no builder of ours ever sees. `devUrl` counts only
+/// where Tauri loads it (`tauri::is_dev`, the build without the
+/// `custom-protocol` feature); a bundled release never trusts localhost.
+pub fn navigation_policy<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("navigation-policy")
+        .on_navigation(|webview, url| {
+            use tauri::Manager;
+            let dev_url = if tauri::is_dev() {
+                webview.config().build.dev_url.as_ref()
+            } else {
+                None
+            };
+            navigation_allowed(url, dev_url)
+        })
+        .build()
+}
+
 /// How long the window close waits for the sandbox to be removed. Long enough
 /// for a few hundred small files under `%TEMP%`, short enough that a user who
 /// clicks the cross does not think the application has hung: past it, the
@@ -143,6 +174,7 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
+        .plugin(navigation_policy())
         // Empty until the user asks for a sandbox in Settings: the engine runs
         // against the real profile, as it always has.
         .manage(commands::SandboxState::default())
@@ -202,5 +234,44 @@ mod tests {
         assert!(msg.starts_with("WinCleaner cannot start"));
         assert!(msg.contains("rules.toml"));
         assert!(msg.contains("%WINDIR%"));
+    }
+
+    #[test]
+    fn the_webview_navigates_only_to_the_app_and_the_dev_server() {
+        let url = |s: &str| tauri::Url::parse(s).unwrap();
+        for allowed in [
+            "http://tauri.localhost/",
+            "http://tauri.localhost/index.html#/space",
+            "http://tauri.localhost:80/assets/x.js",
+        ] {
+            assert!(navigation_allowed(&url(allowed), None), "{allowed}");
+        }
+        for refused in [
+            "https://tauri.localhost/",
+            "http://tauri.localhost:8080/",
+            "http://evil.tauri.localhost/",
+            "http://tauri.localhost.example.com/",
+            "https://example.com/?data=leak",
+            "http://localhost:1420/",
+            "about:blank",
+            "data:text/html,<p>x</p>",
+            "file:///C:/Windows/win.ini",
+            "tauri://localhost/",
+        ] {
+            assert!(!navigation_allowed(&url(refused), None), "{refused}");
+        }
+        let dev = url("http://localhost:1420");
+        assert!(navigation_allowed(
+            &url("http://localhost:1420/"),
+            Some(&dev)
+        ));
+        assert!(!navigation_allowed(
+            &url("http://localhost:1421/"),
+            Some(&dev)
+        ));
+        assert!(!navigation_allowed(
+            &url("https://localhost:1420/"),
+            Some(&dev)
+        ));
     }
 }
