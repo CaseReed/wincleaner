@@ -322,7 +322,9 @@ mod tests {
     #[test]
     fn the_comparison_ignores_ascii_case() {
         let got = pattern_for(r"c:\users\JO\appdata\local\temp\x.tmp", Scope::File, &env).unwrap();
-        assert_eq!(got, r"%LOCALAPPDATA%\Temp\x.tmp");
+        // The variable absorbs the prefix whatever its case; the relative part
+        // is kept as the path spelled it, and glob matching is case-insensitive.
+        assert_eq!(got, r"%LOCALAPPDATA%\temp\x.tmp");
     }
 
     /// A Remote Desktop session gets its own `%TEMP%` under the shared one.
