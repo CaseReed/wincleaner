@@ -28,7 +28,7 @@ vi.mock("@/lib/api", async () => {
   };
 });
 
-vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() } }));
 
 import { toast } from "sonner";
 const toastError = vi.mocked(toast.error);
@@ -328,6 +328,7 @@ describe("SpacePanel", () => {
     expect(screen.queryByTestId("space-error")).toBeNull();
     expect(toastError).not.toHaveBeenCalled();
     expect(screen.getByTestId("space-announcement")).toHaveTextContent("Measurement cancelled.");
+    expect(toast.info).toHaveBeenCalledWith("Measurement cancelled. The previous results, if any, are unchanged.");
   });
 
   it("refuses to start a measurement while another engine operation is active", async () => {

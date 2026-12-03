@@ -345,7 +345,7 @@ export const fr: Dictionary = {
   "space.shownFolders.other": "{count} dossiers",
   "space.noMatches": "Aucun élément mesuré ne correspond à ces filtres.",
   "space.topLimit": "Jusqu’à 100 fichiers et 20 dossiers pour l’emplacement actuel. Explorez un dossier pour mesurer son contenu.",
-  "space.measuredAt": "Mesure à {time}",
+  "space.measuredAt": "Mesuré à {time}",
   "space.fileCount": "Fichiers mesurés",
   "space.folderCount": "Emplacements mesurés",
   "space.root.downloads": "Téléchargements",

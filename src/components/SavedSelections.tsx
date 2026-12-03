@@ -19,6 +19,10 @@ interface SavedSelectionsProps {
   disabled?: boolean;
 }
 
+function selectionKey(ids: Set<string>): string {
+  return [...ids].sort().join("\n");
+}
+
 /** Switching profiles discards the open form as well as its stored list. */
 export function SavedSelections(props: SavedSelectionsProps) {
   return <SelectionFields key={props.sandbox ? "sandbox" : "profile"} {...props} />;
@@ -32,12 +36,17 @@ function SelectionFields({ rules, selected, onApply, sandbox = false, disabled =
   const [chosen, setChosen] = useState("");
   const [message, setMessage] = useState("");
   const [failed, setFailed] = useState(false);
+  // The selections the message describes: the one on screen when it was
+  // written and, after a load, the one that load applied. Once the checked
+  // rules differ from both, "6 rules selected" is about another selection.
+  const [messageFor, setMessageFor] = useState<string[]>([]);
   const active = selections.find((selection) => selection.name === chosen);
   const replacing = selections.some((selection) => selection.name.toLowerCase() === selectionName(name).toLowerCase());
 
-  function announce(text: string, error = false) {
+  function announce(text: string, error = false, applied?: Set<string>) {
     setFailed(error);
     setMessage(text);
+    setMessageFor(applied ? [selectionKey(selected), selectionKey(applied)] : [selectionKey(selected)]);
   }
 
   function save() {
@@ -62,7 +71,7 @@ function SelectionFields({ rules, selected, onApply, sandbox = false, disabled =
       selected: tn("savedSelections.loadedSelected", reconciled.selected.size),
       removed: tn("savedSelections.loadedRemoved", reconciled.removed),
       unavailable: tn("savedSelections.loadedUnavailable", reconciled.unavailable),
-    }));
+    }), false, reconciled.selected);
   }
 
   function remove() {
@@ -117,7 +126,7 @@ function SelectionFields({ rules, selected, onApply, sandbox = false, disabled =
             <Button variant="ghost" onClick={remove} disabled={disabled || !active}>{t("savedSelections.remove")}</Button>
           </div>
         ) : <p className="text-xs text-muted-foreground">{t("savedSelections.empty")}</p>}
-        {message && <p role={failed ? "alert" : "status"} className="text-xs text-muted-foreground">{message}</p>}
+        {message && messageFor.includes(selectionKey(selected)) && <p role={failed ? "alert" : "status"} className="text-xs text-muted-foreground">{message}</p>}
       </div>
     </details>
   );

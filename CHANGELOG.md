@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Cooperative scan/cleanup cancellation, with partial cleanup reports.
+- Cooperative scan/cleanup cancellation, with partial cleanup reports and an
+  on-screen notice when the analysis, cleanup or Space measurement stops.
 - Named rule selections, reconciled against the current catalogue on load.
 - A local history of the last 20 cleanups, with duration and anonymized export.
 - Protection of a scanned file or folder across all cleaning rules.

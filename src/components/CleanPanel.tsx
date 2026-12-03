@@ -886,6 +886,9 @@ export function CleanPanel({
     } catch (err) {
       if (String(err).includes("operation-cancelled")) {
         setAnnouncement(t("operation.cancelledScan"));
+        // The hero just falls back to "—": without this the screen gives no
+        // sign that the stop it was asked for happened.
+        toast.info(t("operation.cancelledScan"));
       } else {
         // Inline, under the list and the selection, rather than the
         // rules-error screen: the catalogue is fine. The previous results were
@@ -952,8 +955,12 @@ export function CleanPanel({
           bytes: formatBytes(processedBytes),
         })
       );
-      // "Cleaned: 0 B processed" would congratulate the user on nothing.
-      if (!done.cancelled) {
+      // "Cleaned: 0 B processed" would congratulate the user on nothing. A
+      // cancelled clean gets its own toast: its report sits below the rule
+      // list, out of view.
+      if (done.cancelled) {
+        toast.info(t("operation.cancelledClean"));
+      } else {
         toast.success(
           done.deleted === 0 && processedBytes === 0
             ? t("toast.nothingCleaned")
