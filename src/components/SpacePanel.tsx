@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { FolderOpen, HardDrive, Loader2, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { toastError } from "@/lib/errors";
@@ -273,6 +274,7 @@ export function SpacePanel({
         // A stop the user asked for, not a failure: the back end keeps the
         // last result, so its rows and their Explorer handles stay valid.
         setAnnouncement(t("operation.cancelledSpace"));
+        toast.info(t("operation.cancelledSpace"));
       } else {
         setError(String(err));
         setAnnouncement(t("space.error"));

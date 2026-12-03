@@ -44,7 +44,7 @@ vi.mock("@/lib/api", async () => {
 });
 
 vi.mock("sonner", () => ({
-  toast: { success: vi.fn(), error: vi.fn() },
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
 }));
 
 /// Counts the renders of each open path list, by rule; the list itself is the
@@ -140,6 +140,7 @@ describe("CleanPanel", () => {
     api.sandboxVerify.mockReset();
     vi.mocked(toast.error).mockReset();
     vi.mocked(toast.success).mockReset();
+    vi.mocked(toast.info).mockReset();
     api.addExclusion.mockReset().mockResolvedValue({
       rule_id: "windows.temp",
       rule_label: "Temporary files",
@@ -2140,6 +2141,8 @@ describe("CleanPanel", () => {
     expect(screen.getByRole("button", { name: "Stopping after the current operation…" })).toBeDisabled();
     await act(async () => rejectScan("operation-cancelled"));
     expect(screen.getByTestId("scan-announcement")).toHaveTextContent("Analysis cancelled. Analyze again before cleaning.");
+    // Visible too, not only to a screen reader: the hero alone shows "—".
+    expect(toast.info).toHaveBeenCalledExactlyOnceWith("Analysis cancelled. Analyze again before cleaning.");
     expect(screen.queryByTestId("total-bytes")).toBeNull();
     expect(screen.getByRole("button", { name: /^Clean/ })).toBeDisabled();
     expect(api.clean).not.toHaveBeenCalled();
@@ -2173,6 +2176,8 @@ describe("CleanPanel", () => {
     expect(report).toHaveTextContent("4 KB sent to the Recycle Bin");
     expect(report).toHaveTextContent("500 files processed");
     expect(toast.success).not.toHaveBeenCalled();
+    // The report sits below the rule list: the toast is what says it stopped.
+    expect(toast.info).toHaveBeenCalledExactlyOnceWith("Cleanup cancelled. The report shows the files already processed.");
     expect(screen.queryByTestId("total-bytes")).toBeNull();
     expect(screen.getByRole("button", { name: /^Clean/ })).toBeDisabled();
   });

@@ -47,6 +47,22 @@ describe("SavedSelections", () => {
     expect(screen.getByRole("status")).toHaveTextContent("1 rule selected · 1 no longer in the catalogue · 1 unavailable");
   });
 
+  it("drops the status line once the checked rules no longer match it", async () => {
+    saveSelection("Weekly", ["windows.temp"]);
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const { rerender } = render(<SavedSelections rules={RULES} selected={new Set(["chrome.cache"])} onApply={onApply} />);
+    await user.click(screen.getByText("Saved selections"));
+    await user.selectOptions(screen.getByLabelText("Choose a saved selection"), "Weekly");
+    await user.click(screen.getByRole("button", { name: "Load selection" }));
+    // The parent applies the loaded selection: the line still describes it.
+    rerender(<SavedSelections rules={RULES} selected={new Set(["windows.temp"])} onApply={onApply} />);
+    expect(screen.getByRole("status")).toHaveTextContent("1 rule selected");
+    // "Deselect all" elsewhere on the screen: the line is about another selection.
+    rerender(<SavedSelections rules={RULES} selected={new Set()} onApply={onApply} />);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
   it("makes replacement explicit when saving under an existing name", async () => {
     saveSelection("Weekly", ["windows.temp"]);
     const user = userEvent.setup();
