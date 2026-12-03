@@ -122,12 +122,17 @@ describe("AppShell", () => {
     expect(onScreenChange).toHaveBeenCalledWith("clean");
   });
 
-  /// The label says what the press does; `aria-pressed` says what is on now.
-  it("announces the theme toggle state", () => {
+  /// The label says what the press does. A pressed state on top of it would
+  /// read "Switch to light theme, pressed": one or the other, not both.
+  it("names the theme button by what it will do, with no pressed state", () => {
     renderShell();
-    expect(screen.getByTestId("theme-toggle")).toHaveAttribute("aria-pressed", "false");
+    const light = screen.getByTestId("theme-toggle");
+    expect(light).toHaveAccessibleName("Switch to dark theme");
+    expect(light).not.toHaveAttribute("aria-pressed");
     renderShell({ dark: true });
-    expect(screen.getAllByTestId("theme-toggle")[1]).toHaveAttribute("aria-pressed", "true");
+    const dark = screen.getAllByTestId("theme-toggle")[1];
+    expect(dark).toHaveAccessibleName("Switch to light theme");
+    expect(dark).not.toHaveAttribute("aria-pressed");
   });
 
   it("shows no sandbox banner while the engine runs against the real profile", () => {
