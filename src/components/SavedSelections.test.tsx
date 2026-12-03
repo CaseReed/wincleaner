@@ -29,7 +29,7 @@ describe("SavedSelections", () => {
     expect(onApply).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Load selection" }));
     expect(onApply).toHaveBeenCalledExactlyOnceWith(new Set(["windows.temp"]));
-    expect(screen.getByRole("status")).toHaveTextContent("1 rules selected");
+    expect(screen.getByRole("status")).toHaveTextContent("1 rule selected · 0 no longer in the catalogue · 0 unavailable");
     await user.click(screen.getByRole("button", { name: "Delete selection" }));
     expect(readSavedSelections()).toEqual([]);
     expect(screen.getByText("No saved selection yet.")).toBeInTheDocument();
@@ -44,7 +44,7 @@ describe("SavedSelections", () => {
     await user.selectOptions(screen.getByLabelText("Choose a saved selection"), "Older apps");
     await user.click(screen.getByRole("button", { name: "Load selection" }));
     expect(onApply).toHaveBeenCalledWith(new Set(["windows.temp"]));
-    expect(screen.getByRole("status")).toHaveTextContent("1 no longer in the catalogue · 1 unavailable");
+    expect(screen.getByRole("status")).toHaveTextContent("1 rule selected · 1 no longer in the catalogue · 1 unavailable");
   });
 
   it("makes replacement explicit when saving under an existing name", async () => {
@@ -106,6 +106,6 @@ describe("SavedSelections", () => {
     await user.click(screen.getByText("Sélections enregistrées"));
     await user.selectOptions(screen.getByLabelText("Choisir une sélection enregistrée"), "Hebdomadaire");
     await user.click(screen.getByRole("button", { name: "Charger la sélection" }));
-    expect(screen.getByRole("status")).toHaveTextContent("1 absentes du catalogue");
+    expect(screen.getByRole("status")).toHaveTextContent("1 règle sélectionnée · 1 absente du catalogue · 0 indisponible");
   });
 });

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FolderOpen, HardDrive, Loader2, Search } from "lucide-react";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { toastError } from "@/lib/errors";
 import { Badge } from "@/components/ui/badge";
 import {
   Table,
@@ -16,6 +16,7 @@ import { prefersReducedMotion } from "@/components/ReclaimGauge";
 import { useI18n, type TranslationKey } from "@/i18n";
 import { formatDate } from "@/lib/format";
 import {
+  cancelOperation,
   onSpaceProgress,
   spaceReveal,
   spaceExplore,
@@ -135,7 +136,7 @@ function RevealButton({ kind, index, path, scanId, disabled }: { kind: RevealKin
       onClick={() => {
         // The row is stale the moment the file moves: the back end says so,
         // and the toast is where that answer belongs.
-        void spaceReveal(kind, index, scanId).catch((err) => toast.error(String(err)));
+        void spaceReveal(kind, index, scanId).catch((err) => toastError(err, t, "space.revealFailed"));
       }}
     >
       <FolderOpen className="size-4" aria-hidden="true" />
@@ -172,6 +173,9 @@ export function SpacePanel({
   /// second Measure: `busy` takes a render to disable the button, and a fast
   /// double click lands inside that gap.
   const pending = useRef(false);
+  /// The id Cancel reaches the running measurement by; null between them.
+  const activeOperation = useRef<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const overviewMeasuredAt = useRef<Date | null>(null);
   const inSandbox = sandbox !== null;
   const selectedRoot = result?.scope ? result.roots.findIndex((root) => root.path === result.scope?.path) : -1;
@@ -188,9 +192,8 @@ export function SpacePanel({
       if (!pending.current) return;
       setProgress(step);
       setAnnouncement(
-        t("announce.spaceProgress", {
+        tn("announce.spaceProgress", step.total, {
           done: formatCount(step.done),
-          total: formatCount(step.total),
           bytes: formatBytes(step.total_bytes),
         }),
       );
@@ -206,7 +209,7 @@ export function SpacePanel({
       gone = true;
       stop?.();
     };
-  }, [t, formatCount, formatBytes]);
+  }, [tn, formatCount, formatBytes]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase(locale);
@@ -244,6 +247,9 @@ export function SpacePanel({
   async function onMeasure(target?: { kind: ExploreKind; index: number }) {
     if (pending.current || operationDisabled) return;
     pending.current = true;
+    const operationId = crypto.randomUUID();
+    activeOperation.current = operationId;
+    setCancelling(false);
     setBusy(true);
     onBusyChange?.(true);
     setError(null);
@@ -251,25 +257,43 @@ export function SpacePanel({
     setAnnouncement(t("announce.measuring"));
     try {
       const measured = target && result
-        ? await spaceExplore(result.scan_id, target.kind, target.index)
-        : await spaceScan();
+        ? await spaceExplore(result.scan_id, target.kind, target.index, operationId)
+        : await spaceScan(operationId);
       setResult(measured);
       const now = new Date();
       if (!target) overviewMeasuredAt.current = now;
       setMeasuredAt(target?.kind === "overview" ? overviewMeasuredAt.current : now);
       setAnnouncement(
-        t("announce.spaceDone", {
+        tn("announce.spaceDone", measured.scope ? 1 : measured.roots.length, {
           bytes: formatBytes(measured.scope?.bytes ?? measured.roots.reduce((sum, r) => sum + r.bytes, 0)),
-          count: formatCount(measured.scope ? 1 : measured.roots.length),
         }),
       );
     } catch (err) {
-      setError(String(err));
-      setAnnouncement(t("space.error"));
+      if (String(err).includes("operation-cancelled")) {
+        // A stop the user asked for, not a failure: the back end keeps the
+        // last result, so its rows and their Explorer handles stay valid.
+        setAnnouncement(t("operation.cancelledSpace"));
+      } else {
+        setError(String(err));
+        setAnnouncement(t("space.error"));
+      }
     } finally {
+      activeOperation.current = null;
+      setCancelling(false);
       pending.current = false;
       setBusy(false);
       onBusyChange?.(false);
+    }
+  }
+
+  async function requestCancel() {
+    const id = activeOperation.current;
+    if (!id || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelOperation(id);
+    } catch (err) {
+      if (activeOperation.current === id) { setCancelling(false); toastError(err, t, "operation.cancelFailed"); }
     }
   }
 
@@ -326,7 +350,15 @@ export function SpacePanel({
 
           {busy ? (
             <div data-testid="space-status" className="flex flex-col gap-2.5">
-              <div className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted">
+              {/* No value before the first event: the total is not known yet. */}
+              <div
+                role="progressbar"
+                aria-label={t("space.measuring")}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progress ? Math.round(percent) : undefined}
+                className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted"
+              >
                 <div
                   data-testid="space-progress-bar"
                   className="h-full rounded-[5px]"
@@ -358,6 +390,14 @@ export function SpacePanel({
                   t("space.measuring")
                 )}
               </p>
+              <Button
+                variant="outline"
+                className="self-start"
+                disabled={cancelling}
+                onClick={() => void requestCancel()}
+              >
+                {t(cancelling ? "operation.cancelling" : "operation.cancel")}
+              </Button>
             </div>
           ) : result ? (
             <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">

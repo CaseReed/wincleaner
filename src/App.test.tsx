@@ -19,6 +19,8 @@ const { checkForUpdates, sandboxLeave, sandboxStatus, listRules, scan, clean, sp
   addExclusion: vi.fn(),
   removeExclusion: vi.fn(),
 }));
+/// The listener App registers for `close-blocked`, to play the event.
+const closeBlocked = vi.hoisted(() => ({ emit: null as (() => void) | null }));
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
@@ -38,6 +40,10 @@ vi.mock("@/lib/api", async () => {
     listExclusions,
     addExclusion,
     removeExclusion,
+    onCloseBlocked: (cb: () => void) => {
+      closeBlocked.emit = cb;
+      return Promise.resolve(() => {});
+    },
   };
 });
 
@@ -54,6 +60,7 @@ vi.mock("sonner", () => ({
 }));
 
 import App from "./App";
+import { clickConfirm } from "@/test/confirm";
 import { toast } from "sonner";
 import { AUTO_CHECK_KEY, LAST_NOTIFIED_KEY } from "@/lib/updates";
 
@@ -189,7 +196,11 @@ describe("leaving the sandbox when it fails", () => {
 
     await leaveOnce();
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("The sandbox could not be left.", {
+        description: "The sandbox is still active: …",
+      }),
+    );
     await waitFor(() => expect(sandboxStatus).toHaveBeenCalledTimes(2));
     expect(screen.getByTestId("sandbox-banner")).toBeInTheDocument();
   });
@@ -261,6 +272,26 @@ describe("the Cleanup screen across a navigation", () => {
     },
   ];
 
+  /// The back end refuses the close while a Clean deletes. Without a word the
+  /// close button would seem dead; the toast says why and leads to Cancel.
+  it("explains a refused close and leads back to the cleanup", async () => {
+    const user = userEvent.setup();
+    stubPrefersDark(false);
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await screen.findByRole("heading", { name: "Settings" });
+    await waitFor(() => expect(closeBlocked.emit).not.toBeNull());
+
+    act(() => closeBlocked.emit!());
+    expect(toast.info).toHaveBeenCalledWith(
+      "WinCleaner can’t close while the cleanup is deleting files. Close it again once the cleanup has finished, or cancel the operation to stop at the next file.",
+      expect.objectContaining({ id: "close-blocked", action: expect.objectContaining({ label: "View" }) }),
+    );
+    const action = (vi.mocked(toast.info).mock.lastCall?.[1] as unknown as { action: { onClick: () => void } }).action;
+    act(() => action.onClick());
+    expect(screen.getByRole("button", { name: "Cleanup" })).toHaveAttribute("aria-current", "page");
+  });
+
   it("keeps the analysis and the selection after a trip to Settings", async () => {
     const user = userEvent.setup();
     stubPrefersDark(false);
@@ -326,7 +357,7 @@ describe("the Cleanup screen across a navigation", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: "Clean 2 KB" }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await waitFor(() => expect(clean).toHaveBeenCalledTimes(1));
 
     await user.click(screen.getByRole("button", { name: "Settings" }));
@@ -358,7 +389,7 @@ describe("the Cleanup screen across a navigation", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: "Clean 2 KB" }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await screen.findByTestId("clean-report");
 
     await user.click(screen.getByRole("button", { name: "Settings" }));

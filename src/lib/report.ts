@@ -106,7 +106,7 @@ export function buildReportData(
 /// (`rules.toml`/Winapp2) and stay untranslated, same as everywhere else the
 /// application shows a rule label.
 export function buildReportText(data: ReportData, i18n: I18n): string {
-  const { t, formatBytes, formatCount, locale, language } = i18n;
+  const { t, tn, formatBytes, locale, language } = i18n;
   const date = new Intl.DateTimeFormat(locale, {
     dateStyle: "medium",
     timeStyle: "short",
@@ -126,17 +126,16 @@ export function buildReportText(data: ReportData, i18n: I18n): string {
     lines.push(
       t(key, {
         label: ruleLabel(rule, language),
-        files: formatCount(rule.files),
+        files: tn("report.text.files", rule.files),
         bytes: formatBytes(rule.bytes),
-        skipped: formatCount(rule.skipped),
+        skipped: tn("rules.skipped", rule.skipped),
       }),
     );
   }
 
   lines.push(
     "",
-    t("report.text.total", {
-      files: formatCount(data.totalFiles),
+    tn("report.text.total", data.totalFiles, {
       bytes: formatBytes(data.totalBytes),
     }),
     t("report.recycled", { bytes: formatBytes(data.recycledBytes) }),

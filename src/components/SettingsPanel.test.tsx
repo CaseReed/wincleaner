@@ -6,7 +6,9 @@ import { AUTO_CHECK_KEY } from "@/lib/updates";
 import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
 import { SettingsPanel } from "./SettingsPanel";
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/api", async (importOriginal) => ({
+  // The constants (error codes) stay real; every call is a mock.
+  ...(await importOriginal<typeof import("@/lib/api")>()),
   appMode: vi.fn(),
   checkForUpdates: vi.fn(),
   listExclusions: vi.fn(),
@@ -214,6 +216,29 @@ describe("SettingsPanel — updates", () => {
     expect(notes.querySelector("a")).toBeNull();
     expect(screen.getByTestId("update-url")).toHaveTextContent(
       "https://github.com/CaseReed/wincleaner/releases/tag/v0.4.0",
+    );
+  });
+
+  /// The back end now drops a release link that is not a plain release page,
+  /// and a date it cannot read: the newer version is still announced.
+  it("announces a newer version that comes without a link or a date", async () => {
+    mockedCheck.mockResolvedValue(answer({ latest: "0.4.0", is_newer: true, url: null, published_at: null }));
+    render(<SettingsPanel />);
+    await userEvent.click(screen.getByTestId("check-updates"));
+    await waitFor(() =>
+      expect(screen.getByTestId("update-status")).toHaveTextContent("WinCleaner 0.4.0 is available"),
+    );
+    expect(screen.queryByTestId("update-published")).toBeNull();
+    expect(screen.queryByTestId("update-url")).toBeNull();
+    expect(screen.queryByTestId("copy-update-url")).toBeNull();
+  });
+
+  it("says GitHub's answer was unreadable, not that the user is offline", async () => {
+    mockedCheck.mockRejectedValue("malformed");
+    render(<SettingsPanel />);
+    await userEvent.click(screen.getByTestId("check-updates"));
+    await waitFor(() =>
+      expect(screen.getByTestId("update-status")).toHaveTextContent("Could not read GitHub's answer"),
     );
   });
 
@@ -463,6 +488,22 @@ describe("SettingsPanel — updates", () => {
         EXCLUSION.pattern,
       );
       expect(await screen.findByTestId("exclusions-empty")).toBeInTheDocument();
+    });
+
+    /// Entering or leaving the sandbox from this screen switches the store:
+    /// the list on screen must be the new profile's, not the one read first.
+    it("reads the store again when the sandbox is entered or left", async () => {
+      mockedExclusions.mockResolvedValueOnce([EXCLUSION]).mockResolvedValueOnce([]);
+      const { rerender } = render(<SettingsPanel />);
+      const section = await screen.findByTestId("exclusions");
+      expect(await within(section).findByText(EXCLUSION.pattern)).toBeInTheDocument();
+
+      rerender(<SettingsPanel sandbox={SANDBOX} />);
+
+      expect(await within(section).findByTestId("exclusions-empty")).toBeInTheDocument();
+      expect(within(section).queryByText(EXCLUSION.pattern)).not.toBeInTheDocument();
+      expect(mockedExclusions).toHaveBeenCalledTimes(2);
+      expect(mockedRules).toHaveBeenCalledTimes(2);
     });
 
     it("says so when the store cannot be read, instead of showing an empty list", async () => {

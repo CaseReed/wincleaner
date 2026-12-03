@@ -19,6 +19,7 @@ vi.mock("@/lib/api", async () => {
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 import { StartupPanel } from "./StartupPanel";
+import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
 import { toast } from "sonner";
 
 const ENTRIES = [
@@ -47,6 +48,7 @@ const ENTRIES = [
 
 describe("StartupPanel", () => {
   beforeEach(() => {
+    localStorage.clear();
     api.listStartup.mockReset().mockResolvedValue(ENTRIES);
     api.setStartupEnabled.mockReset().mockResolvedValue(undefined);
   });
@@ -67,6 +69,13 @@ describe("StartupPanel", () => {
 
   /// A screen reader names a table before reading a cell of it; without a
   /// caption there was nothing to name.
+  it("agrees the enabled count with its own number", async () => {
+    localStorage.setItem(LANGUAGE_KEY, "fr");
+    api.listStartup.mockResolvedValue(ENTRIES.slice(0, 2));
+    render(<I18nProvider><StartupPanel /></I18nProvider>);
+    expect(await screen.findByText("2 programmes, 1 activé")).toBeInTheDocument();
+  });
+
   it("names the table", async () => {
     render(<StartupPanel />);
     expect(await screen.findByRole("table", { name: "Programs that start with your session" }))
@@ -94,6 +103,10 @@ describe("StartupPanel", () => {
         "OneDrive could not be changed"
       )
     );
+    // The back end's own words are the detail, not the message.
+    expect(toast.error).toHaveBeenLastCalledWith("OneDrive could not be changed", {
+      description: "access denied",
+    });
   });
 
   it("reflects the enabled state of each entry", async () => {
@@ -124,6 +137,13 @@ describe("StartupPanel", () => {
       "aria-disabled",
       "true"
     );
+  });
+
+  it("says it is reading, not that the list is empty, until the first read returns", () => {
+    api.listStartup.mockReturnValue(new Promise(() => {}));
+    render(<StartupPanel />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading startup programs…");
+    expect(screen.queryByTestId("startup-empty")).toBeNull();
   });
 
   it("shows a message when the list is empty", async () => {

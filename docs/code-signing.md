@@ -36,7 +36,9 @@ inputs, never inserted into executable shell text.
 
 With all four secrets, the workflow uploads both installers as a build artifact,
 submits a request through the pinned
-`signpath/github-action-submit-signing-request` action, waits for completion
+`signpath/github-action-submit-signing-request` action (v3; the read-only build
+job grants it `actions: read` and `contents: read`, the permissions SignPath's
+documentation lists for fetching that artifact), waits for completion
 (`wait-for-completion: true`) and retrieves the output into `signed-installers/`.
 The staging helper accepts nested artifact directories but requires exactly one
 expected MSI and one expected NSIS executable. `scripts/verify-signatures.ps1`

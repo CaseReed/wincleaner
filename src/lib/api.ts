@@ -230,6 +230,14 @@ export function onCleanProgress(
   return listen<CleanProgress>("clean-progress", (event) => cb(event.payload));
 }
 
+/// The window refused to close because a Clean is deleting
+/// (`src-tauri/src/lib.rs::CLOSE_BLOCKED_EVENT`, no payload). Without a
+/// listener the close button would seem dead. Same contract as
+/// `onScanProgress`: resolves with the function that stops listening.
+export function onCloseBlocked(cb: () => void): Promise<() => void> {
+  return listen("close-blocked", () => cb());
+}
+
 /// Mirrors `src-tauri/src/commands.rs::RunningBrowser`. `processes` is how
 /// many instances of that browser's process are running; `has_window` says
 /// whether any of them still owns a visible window — Chrome (and Edge) keep
@@ -396,55 +404,6 @@ export function filterRules(rules: RuleSummary[], query: string): RuleSummary[] 
       rule.label.toLowerCase().includes(needle) ||
       (rule.label_fr?.toLowerCase().includes(needle) ?? false),
   );
-}
-
-/// What Clean is now expected to free for one rule: its last Analyze, less the
-/// rows excluded since (`hidden`, indices into `result.paths`).
-export interface Remaining {
-  bytes: number;
-  files: number;
-  /// False when `bytes` still counts excluded files and is only an upper
-  /// bound. The window then says "up to" rather than state the figure flat.
-  exact: boolean;
-}
-
-/// A scan result carries no per-file size, so the bytes of a hidden row are
-/// unknown: the measured total is kept and flagged inexact. An upper bound,
-/// never an estimate — before an irreversible deletion, a figure that may
-/// overstate is the safe error, one that may understate is not. The one exact
-/// case is every listed file hidden: nothing of the rule is left to delete.
-export function remainingAfterExclusions(
-  result: ScanResult,
-  hidden: ReadonlySet<number> | undefined,
-): Remaining {
-  const count = hidden?.size ?? 0;
-  if (count === 0) {
-    return { bytes: result.total_bytes, files: result.file_count, exact: true };
-  }
-  const files = Math.max(0, result.file_count - count);
-  // `paths` lists every file the walk found (`scan.rs`). Checked rather than
-  // assumed: were the list ever capped, hiding all of it would no longer mean
-  // the rule is empty.
-  if (files === 0 && result.paths.length === result.file_count) {
-    return { bytes: 0, files: 0, exact: true };
-  }
-  return { bytes: result.total_bytes, files, exact: false };
-}
-
-/// `remainingAfterExclusions` over several rules: exact only if every one of
-/// them is.
-export function sumRemaining(
-  results: ScanResult[],
-  excluded: ReadonlyMap<string, ReadonlySet<number>>,
-): { bytes: number; exact: boolean } {
-  let bytes = 0;
-  let exact = true;
-  for (const result of results) {
-    const remaining = remainingAfterExclusions(result, excluded.get(result.rule_id));
-    bytes += remaining.bytes;
-    exact &&= remaining.exact;
-  }
-  return { bytes, exact };
 }
 
 /// Biggest wins first: rules by reclaimable size inside each category, then

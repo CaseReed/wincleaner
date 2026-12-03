@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Info, Loader2, Search, ShieldCheck, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import whatsNew from "@/generated/whats-new.json";
@@ -10,6 +10,7 @@ import { useSelectionTotals } from "@/lib/useSelectionTotals";
 import { SavedSelections } from "./SavedSelections";
 import { CleaningHistory } from "./CleaningHistory";
 import { recordCleanHistory } from "@/lib/clean-history";
+import { toastError } from "@/lib/errors";
 import { CleanReportCard } from "./CleanReportCard";
 import { SandboxVerdictCard } from "./SandboxVerdictCard";
 export { verdictPasses } from "./SandboxVerdictCard";
@@ -27,7 +28,6 @@ import {
   filterRules,
   groupByCategory,
   addExclusion,
-  EXCLUSION_RULE_ROOT,
   listRules,
   onCleanProgress,
   onScanProgress,
@@ -86,10 +86,6 @@ export interface CleanSession {
   /// `null` until `listRules` has answered and the defaults have been applied.
   /// Once set it is the user's, and a remount must not overwrite it.
   selected: Set<string> | null;
-  /// Rows hidden since the last Analyze, by index, per rule. Travels with
-  /// `results`: the index is the handle the back end resolves to a path, so
-  /// the two are only meaningful together.
-  excluded: Map<string, Set<number>>;
 }
 
 export const emptyCleanSession: CleanSession = {
@@ -100,7 +96,6 @@ export const emptyCleanSession: CleanSession = {
   reportGeneratedAt: null,
   reportMode: null,
   selected: null,
-  excluded: new Map(),
 };
 
 /// One shared empty set, so "nothing ticked yet" keeps a stable identity
@@ -141,6 +136,26 @@ const ANNOUNCE_INTERVAL_MS = 5000;
 /// scan and clean, whose progress shapes differ only in field names.
 function shouldAnnounce(lastAnnouncedAt: number, now: number, done: number, total: number): boolean {
   return done >= total || now - lastAnnouncedAt >= ANNOUNCE_INTERVAL_MS;
+}
+
+/// How long Confirm ignores clicks after the confirmation appears. Clean and
+/// Confirm take the same slot at the right of the footer: the second click of
+/// a double-click on Clean lands on Confirm before anyone has read the
+/// sentence above it.
+export const CONFIRM_ARM_MS = 500;
+
+/// How old an Analyze may be and still be cleaned on. The confirmation states
+/// the measured total, but the engine deletes whatever matches when it runs:
+/// past this age, the total describes a disk that has moved on. The sentence
+/// shown in its place (`clean.staleAnalysis`) names this hour.
+export const ANALYSIS_MAX_AGE_MS = 60 * 60 * 1000;
+
+/// No date, a date past `ANALYSIS_MAX_AGE_MS`, or a date in the future (the
+/// clock went back): none of them says the results are recent.
+export function analysisIsStale(analyzedAt: Date | null, now: number): boolean {
+  if (!analyzedAt) return true;
+  const age = now - analyzedAt.getTime();
+  return age < 0 || age >= ANALYSIS_MAX_AGE_MS;
 }
 
 /// A refused or failed engine operation, as the inline alert shows it.
@@ -225,7 +240,7 @@ export function CleanPanel({
   operationDisabled?: boolean;
 } = {}) {
   const i18n = useI18n();
-  const { language, locale, t, tn, tx, formatBytes, formatCount } = i18n;
+  const { language, locale, t, tn, tx, txn, formatBytes, formatCount } = i18n;
   const [rules, setRules] = useState<RuleSummary[]>([]);
   /// The catalogue could not be loaded: the screen has nothing to show but
   /// that. Only `listRules` sets it.
@@ -239,7 +254,7 @@ export function CleanPanel({
   const ownState = useState<CleanSession>(emptyCleanSession);
   const [session, setSession] =
     ownedSession && onSessionChange ? [ownedSession, onSessionChange] : ownState;
-  const { results, report, reportRules, reportGeneratedAt, reportMode, excluded } = session;
+  const { results, report, reportRules, reportGeneratedAt, reportMode } = session;
   const selected = session.selected ?? NOTHING_SELECTED;
   /// Every write to the session goes through this or through `setSession`, so
   /// the panel never keeps a second copy of what the parent owns.
@@ -268,6 +283,10 @@ export function CleanPanel({
   /// below, after the render that removed the confirmation.
   const quitReturn = useRef<{ trigger: string } | "analyze" | null>(null);
   const analyzeRef = useRef<HTMLButtonElement | null>(null);
+  /// The rule a path was just excluded from. The analysis goes with the
+  /// exclusion, and the pressed button with it: the focus lands on that rule's
+  /// checkbox instead of falling back to the top of the page.
+  const focusAfterExclusion = useRef<string | null>(null);
   const [busyAction, setBusyAction] = useState<"scan" | "clean" | "exclude" | null>(null);
   /// State takes one render to update. This ref closes the gap between two
   /// clicks, when both would otherwise start commands before the buttons
@@ -292,8 +311,23 @@ export function CleanPanel({
   /// that can stay below ten for a whole run.
   const lastScanAnnounce = useRef(0);
   const lastCleanAnnounce = useRef(0);
+  /// The progress listeners subscribe once, for the life of the panel: they
+  /// read the language through this ref, or a switch made in Settings during
+  /// a long walk would leave them announcing in the previous one.
+  const i18nRef = useRef(i18n);
+  useEffect(() => {
+    i18nRef.current = i18n;
+  }, [i18n]);
   const [openPaths, setOpenPaths] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
+  /// When the confirmation appeared (`Date.now()`), for `CONFIRM_ARM_MS`.
+  const confirmShownAt = useRef(0);
+  /// The age of the analysis when the confirmation opened, as it states it.
+  const [confirmAgeMs, setConfirmAgeMs] = useState(0);
+  /// Clean was asked for on an analysis past `ANALYSIS_MAX_AGE_MS`: the footer
+  /// asks for a new one instead of confirming.
+  const [staleNotice, setStaleNotice] = useState(false);
+  const staleRef = useRef<HTMLDivElement | null>(null);
   const [query, setQuery] = useState("");
   const [ruleFilter, setRuleFilter] = useState<"all" | "selected" | "reclaimable">("all");
   /// Categories the user folded or unfolded by hand, overriding the default
@@ -309,6 +343,7 @@ export function CleanPanel({
   const heroTitleId = useId();
   const confirmTitleId = useId();
   const confirmDetailId = useId();
+  const confirmAgeId = useId();
   const confirmRef = useRef<HTMLDivElement | null>(null);
   const cleanButtonRef = useRef<HTMLButtonElement | null>(null);
   /// Set when the confirmation is dismissed by the user rather than carried
@@ -389,10 +424,10 @@ export function CleanPanel({
       const now = Date.now();
       if (shouldAnnounce(lastScanAnnounce.current, now, step.done, step.total)) {
         lastScanAnnounce.current = now;
+        const { tn, formatBytes, formatCount } = i18nRef.current;
         setAnnouncement(
-          t("announce.scanProgress", {
+          tn("announce.scanProgress", step.total, {
             done: formatCount(step.done),
-            total: formatCount(step.total),
             bytes: formatBytes(step.total_bytes),
           })
         );
@@ -429,10 +464,10 @@ export function CleanPanel({
       const now = Date.now();
       if (shouldAnnounce(lastCleanAnnounce.current, now, step.done_rules, step.total_rules)) {
         lastCleanAnnounce.current = now;
+        const { tn, formatBytes, formatCount } = i18nRef.current;
         setAnnouncement(
-          t("announce.cleanProgress", {
+          tn("announce.cleanProgress", step.total_rules, {
             done: formatCount(step.done_rules),
-            total: formatCount(step.total_rules),
             bytes: formatBytes(step.bytes_freed + (step.bytes_recycled ?? 0)),
           })
         );
@@ -455,19 +490,25 @@ export function CleanPanel({
   /// The confirmation is the last stop before an irreversible deletion: the
   /// focus goes to it, so what is about to happen is read out, and `Escape`
   /// steps back out of it from anywhere.
+  /// The request for a new analysis takes the confirmation's place, and is
+  /// focused and dismissed the same way.
   useEffect(() => {
     if (confirming) {
       confirmRef.current?.focus();
+      return;
+    }
+    if (staleNotice) {
+      staleRef.current?.focus();
       return;
     }
     if (returnFocus.current) {
       returnFocus.current = false;
       cleanButtonRef.current?.focus();
     }
-  }, [confirming]);
+  }, [confirming, staleNotice]);
 
   useEffect(() => {
-    if (!confirming) return;
+    if (!confirming && !staleNotice) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -475,16 +516,50 @@ export function CleanPanel({
     }
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [confirming]);
+  }, [confirming, staleNotice]);
 
   function cancelConfirm() {
     returnFocus.current = true;
     setConfirming(false);
+    setStaleNotice(false);
+  }
+
+  /// Clean on an analysis past `ANALYSIS_MAX_AGE_MS` asks for a new one
+  /// instead of opening the confirmation.
+  function openConfirm() {
+    const now = Date.now();
+    if (analysisIsStale(session.analyzedAt, now)) {
+      setStaleNotice(true);
+      return;
+    }
+    confirmShownAt.current = now;
+    setConfirmAgeMs(now - (session.analyzedAt?.getTime() ?? now));
+    setConfirming(true);
+  }
+
+  /// A click on Confirm that is the second click of a double-click
+  /// (`detail > 1`), or that arrives within `CONFIRM_ARM_MS` of the
+  /// confirmation appearing, comes from the gesture that opened it: ignored.
+  /// The keyboard path is unaffected: the focus lands on the confirmation
+  /// group, two tab stops away from Confirm.
+  function onConfirmClick(event: React.MouseEvent<HTMLButtonElement>) {
+    if (event.detail > 1 || Date.now() - confirmShownAt.current < CONFIRM_ARM_MS) return;
+    void onClean();
   }
 
   useEffect(() => {
     setConfirming(false);
+    setStaleNotice(false);
   }, [results]);
+
+  /// Once the exclusion call is over and the row is enabled again. The
+  /// checkbox carries the rule id as its `id` (`RuleCategory`).
+  useEffect(() => {
+    const ruleId = focusAfterExclusion.current;
+    if (busyAction !== null || !ruleId) return;
+    focusAfterExclusion.current = null;
+    document.getElementById(ruleId)?.focus();
+  }, [busyAction]);
 
   /// The quit confirmation follows the Clean one: focused as it appears so it
   /// is read out, `Escape` steps back out of it, and the focus returns to the
@@ -668,17 +743,14 @@ export function CleanPanel({
     setAnnouncement(t("clean.excluding"));
     try {
       const added = await addExclusion(ruleId, index, scope, resultById.get(ruleId)?.scan_id, global);
-      patch({ results: null, analyzedAt: null, excluded: new Map() });
+      patch({ results: null, analyzedAt: null });
       setOpenPaths(new Set());
+      focusAfterExclusion.current = ruleId;
       toast.success(t("exclusions.added", { pattern: added.pattern }));
     } catch (err) {
-      // One rejection is a stable code rather than a sentence, because it is
-      // advice to the user and has to be said in their language.
-      toast.error(
-        String(err).includes(EXCLUSION_RULE_ROOT)
-          ? t("exclusions.rootFolder")
-          : String(err) || t("exclusions.addFailed"),
-      );
+      // The rule-root refusal is a stable code rather than a sentence,
+      // because it is advice to the user and has to be said in their language.
+      toastError(err, t, "exclusions.addFailed");
     } finally {
       operationPending.current = false;
       setBusyAction(null);
@@ -721,6 +793,21 @@ export function CleanPanel({
     });
   }
 
+  /// The rule rows are memoised (`RuleCategory`), so a progress event does not
+  /// repaint every row and its open path list. They get callbacks that keep
+  /// their identity across renders and run the handler of the latest one.
+  const rowHandlers = useRef({ toggleRule, togglePaths, excludePath });
+  useEffect(() => {
+    rowHandlers.current = { toggleRule, togglePaths, excludePath };
+  });
+  const onToggleRule = useCallback((id: string) => rowHandlers.current.toggleRule(id), []);
+  const onTogglePaths = useCallback((id: string) => rowHandlers.current.togglePaths(id), []);
+  const onExclude = useCallback(
+    (ruleId: string, index: number, scope: ExclusionScope, global: boolean) =>
+      void rowHandlers.current.excludePath(ruleId, index, scope, global),
+    [],
+  );
+
   /// A search reaches into a folded category: a match the user cannot see
   /// would make the search field lie. Once a scan has run, the categories that
   /// hold reclaimable bytes open themselves and the empty ones step aside —
@@ -756,7 +843,7 @@ export function CleanPanel({
     try {
       await cancelOperation(id);
     } catch (err) {
-      if (activeOperation.current === id) { setCancelling(false); toast.error(String(err)); }
+      if (activeOperation.current === id) { setCancelling(false); toastError(err, t, "operation.cancelFailed"); }
     }
   }
 
@@ -768,11 +855,12 @@ export function CleanPanel({
     activeOperation.current = operationId;
     setCancelling(false);
     onBusyChange?.(true);
-    patch({ report: null, results: null, analyzedAt: null, excluded: new Map() });
+    patch({ report: null, results: null, analyzedAt: null });
     setOperationError(null);
     setVerdict(null);
     setVerdictError(null);
     setConfirming(false);
+    setStaleNotice(false);
     setProgress(null);
     setAnnouncement(t("announce.analyzing"));
     lastScanAnnounce.current = 0;
@@ -787,10 +875,7 @@ export function CleanPanel({
       .catch(() => setBrowsers([]));
     try {
       const measured = await scan(availableRules.map((r) => r.id), operationId);
-      // A fresh analysis already has the exclusions applied, so nothing is
-      // left to hide — and the old indices point into a list that no longer
-      // exists.
-      patch({ results: measured, analyzedAt: new Date(), excluded: new Map() });
+      patch({ results: measured, analyzedAt: new Date() });
       const checked = measured.filter((r) => selected.has(r.rule_id));
       const summary = measured.length ? await scanSelection(measured[0].scan_id, checked.map((r) => r.rule_id)) : { total_bytes: 0 };
       setAnnouncement(
@@ -821,6 +906,13 @@ export function CleanPanel({
 
   async function onClean() {
     if (operationPending.current || operationDisabled || !totals.ready) return;
+    // Checked again now: a confirmation left open across the threshold no
+    // longer describes what the engine would delete.
+    if (analysisIsStale(session.analyzedAt, Date.now())) {
+      setConfirming(false);
+      setStaleNotice(true);
+      return;
+    }
     operationPending.current = true;
     setConfirming(false);
     setBusyAction("clean");
@@ -854,13 +946,20 @@ export function CleanPanel({
         reportMode: mode,
         results: null,
       });
+      const processedBytes = done.freed_bytes + (done.recycled_bytes ?? 0);
       setAnnouncement(
-        done.cancelled ? t("operation.cancelledClean") : t("announce.cleanDone", {
-          bytes: formatBytes(done.freed_bytes + (done.recycled_bytes ?? 0)),
-          count: formatCount(done.deleted),
+        done.cancelled ? t("operation.cancelledClean") : tn("announce.cleanDone", done.deleted, {
+          bytes: formatBytes(processedBytes),
         })
       );
-      if (!done.cancelled) toast.success(t("toast.cleaned", { bytes: formatBytes(done.freed_bytes + (done.recycled_bytes ?? 0)) }));
+      // "Cleaned: 0 B processed" would congratulate the user on nothing.
+      if (!done.cancelled) {
+        toast.success(
+          done.deleted === 0 && processedBytes === 0
+            ? t("toast.nothingCleaned")
+            : t("toast.cleaned", { bytes: formatBytes(processedBytes) }),
+        );
+      }
       // The whole point of the sandbox: read the disk back against what it
       // promised, instead of trusting the report the cleaner just wrote. In
       // its own try: a verify that fails says nothing about the clean that
@@ -1081,7 +1180,7 @@ export function CleanPanel({
                     data-testid="clean-progress-files"
                     className="mt-1.5 text-sm text-muted-foreground"
                   >
-                    {tx("clean.filesDeleted", {
+                    {txn("clean.filesDeleted", cleanProgress?.files_deleted ?? 0, {
                       count: (
                         <span className="font-mono tnum">
                           {formatCount(cleanProgress?.files_deleted ?? 0)}
@@ -1175,7 +1274,19 @@ export function CleanPanel({
             </p>
           ) : busyAction ? (
             <div data-testid="hero-status" className="flex flex-col gap-2.5">
-              <div className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted">
+              {/* No value before the first event: the total is not known yet. */}
+              <div
+                role="progressbar"
+                aria-label={t(busyAction === "clean" ? "clean.cleaning" : "clean.analyzing")}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={
+                  (busyAction === "clean" ? cleanProgress : progress)
+                    ? Math.round(busyAction === "clean" ? cleanPercent : scanPercent)
+                    : undefined
+                }
+                className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted"
+              >
                 <div
                   data-testid={
                     busyAction === "clean" ? "clean-progress-bar" : "scan-progress-bar"
@@ -1291,32 +1402,37 @@ export function CleanPanel({
             )}
           </div>
           <p className="px-1 text-xs text-muted-foreground" role="status">
-            {t("clean.visibleCount", {
+            {tn("clean.visibleCount", rules.length, {
               visible: formatCount(grouped.reduce((sum, [, group]) => sum + group.length, 0)),
-              total: formatCount(rules.length),
             })}
           </p>
           {summary && (
             <p data-testid="rules-summary" className="px-1 text-xs text-muted-foreground">
               {tx("clean.summary", {
-                native: (
-                  <span className="font-mono tnum">{formatCount(summary.native)}</span>
-                ),
-                detected: (
-                  <span className="font-mono tnum">
-                    {formatCount(summary.winapp2_detected)}
-                  </span>
-                ),
-                retained: (
-                  <span className="font-mono tnum">
-                    {formatCount(summary.winapp2_retained)}
-                  </span>
-                ),
-                dropped: (
-                  <span className="font-mono tnum">
-                    {formatCount(summary.winapp2_dropped)}
-                  </span>
-                ),
+                native: txn("clean.summaryNative", summary.native, {
+                  count: <span className="font-mono tnum">{formatCount(summary.native)}</span>,
+                }),
+                detected: txn("clean.summaryDetected", summary.winapp2_detected, {
+                  count: (
+                    <span className="font-mono tnum">
+                      {formatCount(summary.winapp2_detected)}
+                    </span>
+                  ),
+                }),
+                retained: txn("clean.summaryRetained", summary.winapp2_retained, {
+                  count: (
+                    <span className="font-mono tnum">
+                      {formatCount(summary.winapp2_retained)}
+                    </span>
+                  ),
+                }),
+                dropped: txn("clean.summaryDropped", summary.winapp2_dropped, {
+                  count: (
+                    <span className="font-mono tnum">
+                      {formatCount(summary.winapp2_dropped)}
+                    </span>
+                  ),
+                }),
               })}
             </p>
           )}
@@ -1359,10 +1475,9 @@ export function CleanPanel({
               selected={selected}
               openPaths={openPaths}
               onToggleCategory={() => toggleCategory(category, open)}
-              onToggleRule={toggleRule}
-              onTogglePaths={togglePaths}
-              excluded={excluded}
-              onExclude={excludePath}
+              onToggleRule={onToggleRule}
+              onTogglePaths={onTogglePaths}
+              onExclude={onExclude}
               disabled={busy}
               onSelectCategory={() => selectCategory(catRules)}
             />
@@ -1403,7 +1518,7 @@ export function CleanPanel({
               tabIndex={-1}
               role="group"
               aria-labelledby={confirmTitleId}
-              aria-describedby={confirmDetailId}
+              aria-describedby={`${confirmDetailId} ${confirmAgeId}`}
               className="min-w-0 flex-1 outline-none focus-visible:ring-3 focus-visible:ring-ring"
             >
               <p id={confirmTitleId} className="text-sm font-medium">
@@ -1419,12 +1534,35 @@ export function CleanPanel({
                     })
                   : t("confirm.reversible")}
               </p>
+              <p id={confirmAgeId} data-testid="confirm-age" className="mt-0.5 text-xs text-muted-foreground">
+                {confirmAgeMs < 60_000
+                  ? t("confirm.ageNow")
+                  : tn("confirm.age", Math.floor(confirmAgeMs / 60_000))}
+              </p>
             </div>
             <Button variant="outline" onClick={cancelConfirm}>
               {t("common.cancel")}
             </Button>
-            <Button size="lg" variant="destructive" onClick={onClean} disabled={busy}>
+            <Button size="lg" variant="destructive" onClick={onConfirmClick} disabled={busy}>
               {t("confirm.confirm")}
+            </Button>
+          </>
+        ) : staleNotice ? (
+          <>
+            <div
+              data-testid="stale-analysis"
+              ref={staleRef}
+              tabIndex={-1}
+              role="alert"
+              className="min-w-0 flex-1 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring"
+            >
+              {t("clean.staleAnalysis")}
+            </div>
+            <Button variant="outline" onClick={cancelConfirm}>
+              {t("common.cancel")}
+            </Button>
+            <Button size="lg" onClick={onScan} disabled={busy || availableRules.length === 0}>
+              {t("clean.analyze")}
             </Button>
           </>
         ) : (
@@ -1455,7 +1593,7 @@ export function CleanPanel({
               size="lg"
               variant="destructive"
               ref={cleanButtonRef}
-              onClick={() => setConfirming(true)}
+              onClick={openConfirm}
               aria-busy={busyAction === "clean"}
               disabled={busy || !results || !totals.ready || cleanIds.length === 0}
             >

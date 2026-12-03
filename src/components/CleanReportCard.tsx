@@ -9,7 +9,7 @@ export function CleanReportCard({ report, onCopyReport, onCopyReportJson }: {
   report: CleanReport; onCopyReport: () => void; onCopyReportJson: () => void;
 }) {
   const titleId = useId();
-  const { t, tx, formatBytes, formatCount } = useI18n();
+  const { t, txn, formatBytes, formatCount } = useI18n();
   return (
 <section
             data-testid="clean-report"
@@ -45,7 +45,7 @@ export function CleanReportCard({ report, onCopyReport, onCopyReportJson }: {
               </div>
             </div>
             <p className="mt-2 text-sm">
-              {tx("report.summary", {
+              {txn("report.summary", report.deleted, {
                 bytes: (
                   <span className="font-mono tnum">{formatBytes(report.freed_bytes)}</span>
                 ),
@@ -62,7 +62,7 @@ export function CleanReportCard({ report, onCopyReport, onCopyReportJson }: {
             {report.skipped.length > 0 && (
               <>
                 <h3 className="mt-4 text-xs font-medium text-muted-foreground">
-                  {tx("report.skipped", {
+                  {txn("report.skipped", report.skipped.length, {
                     count: (
                       <span className="font-mono tnum">
                         {formatCount(report.skipped.length)}
@@ -71,10 +71,13 @@ export function CleanReportCard({ report, onCopyReport, onCopyReportJson }: {
                   })}
                 </h3>
                 <ul className="mt-1.5 max-h-48 overflow-auto rounded-[6px] bg-muted p-3 font-mono text-xs text-muted-foreground">
-                  {report.skipped.map((s) => (
+                  {report.skipped.map((s, index) => (
                     // The raw message stays reachable — hover, or the JSON
                     // report — but what is read is the translated reason.
-                    <li key={s.path} className="truncate" title={s.reason}>
+                    // Keyed by position: one path can be skipped twice (two
+                    // rules reaching the same file), and the list never
+                    // reorders.
+                    <li key={index} className="truncate" title={s.reason}>
                       {s.path} — {t(skipReasonKey(s.code))}
                     </li>
                   ))}

@@ -14,6 +14,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useI18n, type TranslationKey } from "@/i18n";
+import { toastError } from "@/lib/errors";
 import {
   listStartup,
   setStartupEnabled,
@@ -144,7 +145,7 @@ export function StartupPanel({
         prev.map((e) => (e.id === entry.id ? { ...e, enabled: entry.enabled } : e))
       );
       setAnnouncement(t("startup.changeFailed", { name: entry.name }));
-      toast.error(String(err));
+      toastError(err, t, "startup.changeFailed", { name: entry.name });
     } finally {
       operationPending.current = false;
       setPending(null);
@@ -207,7 +208,9 @@ export function StartupPanel({
 
   return (
     <Screen
-      subtitle={tn("startup.summary", entries.length, { enabled })}
+      subtitle={tn("startup.summary", entries.length, {
+        enabled: tn("startup.summaryEnabled", enabled),
+      })}
     >
       <div className="mb-5 grid grid-cols-3 gap-3">
         {([
@@ -255,7 +258,7 @@ export function StartupPanel({
         )}
       </div>
       <p className="mb-3 text-xs text-muted-foreground" role="status">
-        {t("startup.visibleCount", { visible: formatCount(visible.length), total: formatCount(entries.length) })}
+        {tn("startup.visibleCount", entries.length, { visible: formatCount(visible.length) })}
       </p>
       <div className="overflow-hidden rounded-lg border bg-card">
         <p data-testid="startup-announcement" className="sr-only" role="status" aria-live="polite">

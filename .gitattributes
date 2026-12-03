@@ -1,5 +1,7 @@
-# The embedded Winapp2 rule base is a vendored upstream snapshot: a refresh
-# rewrites thousands of lines, which is noise in a diff and in the language
-# statistics of the repository.
-src-tauri/third_party/winapp2/Winapp2.ini -diff linguist-vendored
+# The embedded Winapp2 rule base is a vendored upstream snapshot, kept out of
+# the language statistics of the repository. Its diff stays visible: the file
+# is third-party input compiled into the application, and a refresh must be
+# reviewable line by line (scripts/update-winapp2.mjs also prints the sections
+# it adds, removes and changes).
+src-tauri/third_party/winapp2/Winapp2.ini linguist-vendored
 src-tauri/third_party/winapp2/LICENSE linguist-vendored

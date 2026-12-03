@@ -148,10 +148,9 @@ export function AppShell({
         <button
           type="button"
           data-testid="theme-toggle"
-          /// A toggle, not a command: `aria-pressed` is what tells a screen
-          /// reader which theme is on right now, and the label says what the
-          /// press will do.
-          aria-pressed={dark}
+          /// A command, not a toggle: the label says what the press will do.
+          /// `aria-pressed` on top of a label that changes would read as
+          /// "Switch to light theme, pressed", which contradicts itself.
           aria-label={dark ? t("theme.toLight") : t("theme.toDark")}
           onClick={onToggleTheme}
           className="mt-auto flex h-10 w-full items-center justify-center gap-2.5 rounded-lg px-2.5 text-sm font-medium text-muted-foreground outline-none transition-colors min-[960px]:mt-3 min-[960px]:justify-start motion-reduce:transition-none hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring"

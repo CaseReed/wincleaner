@@ -21,6 +21,13 @@ describe("formatBytes", () => {
   it("shows gigabytes", () => {
     expect(formatBytes(3 * 1024 * 1024 * 1024)).toBe("3 GB");
   });
+
+  it("never shows 1024 of a unit when the value rounds up to it", () => {
+    expect(formatBytes(1024 * 1024 - 1)).toBe("1 MB");
+    expect(formatBytes(1024 * 1024 * 1024 - 1, "fr-FR")).toBe("1 Go");
+    // Just below the rounding point, the smaller unit stays.
+    expect(formatBytes(1024 * 1024 - 60)).toBe("1023.9 KB");
+  });
 });
 
 describe("formatCount", () => {

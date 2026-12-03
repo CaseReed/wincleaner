@@ -85,19 +85,47 @@ function gh(...args) {
   return execFileSync("gh", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
 
+function git(...args) {
+  return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
+/// The release carrying `tag`, draft or published, or null when there is none.
+/// `releases/tags/{tag}` only returns a published release: the draft this
+/// helper creates would read as missing, and a rerun would create a second
+/// one. The listing includes drafts for a token with push access (the publish
+/// job); a read-only token still sees every published release, which is what
+/// the preflight refuses. Any failure throws: an authentication or network
+/// error must never be mistaken for permission to create a release.
 export function readRelease(repository, tag, run = gh) {
   let output;
   try {
-    output = run("api", `repos/${repository}/releases/tags/${encodeURIComponent(tag)}`, "--include");
+    output = run("api", "--paginate", "--slurp", `repos/${repository}/releases?per_page=100`);
   } catch (error) {
-    // Only an actual HTTP 404 means no release. Authentication/network errors
-    // must never be mistaken for permission to create a replacement.
-    if (/^HTTP\/\S+ 404\b/m.test(String(error.stdout))) return null;
-    throw new Error("Could not inspect the GitHub release", { cause: error });
+    throw new Error("Could not inspect the GitHub releases", { cause: error });
   }
-  const separator = output.search(/\r?\n\r?\n/);
-  if (separator < 0 || !/^HTTP\/\S+ 200\b/m.test(output.slice(0, separator))) throw new Error("Unexpected GitHub release response");
-  return JSON.parse(output.slice(separator).trim());
+  let pages;
+  try {
+    pages = JSON.parse(output);
+  } catch {
+    throw new Error("Unexpected GitHub releases response");
+  }
+  if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error("Unexpected GitHub releases response");
+  const matches = pages.flat().filter((release) => release?.tag_name === tag);
+  if (matches.length > 1) throw new Error(`Several releases carry ${tag}: remove the extra drafts by hand`);
+  return matches[0] ?? null;
+}
+
+/// Releases are cut from main: a tag on a commit main does not contain is
+/// refused before anything is built. Reads `refs/remotes/origin/main`, which
+/// the release checkout fetches (`fetch-depth: 0`).
+export function assertOnMain(run = git) {
+  try {
+    run("merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main");
+  } catch (error) {
+    // `--is-ancestor` exits 1 for "no"; anything else is a failure to tell.
+    if (error?.status === 1) throw new Error("The tagged commit is not on main");
+    throw new Error("Could not check that the tagged commit is on main", { cause: error });
+  }
 }
 
 export function publishRelease({ repository, tag, version, directory, notesFile, run = gh, getRelease = readRelease, downloadDirectory }) {
@@ -146,19 +174,23 @@ function main() {
   if (command === "stage") return stageArtifacts("src-tauri/target/release", directory, version);
   if (command === "stage-signed") return stageSignedInstallers("signed-installers", directory, version);
   if (command === "checksums") return writeChecksums(directory, version);
+  if (command === "verify") return verifyAssets(directory, version);
   if (command === "preflight" || command === "publish") {
     const repository = process.env.GITHUB_REPOSITORY;
     const tag = process.env.GITHUB_REF_NAME;
     if (!/^[\w.-]+\/[\w.-]+$/.test(repository ?? "")) throw new Error("Invalid GITHUB_REPOSITORY");
     if (tag !== `v${version}`) throw new Error("Tag does not match package version");
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const head = git("rev-parse", "HEAD").trim();
     if (head !== process.env.GITHUB_SHA) throw new Error("Checkout does not match the tagged commit");
-    if (command === "preflight") return assertDraft(readRelease(repository, tag), tag);
+    if (command === "preflight") {
+      assertOnMain();
+      return assertDraft(readRelease(repository, tag), tag);
+    }
     const notesFile = resolve("release-notes.md");
     writeFileSync(notesFile, buildReleaseNotes(readFileSync("CHANGELOG.md", "utf8"), version, process.env.SIGNED_INSTALLERS === "true"));
     return publishRelease({ repository, tag, version, directory, notesFile });
   }
-  throw new Error("Usage: release-assets.mjs <check-signing|preflight|stage|stage-signed|checksums|publish>");
+  throw new Error("Usage: release-assets.mjs <check-signing|preflight|stage|stage-signed|checksums|verify|publish>");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

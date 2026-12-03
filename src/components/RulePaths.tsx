@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FileX, FolderX } from "lucide-react";
 import { scanPaths, type ExclusionScope, type PathPage, type ScanResult } from "@/lib/api";
 import { useI18n } from "@/i18n";
@@ -15,6 +15,17 @@ export function RulePaths({ result, label, disabled, onExclude }: {
   const [page, setPage] = useState<PathPage | null>(null);
   const [error, setError] = useState(false);
   const [global, setGlobal] = useState(false);
+  /// The Exclude button pressed last. It is disabled while the call runs,
+  /// which drops the focus; a refused exclusion leaves its row in place, and
+  /// the focus goes back to it. An accepted one unmounts this list, and the
+  /// Cleanup panel moves the focus to the rule instead.
+  const pressed = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (disabled || !pressed.current) return;
+    const button = pressed.current;
+    pressed.current = null;
+    if (button.isConnected) button.focus();
+  }, [disabled]);
   useEffect(() => {
     let current = true;
     setPage(null);
@@ -36,7 +47,10 @@ export function RulePaths({ result, label, disabled, onExclude }: {
           {(["file", "folder"] as const).map((scope) => <button key={scope} type="button"
             disabled={disabled} data-testid={`exclude-${scope}-${result.rule_id}-${index}`}
             aria-label={t(scope === "file" ? "rules.excludeFileOf" : "rules.excludeFolderOf", { path, label })}
-            onClick={() => onExclude(result.rule_id, index, scope, global)}
+            onClick={(event) => {
+              pressed.current = event.currentTarget;
+              onExclude(result.rule_id, index, scope, global);
+            }}
             className="shrink-0 rounded p-1 hover:bg-accent focus-visible:ring-3 focus-visible:ring-ring">
             {scope === "file" ? <FileX aria-hidden="true" className="size-3.5" /> : <FolderX aria-hidden="true" className="size-3.5" />}
           </button>)}

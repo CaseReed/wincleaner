@@ -14,7 +14,13 @@ export const fr: Dictionary = {
   "savedSelections.remove": "Supprimer la sélection",
   "savedSelections.saved": "Sélection enregistrée.",
   "savedSelections.removed": "Sélection supprimée.",
-  "savedSelections.loaded": "{selected} règles sélectionnées · {removed} absentes du catalogue · {unavailable} indisponibles",
+  "savedSelections.loaded": "{selected} · {removed} · {unavailable}",
+  "savedSelections.loadedSelected.one": "{count} règle sélectionnée",
+  "savedSelections.loadedSelected.other": "{count} règles sélectionnées",
+  "savedSelections.loadedRemoved.one": "{count} absente du catalogue",
+  "savedSelections.loadedRemoved.other": "{count} absentes du catalogue",
+  "savedSelections.loadedUnavailable.one": "{count} indisponible",
+  "savedSelections.loadedUnavailable.other": "{count} indisponibles",
   "savedSelections.error.invalid": "Saisissez un nom de 1 à 60 caractères.",
   "savedSelections.error.limit": "Vous pouvez enregistrer 20 sélections. Supprimez-en une avant d’en ajouter une autre.",
   "savedSelections.error.storage": "Impossible d’enregistrer la sélection. Le stockage local est peut-être indisponible ou plein.",
@@ -43,7 +49,8 @@ export const fr: Dictionary = {
   "operation.cancelling": "Arrêt après l’opération en cours…",
   "operation.cancelledScan": "Analyse annulée. Relancez l’analyse avant de nettoyer.",
   "operation.cancelledClean": "Nettoyage annulé. Le rapport indique les fichiers déjà traités.",
-  "space.explore": "Explorer le dossier",
+  "operation.cancelledSpace": "Mesure annulée. Les résultats précédents, s’il y en a, sont inchangés.",
+  "operation.cancelFailed": "L’opération n’a pas pu être annulée.",
   "space.exploreNamed": "Mesurer {name}",
   "space.scope": "Éléments les plus volumineux dans {path}",
   "analysis.stale": "L’aperçu a changé. Relancez l’analyse avant de nettoyer.",
@@ -71,6 +78,7 @@ export const fr: Dictionary = {
   "common.view": "Voir",
   "common.refresh": "Actualiser",
   "common.resetFilters": "Réinitialiser les filtres",
+  "errors.busy": "Une autre opération est en cours. Réessayez une fois qu’elle sera terminée.",
   "nav.tagline": "De l’espace pour repartir.",
   "nav.local": "Vos fichiers restent sur ce PC",
   "nav.localDetail": "Sans télémétrie · sans compte",
@@ -81,6 +89,8 @@ export const fr: Dictionary = {
   "sandbox.leave": "Quitter",
   "sandbox.created": "Profil bac à sable créé",
   "sandbox.removed": "Bac à sable supprimé",
+  "sandbox.createFailed": "Le bac à sable n’a pas pu être créé.",
+  "sandbox.leaveFailed": "Impossible de quitter le bac à sable.",
 
   // Écran Nettoyage
   "clean.title": "Nettoyage",
@@ -90,12 +100,9 @@ export const fr: Dictionary = {
   "clean.hintDismiss": "J’ai compris",
   "clean.freed": "Traité",
   "clean.reclaimable": "Récupérable",
-  "clean.filesDeleted": "{count} fichiers traités",
+  "clean.filesDeleted.one": "{count} fichier traité",
+  "clean.filesDeleted.other": "{count} fichiers traités",
   "clean.moreUnchecked": "{bytes} de plus dans les règles non cochées",
-  "clean.moreUncheckedUpTo": "Jusqu’à {bytes} de plus dans les règles non cochées",
-  "clean.upTo": "jusqu’à {bytes}",
-  "clean.upToNote":
-    "Compte encore des fichiers exclus depuis la dernière analyse : relancez l’analyse pour obtenir le chiffre exact.",
   "clean.sortBySize": "Trier par taille",
   "clean.analyze": "Analyser",
   "clean.analyzing": "Analyse…",
@@ -110,13 +117,19 @@ export const fr: Dictionary = {
   "clean.empty": "Lancez une analyse pour mesurer ce qui peut être libéré.",
   "clean.search": "Rechercher une règle",
   "clean.searchEmpty": "Aucune règle ne correspond à votre recherche.",
-  "clean.summary":
-    "{native} règles intégrées · {detected} règles Winapp2 détectées sur {retained} converties ({dropped} entrées non prises en charge)",
+  "clean.summary": "{native} · {detected} sur {retained} ({dropped})",
+  "clean.summaryNative.one": "{count} règle intégrée",
+  "clean.summaryNative.other": "{count} règles intégrées",
+  "clean.summaryDetected.one": "{count} règle Winapp2 détectée",
+  "clean.summaryDetected.other": "{count} règles Winapp2 détectées",
+  "clean.summaryRetained.one": "{count} convertie",
+  "clean.summaryRetained.other": "{count} converties",
+  "clean.summaryDropped.one": "{count} entrée non prise en charge",
+  "clean.summaryDropped.other": "{count} entrées non prises en charge",
   "clean.clean": "Nettoyer",
   "clean.scanFailed": "L’analyse n’a pas pu aboutir.",
   "clean.scanBusy":
     "L’analyse n’a pas démarré : une autre opération est encore en cours. Attendez qu’elle se termine, puis réessayez.",
-  "clean.scanPrevious": "Les chiffres affichés sont toujours ceux de l’analyse précédente.",
   "clean.cleanFailed":
     "Le nettoyage n’a pas abouti. Certains fichiers ont peut-être déjà été supprimés : relancez l’analyse avant de nettoyer.",
   "clean.cleanBusy":
@@ -133,10 +146,13 @@ export const fr: Dictionary = {
   "clean.filter.all": "Toutes les règles",
   "clean.filter.selected": "Sélectionnées",
   "clean.filter.reclaimable": "Avec de l’espace à libérer",
-  "clean.visibleCount": "Règles affichées : {visible} / {total}",
+  "clean.visibleCount.one": "Règles affichées : {visible} / {count}",
+  "clean.visibleCount.other": "Règles affichées : {visible} / {count}",
   "clean.selectCategory": "Sélectionner les règles visibles de {category}",
   "clean.scanTime": "Analyse à {time}",
   "clean.excluding": "Enregistrement de l’exclusion…",
+  "clean.staleAnalysis":
+    "Cette analyse date de plus d’une heure et les fichiers ont pu changer depuis. Relancez l’analyse avant de nettoyer.",
 
   // Avertissement navigateur
   "browser.open":
@@ -155,14 +171,20 @@ export const fr: Dictionary = {
   // Annonces de la zone active
   "announce.analyzing": "Analyse…",
   "announce.cleaning": "Nettoyage…",
-  "announce.scanProgress": "Analyse : {done} règles sur {total}, {bytes} jusqu’ici",
-  "announce.cleanProgress": "Nettoyage : {done} règles sur {total}, {bytes} traités jusqu’ici",
+  "announce.scanProgress.one": "Analyse : {done} sur {count} règle, {bytes} jusqu’ici",
+  "announce.scanProgress.other": "Analyse : {done} sur {count} règles, {bytes} jusqu’ici",
+  "announce.cleanProgress.one": "Nettoyage : {done} sur {count} règle, {bytes} traités jusqu’ici",
+  "announce.cleanProgress.other": "Nettoyage : {done} sur {count} règles, {bytes} traités jusqu’ici",
   "announce.scanDone.one":
     "Analyse terminée : {bytes} récupérables dans {count} règle sélectionnée",
   "announce.scanDone.other":
     "Analyse terminée : {bytes} récupérables dans {count} règles sélectionnées",
-  "announce.cleanDone": "Nettoyage terminé : {bytes} traités, {count} fichiers traités",
+  "announce.cleanDone.one": "Nettoyage terminé : {bytes} traités, {count} fichier traité",
+  "announce.cleanDone.other": "Nettoyage terminé : {bytes} traités, {count} fichiers traités",
   "toast.cleaned": "Nettoyage effectué : {bytes} traités",
+  "toast.nothingCleaned": "Nettoyage terminé : aucun fichier n’était à traiter.",
+  "clean.closeBlocked":
+    "WinCleaner ne peut pas se fermer pendant que le nettoyage supprime des fichiers. Fermez-le de nouveau une fois le nettoyage terminé, ou annulez l’opération pour l’arrêter au fichier suivant.",
 
   // Modes de suppression
   "mode.label": "Mode de suppression",
@@ -182,17 +204,21 @@ export const fr: Dictionary = {
 
   // Confirmation
   "confirm.title": "Nettoyer {bytes} en mode {mode} ?",
-  "confirm.titleUpTo": "Nettoyer jusqu’à {bytes} en mode {mode} ?",
   "confirm.irreversible": "Sans retour possible : {rules}.",
   "confirm.reversible": "Tout part à la Corbeille et reste récupérable.",
   "confirm.confirm": "Confirmer le nettoyage",
+  "confirm.ageNow": "Analyse effectuée il y a moins d’une minute.",
+  "confirm.age.one": "Analyse effectuée il y a {count} minute.",
+  "confirm.age.other": "Analyse effectuée il y a {count} minutes.",
 
   // Rapport de nettoyage
   "report.recycled": "{bytes} placés dans la Corbeille (toujours sur le disque)",
   "report.logicalSizes": "Tailles logiques des fichiers ; l’espace disque réellement disponible peut différer.",
   "report.title": "Dernier nettoyage",
-  "report.summary": "{bytes} supprimés définitivement · {count} fichiers traités",
-  "report.skipped": "Ignorés ({count})",
+  "report.summary.one": "{bytes} supprimés définitivement · {count} fichier traité",
+  "report.summary.other": "{bytes} supprimés définitivement · {count} fichiers traités",
+  "report.skipped.one": "Ignoré ({count})",
+  "report.skipped.other": "Ignorés ({count})",
   "report.reason.in-use": "Fichier en cours d’utilisation ou verrouillé",
   "report.reason.access-denied": "Accès refusé",
   "report.reason.not-found": "Déjà supprimé",
@@ -204,9 +230,12 @@ export const fr: Dictionary = {
   "report.text.header": "WinCleaner {version} — {date}",
   "report.text.mode": "Mode : {mode}",
   "report.text.note": "Par règle : mesuré par la dernière analyse. Totaux : tailles logiques supprimées, pas une mesure de l’espace disque libéré.",
-  "report.text.rule": "{label} — {files} fichiers mesurés, {bytes}",
-  "report.text.ruleSkipped": "{label} — {files} fichiers mesurés, {bytes} ({skipped} ignorés)",
-  "report.text.total": "Total : {files} fichiers traités, {bytes} supprimés définitivement",
+  "report.text.rule": "{label} — {files}, {bytes}",
+  "report.text.ruleSkipped": "{label} — {files}, {bytes} ({skipped})",
+  "report.text.files.one": "{count} fichier mesuré",
+  "report.text.files.other": "{count} fichiers mesurés",
+  "report.text.total.one": "Total : {count} fichier traité, {bytes} supprimés définitivement",
+  "report.text.total.other": "Total : {count} fichiers traités, {bytes} supprimés définitivement",
   "report.text.skippedHeader": "Ignorés :",
 
   // Lignes de règles
@@ -214,7 +243,8 @@ export const fr: Dictionary = {
   "rules.count.other": "{count} règles",
   "rules.mediumRisk": "risque moyen",
   "rules.allVolumes": "tous les volumes",
-  "rules.skipped": "{count} ignorés",
+  "rules.skipped.one": "{count} ignoré",
+  "rules.skipped.other": "{count} ignorés",
   "rules.cached": "en cache",
   "rules.cachedTitle":
     "Chiffres repris de la dernière mesure : la Corbeille n’a pas changé depuis. La vider, ou y envoyer quoi que ce soit, la fait remesurer.",
@@ -229,13 +259,8 @@ export const fr: Dictionary = {
   "rules.showPathsOf": "Afficher les chemins de {label}",
   "rules.hidePathsOf": "Masquer les chemins de {label}",
   "rules.pathsOf": "Chemins de {label}",
-  "rules.excludeFile": "Exclure ce fichier",
-  "rules.excludeFolder": "Exclure son dossier",
   "rules.excludeFileOf": "Exclure {path} de {label}",
   "rules.excludeFolderOf": "Exclure le dossier contenant {path} de {label}",
-  "rules.excluded": "Exclu — il ne sera plus nettoyé",
-  "rules.staleCounts":
-    "Compte encore les fichiers exclus : relancez l’analyse pour connaître la taille exacte.",
   "rules.winapp2Attribution":
     "Certaines règles de cette catégorie sont des règles communautaires issues de Winapp2 (CC-BY-SA 4.0) — {url}",
 
@@ -245,6 +270,7 @@ export const fr: Dictionary = {
   "exclusions.loadFailed": "Les exclusions n’ont pas pu être lues.",
   "exclusions.remove": "Ne plus exclure {pattern}",
   "exclusions.removed": "Exclusion supprimée",
+  "exclusions.removeFailed": "Cette exclusion n’a pas pu être supprimée.",
   "exclusions.added": "{pattern} ne sera plus nettoyé",
   "exclusions.addFailed": "Ce chemin n’a pas pu être exclu.",
   "exclusions.rootFolder":
@@ -301,6 +327,7 @@ export const fr: Dictionary = {
   "space.colContents": "Contenu",
   "space.colReveal": "Afficher",
   "space.reveal": "Afficher dans l’Explorateur",
+  "space.revealFailed": "Cet élément n’a pas pu être affiché dans l’Explorateur.",
   "space.revealNamed": "Afficher {name} dans l’Explorateur",
   "space.unknownDate": "—",
   "space.readOnly": "Lecture seule",
@@ -328,8 +355,10 @@ export const fr: Dictionary = {
   "space.root.videos": "Vidéos",
   "space.root.music": "Musique",
   "announce.measuring": "Mesure…",
-  "announce.spaceProgress": "Mesure : {done} dossiers sur {total}, {bytes} jusqu’ici",
-  "announce.spaceDone": "Mesure terminée : {bytes} sur {count} dossiers",
+  "announce.spaceProgress.one": "Mesure : {done} sur {count} dossier, {bytes} jusqu’ici",
+  "announce.spaceProgress.other": "Mesure : {done} sur {count} dossiers, {bytes} jusqu’ici",
+  "announce.spaceDone.one": "Mesure terminée : {bytes} sur {count} dossier",
+  "announce.spaceDone.other": "Mesure terminée : {bytes} sur {count} dossiers",
 
   // Écran Démarrage
   "startup.title": "Démarrage",
@@ -352,9 +381,12 @@ export const fr: Dictionary = {
   "startup.disabledCount": "Désactivés",
   "startup.readOnlyCount": "Entrées en lecture seule",
   "startup.noMatches": "Aucun programme ne correspond à ces filtres.",
-  "startup.visibleCount": "Programmes affichés : {visible} / {total}",
-  "startup.summary.one": "{count} programme, {enabled} activé",
-  "startup.summary.other": "{count} programmes, {enabled} activés",
+  "startup.visibleCount.one": "Programmes affichés : {visible} / {count}",
+  "startup.visibleCount.other": "Programmes affichés : {visible} / {count}",
+  "startup.summary.one": "{count} programme, {enabled}",
+  "startup.summary.other": "{count} programmes, {enabled}",
+  "startup.summaryEnabled.one": "{count} activé",
+  "startup.summaryEnabled.other": "{count} activés",
   "startup.caption": "Programmes qui démarrent avec votre session",
   "startup.colName": "Nom",
   "startup.colCommand": "Commande",
@@ -411,8 +443,13 @@ export const fr: Dictionary = {
     "Un bac à sable est un profil Windows synthétique que WinCleaner construit dans votre dossier temporaire : les fichiers indésirables que chaque règle doit retirer, plus des documents, des clés et des caches leurres qui doivent survivre.",
   "sandboxSection.active":
     "Tant qu’il est actif, Analyser et Nettoyer s’exécutent pour de vrai sur ce profil et sur rien d’autre — votre vrai profil n’est pas touché, et la Corbeille comme les clés de registre de démarrage restent hors de portée.",
-  "sandboxSection.counts":
-    "{junk} fichiers indésirables · {sentinels} fichiers qui doivent survivre · {rules} règles Winapp2 détectées",
+  "sandboxSection.counts": "{junk} · {sentinels} · {rules}",
+  "sandboxSection.countJunk.one": "{count} fichier indésirable",
+  "sandboxSection.countJunk.other": "{count} fichiers indésirables",
+  "sandboxSection.countSentinels.one": "{count} fichier qui doit survivre",
+  "sandboxSection.countSentinels.other": "{count} fichiers qui doivent survivre",
+  "sandboxSection.countRules.one": "{count} règle Winapp2 détectée",
+  "sandboxSection.countRules.other": "{count} règles Winapp2 détectées",
   "sandboxSection.leave": "Quitter le bac à sable",
   "sandboxSection.removing": "Suppression…",
   "sandboxSection.create": "Créer un profil bac à sable",
@@ -421,6 +458,7 @@ export const fr: Dictionary = {
   "sandboxSection.orphans.other": "{count} anciens dossiers de bac à sable ({bytes})",
   "sandboxSection.orphansRemoved.one": "{count} ancien dossier de bac à sable supprimé",
   "sandboxSection.orphansRemoved.other": "{count} anciens dossiers de bac à sable supprimés",
+  "sandboxSection.orphansFailed": "Les anciens dossiers de bac à sable n’ont pas pu être supprimés.",
 
   // Section Mentions
   "notices.mit": "WinCleaner est distribué sous licence MIT.",

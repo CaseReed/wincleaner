@@ -25,7 +25,7 @@ export function SavedSelections(props: SavedSelectionsProps) {
 }
 
 function SelectionFields({ rules, selected, onApply, sandbox = false, disabled = false }: SavedSelectionsProps) {
-  const { t, formatCount } = useI18n();
+  const { t, tn } = useI18n();
   const inputId = useId();
   const [selections, setSelections] = useState(() => readSavedSelections(sandbox));
   const [name, setName] = useState("");
@@ -59,9 +59,9 @@ function SelectionFields({ rules, selected, onApply, sandbox = false, disabled =
     const reconciled = reconcileSelection(active, rules);
     onApply(reconciled.selected);
     announce(t("savedSelections.loaded", {
-      selected: formatCount(reconciled.selected.size),
-      removed: formatCount(reconciled.removed),
-      unavailable: formatCount(reconciled.unavailable),
+      selected: tn("savedSelections.loadedSelected", reconciled.selected.size),
+      removed: tn("savedSelections.loadedRemoved", reconciled.removed),
+      unavailable: tn("savedSelections.loadedUnavailable", reconciled.unavailable),
     }));
   }
 

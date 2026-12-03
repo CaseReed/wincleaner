@@ -1,6 +1,11 @@
 Winapp2.ini — community-maintained cleaning rule base
 
 Source: https://github.com/MoscaDotTo/Winapp2 (Non-CCleaner/Winapp2.ini)
+Commit: b8fa0bd9cc5e59f17a34fe71c5464c7450180a37
+        https://github.com/MoscaDotTo/Winapp2/blob/b8fa0bd9cc5e59f17a34fe71c5464c7450180a37/Non-CCleaner/Winapp2.ini
+SHA-256: ea5c15fdbf3159b76a5cca0e0d1d3d19d0869000211c5c9190c8b3ba22912295
+         of Winapp2.ini as stored in git (LF line endings, no BOM):
+         git show HEAD:src-tauri/third_party/winapp2/Winapp2.ini | sha256sum
 Downloaded: 2026-09-10
 License: Creative Commons Attribution-ShareAlike 4.0 International (CC-BY-SA-4.0)
          Full text in the LICENSE file next to this notice, also at

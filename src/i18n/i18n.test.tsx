@@ -55,6 +55,18 @@ describe("dictionaries", () => {
       expect(en).toHaveProperty(`${key.slice(0, -4)}.other`);
     }
   });
+
+  /// `{count}` is the number a `tn`/`txn` pair agrees with. Outside a pair it
+  /// is printed with whatever noun follows, which is how French ended up
+  /// reading "1 ignorés" and "1 fichiers".
+  it("puts every {count} inside a plural pair", () => {
+    for (const dictionary of [en, fr]) {
+      const loose = Object.entries(dictionary)
+        .filter(([key, value]) => value.includes("{count}") && !/\.(one|other)$/.test(key))
+        .map(([key]) => key);
+      expect(loose).toEqual([]);
+    }
+  });
 });
 
 describe("language preference", () => {

@@ -15,8 +15,11 @@ jobs:
   build-and-test:
     runs-on: windows-latest
     steps:
+      # Nothing here pushes: no token is left in the checkout's git config.
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable

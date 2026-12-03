@@ -11,30 +11,16 @@ import whatsNew from "@/generated/whats-new.json";
 import { I18nProvider, useI18n } from "@/i18n";
 import {
   checkForUpdates,
+  onCloseBlocked,
   sandboxEnter,
   sandboxLeave,
   sandboxStatus,
   type SandboxSummary,
 } from "@/lib/api";
+import { toastError } from "@/lib/errors";
 import { markSeen, readLastSeen, shouldAnnounce } from "@/lib/whats-new";
 import { markNotified, readAutoCheck, readLastNotified, shouldNotify } from "@/lib/updates";
-
-const THEME_KEY = "wincleaner.theme";
-
-/// The remembered choice wins; otherwise we follow the system theme.
-function initialDark(): boolean {
-  try {
-    const stored = localStorage.getItem(THEME_KEY);
-    if (stored === "dark") return true;
-    if (stored === "light") return false;
-  } catch {
-    // localStorage unavailable: fall back to the system theme.
-  }
-  return (
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches
-  );
-}
+import { initialDark, THEME_KEY } from "@/lib/theme";
 
 /// The title bar is drawn by Windows, not by the WebView: the `dark` class
 /// does not reach it, only the Tauri window theme switches it.
@@ -119,7 +105,7 @@ function AppBody() {
       }
       toast.success(t("sandbox.created"));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "sandbox.createFailed");
     } finally {
       setSandboxBusy(false);
     }
@@ -142,7 +128,7 @@ function AppBody() {
       }
       toast.success(t("sandbox.removed"));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "sandbox.leaveFailed");
       try {
         const status = await sandboxStatus();
         if (version === sandboxVersion.current) setSandbox(status);
@@ -194,6 +180,30 @@ function AppBody() {
       })
       .catch(() => {});
   }, []);
+
+  /// One toast however many times the close button is pressed, leading to the
+  /// Cleanup screen, where Cancel is.
+  useEffect(() => {
+    let stop: (() => void) | null = null;
+    let gone = false;
+    onCloseBlocked(() => {
+      toast.info(t("clean.closeBlocked"), {
+        id: "close-blocked",
+        action: { label: t("common.view"), onClick: () => setScreen("clean") },
+      });
+    })
+      .then((unlisten) => {
+        if (gone) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {
+        // Outside Tauri: no window to close.
+      });
+    return () => {
+      gone = true;
+      stop?.();
+    };
+  }, [t]);
 
   return (
     <AppShell
@@ -258,7 +268,6 @@ function AppBody() {
             ...previous,
             results: null,
             analyzedAt: null,
-            excluded: new Map(),
           }))}
         />
       )}

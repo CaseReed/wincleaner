@@ -18,6 +18,7 @@ import {
   type UpdateCheck,
 } from "@/lib/api";
 import { useI18n, type LanguagePreference, type TranslationKey } from "@/i18n";
+import { toastError } from "@/lib/errors";
 import { ruleLabel } from "@/lib/rule-i18n";
 import {
   readAutoCheck,
@@ -215,7 +216,7 @@ function SandboxSection({
   onEnterSandbox?: () => void;
   onLeaveSandbox?: () => void;
 }) {
-  const { t, tx, formatCount } = useI18n();
+  const { t, tx, txn, formatCount } = useI18n();
   return (
     <>
       <p className="text-muted-foreground">{t("sandboxSection.what")}</p>
@@ -228,15 +229,19 @@ function SandboxSection({
           </p>
           <p className="text-muted-foreground">
             {tx("sandboxSection.counts", {
-              junk: <span className="font-mono tnum">{formatCount(sandbox.junk)}</span>,
-              sentinels: (
-                <span className="font-mono tnum">{formatCount(sandbox.sentinels)}</span>
-              ),
-              rules: (
-                <span className="font-mono tnum">
-                  {formatCount(sandbox.winapp2_rules)}
-                </span>
-              ),
+              junk: txn("sandboxSection.countJunk", sandbox.junk, {
+                count: <span className="font-mono tnum">{formatCount(sandbox.junk)}</span>,
+              }),
+              sentinels: txn("sandboxSection.countSentinels", sandbox.sentinels, {
+                count: <span className="font-mono tnum">{formatCount(sandbox.sentinels)}</span>,
+              }),
+              rules: txn("sandboxSection.countRules", sandbox.winapp2_rules, {
+                count: (
+                  <span className="font-mono tnum">
+                    {formatCount(sandbox.winapp2_rules)}
+                  </span>
+                ),
+              }),
             })}
           </p>
           <div className="mt-1 flex items-center gap-3">
@@ -327,7 +332,7 @@ function ExclusionsSection({ disabled, onChange, onBusyChange }: {
       setExclusions(await listExclusions());
       toast.success(t("exclusions.removed"));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "exclusions.removeFailed");
     } finally {
       pending.current = false;
       setBusy(null);
@@ -431,7 +436,7 @@ function SandboxOrphansLine() {
       setOrphans(await sandboxOrphans());
       toast.success(tn("sandboxSection.orphansRemoved", removed));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "sandboxSection.orphansFailed");
     } finally {
       setBusy(false);
     }
@@ -537,7 +542,8 @@ export function SettingsPanel({
           <Section title={t("settings.whatsNew", { version: whatsNew.version })}>
             {/* Plain text, deliberately: no markdown renderer and no HTML, so
                 release notes can never become an injection surface (see
-                docs/design-updater.md §3). Bullets stay as "- " text. */}
+                docs/design-updater.md §3). List items arrive as "• " text
+                (scripts/extract-whats-new.mjs). */}
             <p
               data-testid="whats-new"
               className="text-sm whitespace-pre-wrap text-muted-foreground"
@@ -566,7 +572,15 @@ export function SettingsPanel({
           </Section>
 
           <Section title={t("settings.exclusions")} testId="exclusions">
-            <ExclusionsSection disabled={operationDisabled} onChange={onExclusionsChange} onBusyChange={onExclusionBusyChange} />
+            {/* Keyed by the profile: entering or leaving the sandbox from this
+                screen switches the exclusions store and the rule catalogue,
+                so the section reads both again from scratch. */}
+            <ExclusionsSection
+              key={sandbox?.root ?? "real-profile"}
+              disabled={operationDisabled}
+              onChange={onExclusionsChange}
+              onBusyChange={onExclusionBusyChange}
+            />
           </Section>
 
           <Section title={t("settings.notices")} testId="notices">
