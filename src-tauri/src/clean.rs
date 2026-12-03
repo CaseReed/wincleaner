@@ -49,22 +49,48 @@ pub const SKIP_OTHER: &str = "other";
 /// Classifies a raw failure message into one of the four codes.
 ///
 /// Matching on the text is deliberate: the two sources are `std::io::Error`,
-/// whose `Display` ends in `(os error N)`, and the `trash` crate, which hands
-/// back a formatted `Debug` with no error number at all. One classifier over
-/// the string covers both without a second path that only one of them takes.
+/// whose `Display` ends in `(os error N)`, and the `trash` crate, whose
+/// `Display` wraps a `Debug` of its own error. From trash 5.4.0 a refused
+/// item reads `Os { code: …, description: "windows error: <path>: <reason>
+/// (0x80270027)" }`: the HRESULT is the last `(0x…)` in the text, either a
+/// copy engine code (`sherrors.h`, facility 0x27) or a Win32 error wrapped
+/// as `0x8007xxxx`. A batch cancelled as a whole still reads `Unknown {
+/// description: "Some operations were aborted" }`. One classifier over the
+/// string covers every source without a second path only one of them takes.
 pub fn skip_code(reason: &str) -> &'static str {
     if let Some(os) = os_error_number(reason) {
-        return match os {
-            32 | 33 => SKIP_IN_USE,
-            5 | 1920 => SKIP_ACCESS_DENIED,
-            2 | 3 => SKIP_NOT_FOUND,
-            _ => SKIP_OTHER,
-        };
+        return win32_skip_code(os);
     }
-    if reason.contains("operations were aborted") || reason.contains("being used by another") {
+    if let Some(hresult) = hresult_number(reason) {
+        match hresult {
+            // COPYENGINE_E_SHARING_VIOLATION_SRC / _DEST
+            0x8027_0027 | 0x8027_0028 => return SKIP_IN_USE,
+            // COPYENGINE_E_REQUIRES_ELEVATION, _ACCESS_DENIED_SRC / _DEST,
+            // _ACCESSDENIED_READONLY
+            0x8027_0002 | 0x8027_0021 | 0x8027_0022 | 0x8027_003F => return SKIP_ACCESS_DENIED,
+            // COPYENGINE_E_PATH_NOT_FOUND_SRC / _DEST
+            0x8027_0023 | 0x8027_0024 => return SKIP_NOT_FOUND,
+            // HRESULT_FROM_WIN32: the low word is the Win32 error.
+            h if h >> 16 == 0x8007 => return win32_skip_code((h & 0xFFFF) as i32),
+            _ => {}
+        }
+    }
+    if reason.contains("operations were aborted")
+        || reason.contains("being used by another")
+        || reason.contains("in use by another process")
+    {
         return SKIP_IN_USE;
     }
     SKIP_OTHER
+}
+
+fn win32_skip_code(error: i32) -> &'static str {
+    match error {
+        32 | 33 => SKIP_IN_USE,
+        5 | 1920 => SKIP_ACCESS_DENIED,
+        2 | 3 => SKIP_NOT_FOUND,
+        _ => SKIP_OTHER,
+    }
 }
 
 /// The `N` of a trailing `(os error N)`, when there is one.
@@ -73,6 +99,19 @@ fn os_error_number(reason: &str) -> Option<i32> {
     let rest = &reason[start..];
     let end = rest.find(')')?;
     rest[..end].trim().parse().ok()
+}
+
+/// The value of the last `(0x…)` holding exactly eight hex digits: the
+/// HRESULT the `trash` crate puts after its reason. `windows-result` prints
+/// it upper case (`0x80070020`), the crate's own items lower case.
+fn hresult_number(reason: &str) -> Option<u32> {
+    reason.rmatch_indices("(0x").find_map(|(at, _)| {
+        let digits = reason.get(at + 3..at + 11)?;
+        if reason.get(at + 11..at + 12) != Some(")") {
+            return None;
+        }
+        u32::from_str_radix(digits, 16).ok()
+    })
 }
 
 impl SkippedItem {
@@ -1531,6 +1570,54 @@ mod tests {
                 r#"Error during a `trash` operation: Unknown { description: "Some operations were aborted" }"#
             ),
             SKIP_IN_USE
+        );
+        // trash 5.4.0 per-item failures: the `Display` of `Os { .. }` as
+        // `describe_item_failure` (lower-case HRESULT) or
+        // `From<windows::core::Error>` (upper-case, from `windows-result`)
+        // build it.
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927705, description: "windows error: C:\\Users\\t\\x.log: the source is in use by another process (0x80270027)" }"#
+            ),
+            SKIP_IN_USE
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927711, description: "windows error: C:\\Users\\t\\x.log: access denied to the source (0x80270021) (and 2 more item(s))" }"#
+            ),
+            SKIP_ACCESS_DENIED
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927681, description: "windows error: C:\\Users\\t\\x.log: the item is read-only (0x8027003f)" }"#
+            ),
+            SKIP_ACCESS_DENIED
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927709, description: "windows error: C:\\Users\\t\\x.log: the source does not exist or is unavailable (0x80270023)" }"#
+            ),
+            SKIP_NOT_FOUND
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2147024864, description: "windows error: C:\\Users\\t\\x.log: Le processus ne peut pas accéder au fichier. (0x80070020)" }"#
+            ),
+            SKIP_IN_USE,
+            "a Win32 error wrapped as an HRESULT maps by its low word, whatever the language"
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2147024891, description: "windows error: Accès refusé. (0x80070005)" }"#
+            ),
+            SKIP_ACCESS_DENIED
+        );
+        assert_eq!(
+            skip_code(
+                r#"Error during a `trash` operation: Os { code: -2144927730, description: "windows error: C:\\Users\\t\\(0x80270027)\\x.log: the Recycle Bin is not available on this drive (0x8027000e)" }"#
+            ),
+            SKIP_OTHER,
+            "the code is the last `(0x…)`, not one inside the path"
         );
         assert_eq!(
             skip_code("The file cannot be accessed by the system. (os error 1920)"),
