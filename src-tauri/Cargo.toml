@@ -14,7 +14,8 @@ default-run = "wincleaner"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "wincleaner_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# rlib only: the `staticlib` and `cdylib` of the Tauri template serve mobile
+# targets, and this application is Windows desktop only.
 
 [features]
 # A separate executable and frontend; never part of the shipping application.
@@ -37,7 +38,9 @@ walkdir = "2"
 globset = "0.4"
 trash = "5"
 winreg = "0.52"
-sysinfo = "0.33"
+# Process listing only (`system`): no disk, network, component or user
+# enumeration, and no rayon pool behind `multithread`.
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 # One GET to the GitHub REST API for the manual update check (src/update.rs).
 # rustls only: no OpenSSL to build, and no system-proxy lookup.
 ureq = { version = "3.4.1", default-features = false, features = ["rustls"] }
