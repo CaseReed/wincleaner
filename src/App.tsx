@@ -71,6 +71,16 @@ function AppBody() {
   /// Scan and Clean continue while another screen is visible. The profile may
   /// not change beneath either operation.
   const [cleanBusy, setCleanBusy] = useState(false);
+  const [spaceBusy, setSpaceBusy] = useState(false);
+  const [startupBusy, setStartupBusy] = useState(false);
+  const [exclusionBusy, setExclusionBusy] = useState(false);
+  const [startupVisited, setStartupVisited] = useState(false);
+  const engineBusy = cleanBusy || spaceBusy || startupBusy || exclusionBusy;
+
+  function navigate(next: Screen) {
+    if (next === "startup") setStartupVisited(true);
+    setScreen(next);
+  }
   /// The Cleanup screen's own state, held here rather than inside the panel:
   /// an Analyze on a loaded profile is minutes of work, and a glance at Space
   /// or Settings used to throw it — and the last cleanup report, and the
@@ -96,7 +106,7 @@ function AppBody() {
   }, []);
 
   async function onEnterSandbox() {
-    if (cleanBusy || sandboxBusy) return;
+    if (engineBusy || sandboxBusy) return;
     const version = ++sandboxVersion.current;
     setSandboxBusy(true);
     try {
@@ -121,7 +131,7 @@ function AppBody() {
   /// dangerous case — a banner over the real profile, or none over the
   /// sandbox.
   async function onLeaveSandbox() {
-    if (cleanBusy || sandboxBusy) return;
+    if (engineBusy || sandboxBusy) return;
     const version = ++sandboxVersion.current;
     setSandboxBusy(true);
     try {
@@ -188,12 +198,12 @@ function AppBody() {
   return (
     <AppShell
       screen={screen}
-      onScreenChange={setScreen}
+      onScreenChange={navigate}
       dark={dark}
       onToggleTheme={() => setDark((v) => !v)}
       sandbox={sandbox}
       onLeaveSandbox={() => void onLeaveSandbox()}
-      sandboxDisabled={cleanBusy || sandboxBusy}
+      sandboxDisabled={engineBusy || sandboxBusy}
     >
       {/* The panel remains mounted across navigation so an engine operation,
           its progress listener and its mode cannot be lost. The sandbox key
@@ -208,18 +218,48 @@ function AppBody() {
           session={cleanSession}
           onSessionChange={setCleanSession}
           onBusyChange={setCleanBusy}
-          operationDisabled={sandboxBusy}
+          operationDisabled={sandboxBusy || spaceBusy || startupBusy || exclusionBusy}
         />
       </div>
-      {screen === "space" && <SpacePanel sandbox={sandbox} />}
-      {screen === "startup" && <StartupPanel sandbox={sandbox} />}
+      <div
+        hidden={screen !== "space"}
+        className={screen === "space" ? "flex min-h-0 flex-1 flex-col" : undefined}
+      >
+        <SpacePanel
+          key={sandbox ? sandbox.root : "real"}
+          sandbox={sandbox}
+          onBusyChange={setSpaceBusy}
+          operationDisabled={sandboxBusy || cleanBusy || startupBusy || exclusionBusy}
+        />
+      </div>
+      {startupVisited && (
+        <div
+          hidden={screen !== "startup"}
+          className={screen === "startup" ? "flex min-h-0 flex-1 flex-col" : undefined}
+        >
+          <StartupPanel
+            key={sandbox ? sandbox.root : "real"}
+            sandbox={sandbox}
+            onBusyChange={setStartupBusy}
+            operationDisabled={sandboxBusy || cleanBusy || spaceBusy || exclusionBusy}
+          />
+        </div>
+      )}
       {screen === "settings" && (
         <SettingsPanel
           sandbox={sandbox}
           sandboxBusy={sandboxBusy}
-          sandboxDisabled={cleanBusy}
+          sandboxDisabled={engineBusy}
           onEnterSandbox={() => void onEnterSandbox()}
           onLeaveSandbox={() => void onLeaveSandbox()}
+          operationDisabled={sandboxBusy || cleanBusy || spaceBusy || startupBusy}
+          onExclusionBusyChange={setExclusionBusy}
+          onExclusionsChange={() => setCleanSession((previous) => ({
+            ...previous,
+            results: null,
+            analyzedAt: null,
+            excluded: new Map(),
+          }))}
         />
       )}
       <Toaster theme={dark ? "dark" : "light"} />

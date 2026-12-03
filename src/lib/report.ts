@@ -55,12 +55,14 @@ export interface ReportRuleLine {
 /// `totalBytes` are what Clean actually reported freeing. The two can differ
 /// whenever a rule skips a file.
 export interface ReportData {
+  cancelled: boolean;
   version: string;
   generatedAt: Date;
   mode: CleanMode;
   rules: ReportRuleLine[];
   totalFiles: number;
   totalBytes: number;
+  recycledBytes: number;
   skipped: SkippedItem[];
 }
 
@@ -78,6 +80,7 @@ export function buildReportData(
 ): ReportData {
   const labels = new Map(rules.map((r) => [r.id, { label: r.label, label_fr: r.label_fr }]));
   return {
+    cancelled: cleanReport.cancelled ?? false,
     version,
     generatedAt,
     mode,
@@ -94,6 +97,7 @@ export function buildReportData(
     }),
     totalFiles: cleanReport.deleted,
     totalBytes: cleanReport.freed_bytes,
+    recycledBytes: cleanReport.recycled_bytes ?? 0,
     skipped: cleanReport.skipped,
   };
 }
@@ -111,6 +115,7 @@ export function buildReportText(data: ReportData, i18n: I18n): string {
   const lines: string[] = [
     t("report.text.header", { version: data.version, date }),
     t("report.text.mode", { mode: t(MODE_LABEL[data.mode]) }),
+    t(data.cancelled ? "operation.cancelledClean" : "history.completed"),
     t("report.text.note"),
     "",
   ];
@@ -134,6 +139,7 @@ export function buildReportText(data: ReportData, i18n: I18n): string {
       files: formatCount(data.totalFiles),
       bytes: formatBytes(data.totalBytes),
     }),
+    t("report.recycled", { bytes: formatBytes(data.recycledBytes) }),
   );
 
   if (data.skipped.length > 0) {
@@ -153,6 +159,8 @@ export function buildReportText(data: ReportData, i18n: I18n): string {
 /// measurement, `totals.*` is what Clean actually freed — `note` spells that
 /// out for a reader who only has the JSON.
 export interface ReportJson {
+  schema_version: 2;
+  status: "completed" | "cancelled";
   version: string;
   generated_at: string;
   mode: CleanMode;
@@ -164,17 +172,19 @@ export interface ReportJson {
     bytes_measured: number;
     skipped: number;
   }[];
-  totals: { files_deleted: number; bytes_freed: number };
+  totals: { files_processed: number; bytes_permanently_removed: number; bytes_recycled: number };
   skipped: { path: string; reason: string; code: string }[];
 }
 
 export function buildReportJson(data: ReportData): ReportJson {
   return {
+    schema_version: 2,
+    status: data.cancelled ? "cancelled" : "completed",
     version: data.version,
     generated_at: data.generatedAt.toISOString(),
     mode: data.mode,
     note:
-      "rules[].files_measured/bytes_measured come from the last Analyze; totals.files_deleted/bytes_freed are what Clean actually freed.",
+      "rules[].files_measured/bytes_measured come from the last Analyze; totals distinguish permanently removed logical bytes from bytes moved to the Recycle Bin. Neither is a measurement of free disk space.",
     rules: data.rules.map((r) => ({
       id: r.id,
       label: r.label,
@@ -182,7 +192,7 @@ export function buildReportJson(data: ReportData): ReportJson {
       bytes_measured: r.bytes,
       skipped: r.skipped,
     })),
-    totals: { files_deleted: data.totalFiles, bytes_freed: data.totalBytes },
+    totals: { files_processed: data.totalFiles, bytes_permanently_removed: data.totalBytes, bytes_recycled: data.recycledBytes },
     // The JSON keeps the raw message: it is what a script or a bug report
     // needs, and it is language-neutral like the rest of this shape.
     skipped: data.skipped.map((s) => ({

@@ -1,6 +1,7 @@
+use crate::cancellation::Cancellation;
 use crate::rules::{
-    canonical_profile_with, long_path, resolved_excludes_with, resolved_paths_with, system_env,
-    EnvLookup, Rule, RuleError, RuleKind,
+    canonical_profile_with, long_path, meets_min_age, resolved_excludes_with, resolved_paths_with,
+    system_env, EnvLookup, Rule, RuleError, RuleKind,
 };
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,10 @@ pub struct ScanResult {
     pub file_count: u64,
     pub total_bytes: u64,
     pub paths: Vec<String>,
+    /// Sizes from the same walk, aligned with paths. Kept in Rust for unique
+    /// selection totals and paged details; never sent wholesale to the webview.
+    #[serde(skip)]
+    pub path_bytes: Vec<u64>,
     pub skipped: u32,
     /// True when this rule's figures were reused from the Recycle Bin cache
     /// instead of measured (`recycle_cache.rs`). Only the Recycle Bin rule can
@@ -100,7 +105,7 @@ pub(crate) struct WalkRoot {
 ///
 /// An entry that is not a real directory (junction, link) is never expanded:
 /// `DirEntry::file_type` does not follow links.
-fn pattern_roots(pattern: &str) -> Vec<WalkRoot> {
+fn pattern_roots(pattern: &str, cancellation: &Cancellation) -> Vec<WalkRoot> {
     let segs: Vec<&str> = pattern.split('/').collect();
     let mut i = 0;
     let mut base = String::new();
@@ -129,10 +134,16 @@ fn pattern_roots(pattern: &str) -> Vec<WalkRoot> {
         let matcher = glob.compile_matcher();
         let mut next = Vec::new();
         for root in &current {
+            if cancellation.is_cancelled() {
+                return Vec::new();
+            }
             let Ok(entries) = std::fs::read_dir(root.replace('/', "\\")) else {
                 continue;
             };
             for e in entries.flatten() {
+                if cancellation.is_cancelled() {
+                    return Vec::new();
+                }
                 if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     continue;
                 }
@@ -313,15 +324,27 @@ pub(crate) fn confined_root(win_root: &str, profile_canon: &Path) -> Containment
 }
 
 /// Minimal walk roots for a set of patterns.
+#[cfg(test)]
 pub(crate) fn walk_roots(patterns: &[String]) -> Vec<WalkRoot> {
+    walk_roots_cancellable(patterns, &Cancellation::default())
+}
+
+pub(crate) fn walk_roots_cancellable(
+    patterns: &[String],
+    cancellation: &Cancellation,
+) -> Vec<WalkRoot> {
     let mut all: Vec<WalkRoot> = patterns
         .iter()
-        .flat_map(|p| pattern_roots(&to_slash(p)))
+        .take_while(|_| !cancellation.is_cancelled())
+        .flat_map(|p| pattern_roots(&to_slash(p), cancellation))
         .collect();
     all.sort_by(|a, b| a.path.cmp(&b.path));
 
     let mut minimal: Vec<WalkRoot> = Vec::new();
     for r in all {
+        if cancellation.is_cancelled() {
+            return Vec::new();
+        }
         // A root contained in another would be walked twice: it is absorbed,
         // raising the depth ceiling of the one containing it accordingly. The
         // sort puts parents before their children.
@@ -349,13 +372,19 @@ fn collect(
     patterns: &[String],
     excludes: &[String],
     profile_canon: &Path,
+    min_age_hours: u32,
+    cancellation: &Cancellation,
 ) -> Result<(BTreeMap<String, u64>, u32), RuleError> {
     let include = build_set(patterns)?;
     let exclude = build_set(excludes)?;
     let mut found: BTreeMap<String, u64> = BTreeMap::new();
     let mut skipped: u32 = 0;
+    let now = std::time::SystemTime::now();
 
-    for root in walk_roots(patterns) {
+    for root in walk_roots_cancellable(patterns, cancellation) {
+        if cancellation.is_cancelled() {
+            return Err(RuleError::Cancelled);
+        }
         let win_root = root.path.replace('/', "\\");
         match confined_root(&win_root, profile_canon) {
             Containment::Walkable => {}
@@ -390,6 +419,9 @@ fn collect(
         });
 
         for entry in walk {
+            if cancellation.is_cancelled() {
+                return Err(RuleError::Cancelled);
+            }
             let entry = match entry {
                 Ok(e) => e,
                 Err(err) => {
@@ -411,13 +443,17 @@ fn collect(
                 continue;
             }
             match entry.metadata() {
-                Ok(md) => {
+                Ok(md) if meets_min_age(min_age_hours, md.modified().ok(), now) => {
                     found.insert(win_path, md.len());
                 }
+                Ok(_) => {}
                 Err(_) => skipped += 1,
             }
         }
         skipped += reparse_skipped.get();
+    }
+    if cancellation.is_cancelled() {
+        return Err(RuleError::Cancelled);
     }
     Ok((found, skipped))
 }
@@ -427,8 +463,24 @@ pub fn scan_rule_with_api(
     lookup: EnvLookup,
     recycle: RecycleQuery,
 ) -> Result<ScanResult, RuleError> {
+    scan_rule_cancellable(rule, lookup, recycle, &Cancellation::default())
+}
+
+pub fn scan_rule_cancellable(
+    rule: &Rule,
+    lookup: EnvLookup,
+    recycle: RecycleQuery,
+    cancellation: &Cancellation,
+) -> Result<ScanResult, RuleError> {
+    if cancellation.is_cancelled() {
+        return Err(RuleError::Cancelled);
+    }
     if rule.kind == RuleKind::RecycleBin {
-        return Ok(match recycle() {
+        let queried = recycle();
+        if cancellation.is_cancelled() {
+            return Err(RuleError::Cancelled);
+        }
+        return Ok(match queried {
             Ok((count, bytes)) => ScanResult {
                 rule_id: rule.id.clone(),
                 file_count: count,
@@ -436,6 +488,7 @@ pub fn scan_rule_with_api(
                 paths: Vec::new(),
                 skipped: 0,
                 cached: false,
+                path_bytes: Vec::new(),
             },
             Err(_) => ScanResult {
                 rule_id: rule.id.clone(),
@@ -444,6 +497,7 @@ pub fn scan_rule_with_api(
                 paths: Vec::new(),
                 skipped: 1,
                 cached: false,
+                path_bytes: Vec::new(),
             },
         });
     }
@@ -451,7 +505,13 @@ pub fn scan_rule_with_api(
     let patterns = resolved_paths_with(rule, lookup)?;
     let excludes = resolved_excludes_with(rule, lookup)?;
     let profile_canon = canonical_profile_with(lookup)?;
-    let (found, skipped) = collect(&patterns, &excludes, &profile_canon)?;
+    let (found, skipped) = collect(
+        &patterns,
+        &excludes,
+        &profile_canon,
+        rule.min_age_hours,
+        cancellation,
+    )?;
     Ok(ScanResult {
         rule_id: rule.id.clone(),
         file_count: found.len() as u64,
@@ -459,6 +519,7 @@ pub fn scan_rule_with_api(
         paths: found.keys().cloned().collect(),
         skipped,
         cached: false,
+        path_bytes: found.values().copied().collect(),
     })
 }
 
@@ -515,6 +576,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cancellation_during_path_resolution_discards_the_walk() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let cancellation = Cancellation::default();
+        let cancelling_lookup = |name: &str| {
+            cancellation.cancel();
+            lookup(name)
+        };
+        let result = scan_rule_cancellable(
+            &temp_rule(vec![r"%TEMP%\**\*"], vec![]),
+            &cancelling_lookup,
+            &|| panic!("file rule must not query the bin"),
+            &cancellation,
+        );
+        assert_eq!(result.unwrap_err(), RuleError::Cancelled);
+    }
+
+    #[test]
+    fn cancellation_discards_a_recycle_query_that_was_already_in_flight() {
+        let mut rule = temp_rule(vec![], vec![]);
+        rule.kind = RuleKind::RecycleBin;
+        let cancellation = Cancellation::default();
+        let result = scan_rule_cancellable(
+            &rule,
+            &|_| None,
+            &|| {
+                cancellation.cancel();
+                Ok((500, 1024))
+            },
+            &cancellation,
+        );
+        assert_eq!(result.unwrap_err(), RuleError::Cancelled);
+    }
+
     fn temp_rule(paths: Vec<&str>, exclude: Vec<&str>) -> Rule {
         Rule {
             id: "windows.temp".into(),
@@ -522,6 +618,7 @@ mod tests {
             label: "Temporary files".into(),
             paths: paths.into_iter().map(String::from).collect(),
             exclude: exclude.into_iter().map(String::from).collect(),
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::Files,
             default_checked: true,
@@ -922,6 +1019,38 @@ mod tests {
     }
 
     #[test]
+    fn native_temp_retention_scans_only_old_files() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let temp = dir.path().join(r"AppData\Local\Temp");
+        let old = temp.join("a.txt");
+        let future = temp.join("sub").join("b.txt");
+        let now = std::time::SystemTime::now();
+        let two_days = std::time::Duration::from_secs(48 * 3600);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(now - two_days)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&future)
+            .unwrap()
+            .set_modified(now + two_days)
+            .unwrap();
+
+        let rules = crate::rules::load_rules_with(crate::rules::RULES_TOML, &lookup).unwrap();
+        let rule = rules.iter().find(|rule| rule.id == "windows.temp").unwrap();
+        assert_eq!(rule.min_age_hours, 24);
+        let scan = scan_rule_with_api(rule, &lookup, &no_recycle).unwrap();
+        assert_eq!(scan.paths, vec![old.to_string_lossy().to_string()]);
+        assert_eq!(scan.total_bytes, 3);
+        assert_eq!(scan.path_bytes, vec![3]);
+        assert!(future.exists());
+    }
+
+    #[test]
     fn scan_applies_the_exclusions() {
         let dir = fake_profile();
         let lookup = lookup_for(dir.path());
@@ -1004,6 +1133,7 @@ mod tests {
             label: "Recycle Bin".into(),
             paths: vec![],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::RecycleBin,
             default_checked: false,
@@ -1031,6 +1161,7 @@ mod tests {
             label: "Recycle Bin".into(),
             paths: vec![],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::RecycleBin,
             default_checked: false,

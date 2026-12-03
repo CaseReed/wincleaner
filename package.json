@@ -12,6 +12,7 @@
     "tauri": "tauri",
     "pretest": "npm run whats-new",
     "test": "vitest run",
+    "test:native": "node scripts/native-smoke.mjs",
     "pretest:watch": "npm run whats-new",
     "test:watch": "vitest",
     "whats-new": "node scripts/extract-whats-new.mjs",

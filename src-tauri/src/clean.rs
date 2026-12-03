@@ -1,9 +1,10 @@
+use crate::cancellation::Cancellation;
 use crate::rules::{
-    canonical_profile_with, system_env, EnvLookup, Risk, Rule, RuleError, RuleKind,
+    canonical_profile_with, meets_min_age, system_env, EnvLookup, Risk, Rule, RuleError, RuleKind,
 };
 use crate::scan::{
     build_set, confined_root, has_reparse_ancestor, is_reparse_point, query_recycle_bin,
-    scan_rule_with_api, to_slash, walk_roots, Containment, RecycleQuery,
+    scan_rule_cancellable, to_slash, walk_roots_cancellable, Containment, RecycleQuery,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -91,16 +92,26 @@ impl SkippedItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CleanReport {
+    /// Logical size permanently removed, not a measurement of free disk space.
     pub freed_bytes: u64,
+    /// Logical size moved to the Recycle Bin, still occupying the volume.
+    #[serde(default)]
+    pub recycled_bytes: u64,
+    /// Files removed from their original location, in either mode.
     pub deleted: u64,
     pub skipped: Vec<SkippedItem>,
+    /// Completed actions remain committed when the user stops a cleanup.
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 impl CleanReport {
     pub fn merge(&mut self, other: CleanReport) {
         self.freed_bytes += other.freed_bytes;
+        self.recycled_bytes += other.recycled_bytes;
         self.deleted += other.deleted;
         self.skipped.extend(other.skipped);
+        self.cancelled |= other.cancelled;
     }
 }
 
@@ -130,7 +141,7 @@ pub type TrashDelete<'a> = &'a dyn Fn(&[PathBuf]) -> Result<(), String>;
 pub const TRASH_BATCH: usize = 500;
 
 /// Called after each deletion step with the running counts of the rule being
-/// cleaned: `(deleted, freed_bytes)`. A step is one file in `Permanent` mode,
+/// cleaned: `(processed_files, processed_bytes)`. A step is one file in `Permanent` mode,
 /// one batch in `Trash` mode. Injected, like `TrashDelete`, so the sequence the
 /// front end draws is asserted without a Tauri application — the caller decides
 /// how often that becomes an event (`commands.rs::PROGRESS_EVERY`).
@@ -154,26 +165,73 @@ type Approved = (PathBuf, u64, String);
 /// lot: without the retry, one locked file would cost the other 499 their place
 /// in `deleted` and name none of them in `skipped`. The fallback pays a batch's
 /// worth of calls only on the batch that failed.
-fn send_to_trash(batch: &[Approved], trash: TrashDelete, report: &mut CleanReport) {
+fn send_to_trash(
+    batch: &[Approved],
+    trash: TrashDelete,
+    report: &mut CleanReport,
+    profile_canon: &Path,
+    min_age_hours: u32,
+    cancellation: &Cancellation,
+) {
+    if cancellation.is_cancelled() {
+        report.cancelled = true;
+        return;
+    }
     let paths: Vec<PathBuf> = batch.iter().map(|(real, _, _)| real.clone()).collect();
     if trash(&paths).is_ok() {
         report.deleted += batch.len() as u64;
-        report.freed_bytes += batch.iter().map(|(_, size, _)| size).sum::<u64>();
+        report.recycled_bytes += batch.iter().map(|(_, size, _)| size).sum::<u64>();
+        report.cancelled |= cancellation.is_cancelled();
         return;
     }
     for (real, size, scanned) in batch {
-        let reason = match trash(std::slice::from_ref(real)) {
+        report.cancelled |= cancellation.is_cancelled();
+        // A failed shell operation may already have moved this file. Only an
+        // explicit NotFound proves its name disappeared: access failures must
+        // not be mistaken for successful moves, including after cancellation.
+        match std::fs::symlink_metadata(real) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                report.deleted += 1;
+                report.recycled_bytes += size;
+                continue;
+            }
+            Err(error) => {
+                report
+                    .skipped
+                    .push(SkippedItem::new(scanned.clone(), error.to_string()));
+                continue;
+            }
+            Ok(_) => {}
+        }
+        if report.cancelled {
+            continue;
+        }
+        // A retry is a new deletion attempt: the batch may have taken time,
+        // and any surviving path can now cross a junction or have been edited.
+        // Recheck every guard even for rules without an age restriction.
+        let (retry_path, retry_size) = match deletable_path(scanned, profile_canon, min_age_hours) {
+            Ok(approved) => approved,
+            Err(reason) => {
+                report
+                    .skipped
+                    .push(SkippedItem::new(scanned.clone(), reason));
+                continue;
+            }
+        };
+        let reason = match trash(std::slice::from_ref(&retry_path)) {
             Ok(()) => None,
-            // A file the failed batch did move is gone from the disk: the retry
-            // cannot find it any more, and calling that "skipped" would be a
-            // lie about what is still there.
-            Err(reason) if real.exists() => Some(reason),
-            Err(_) => None,
+            Err(_)
+                if std::fs::symlink_metadata(&retry_path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(reason) => Some(reason),
         };
         match reason {
             None => {
                 report.deleted += 1;
-                report.freed_bytes += size;
+                report.recycled_bytes += retry_size;
             }
             Some(reason) => report
                 .skipped
@@ -203,7 +261,11 @@ pub fn effective_mode(mode: CleanMode, risk: Risk) -> CleanMode {
 /// its size. Both `trash::delete` and `remove_file` accept that form; nothing
 /// is displayed from it (`skipped` entries carry the scanned path), so nothing
 /// justifies shortening it.
-fn deletable_path(path: &str, profile_canon: &Path) -> Result<(PathBuf, u64), String> {
+fn deletable_path(
+    path: &str,
+    profile_canon: &Path,
+    min_age_hours: u32,
+) -> Result<(PathBuf, u64), String> {
     let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if is_reparse_point(&md) {
         return Err("the path has become a reparse point".to_string());
@@ -217,6 +279,13 @@ fn deletable_path(path: &str, profile_canon: &Path) -> Result<(PathBuf, u64), St
     }
     if has_reparse_ancestor(Path::new(path), profile_canon) {
         return Err("the path has a reparse ancestor".to_string());
+    }
+    if !meets_min_age(
+        min_age_hours,
+        md.modified().ok(),
+        std::time::SystemTime::now(),
+    ) {
+        return Err("the file is retained because its modification time is recent, unknown or in the future".to_string());
     }
     Ok((real, md.len()))
 }
@@ -233,10 +302,15 @@ fn remove_emptied_directories(
     patterns: &[String],
     excludes: &[String],
     profile_canon: &Path,
+    min_age_hours: u32,
+    cancellation: &Cancellation,
 ) -> Result<(), RuleError> {
     let include = build_set(patterns)?;
     let exclude = build_set(excludes)?;
-    for root in walk_roots(patterns) {
+    for root in walk_roots_cancellable(patterns, cancellation) {
+        if cancellation.is_cancelled() {
+            break;
+        }
         let win_root = root.path.replace('/', "\\");
         if confined_root(&win_root, profile_canon) != Containment::Walkable {
             continue;
@@ -256,6 +330,9 @@ fn remove_emptied_directories(
             !(e.file_type().is_dir() && e.metadata().map(|m| is_reparse_point(&m)).unwrap_or(true))
         });
         for entry in walk.filter_map(|e| e.ok()) {
+            if cancellation.is_cancelled() {
+                break;
+            }
             if !entry.file_type().is_dir() {
                 continue;
             }
@@ -263,7 +340,14 @@ fn remove_emptied_directories(
             // erase the link, not its contents.
             if entry
                 .metadata()
-                .map(|m| is_reparse_point(&m))
+                .map(|m| {
+                    is_reparse_point(&m)
+                        || !meets_min_age(
+                            min_age_hours,
+                            m.modified().ok(),
+                            std::time::SystemTime::now(),
+                        )
+                })
                 .unwrap_or(true)
             {
                 continue;
@@ -308,21 +392,65 @@ pub fn clean_rule_with_trash(
     trash: TrashDelete,
     tick: CleanTick,
 ) -> Result<CleanReport, RuleError> {
+    clean_rule_with_trash_cancellable(
+        rule,
+        mode,
+        lookup,
+        recycle_query,
+        recycle_empty,
+        trash,
+        tick,
+        &Cancellation::default(),
+    )
+}
+
+/// The shell call already in flight cannot be interrupted. Cancellation is
+/// observed before each file/batch and again as soon as that call returns.
+#[allow(clippy::too_many_arguments)]
+pub fn clean_rule_with_trash_cancellable(
+    rule: &Rule,
+    mode: CleanMode,
+    lookup: EnvLookup,
+    recycle_query: RecycleQuery,
+    recycle_empty: RecycleEmpty,
+    trash: TrashDelete,
+    tick: CleanTick,
+    cancellation: &Cancellation,
+) -> Result<CleanReport, RuleError> {
     // Internal re-scan just before deleting: the front end never sent a path,
     // and the state of the disk may have changed since the scan.
-    let scan = scan_rule_with_api(rule, lookup, recycle_query)?;
+    let scan = match scan_rule_cancellable(rule, lookup, recycle_query, cancellation) {
+        Ok(scan) => scan,
+        Err(RuleError::Cancelled) => {
+            return Ok(CleanReport {
+                cancelled: true,
+                ..CleanReport::default()
+            })
+        }
+        Err(error) => return Err(error),
+    };
+    if cancellation.is_cancelled() {
+        return Ok(CleanReport {
+            cancelled: true,
+            ..CleanReport::default()
+        });
+    }
 
     if rule.kind == RuleKind::RecycleBin {
         return Ok(match recycle_empty() {
             Ok(()) => CleanReport {
+                cancelled: cancellation.is_cancelled(),
                 freed_bytes: scan.total_bytes,
+                recycled_bytes: 0,
                 deleted: scan.file_count,
                 skipped: Vec::new(),
             },
             Err(reason) => CleanReport {
                 freed_bytes: 0,
+                recycled_bytes: 0,
                 deleted: 0,
                 skipped: vec![SkippedItem::new(rule.label.clone(), reason)],
+                cancelled: cancellation.is_cancelled(),
             },
         });
     }
@@ -335,13 +463,21 @@ pub fn clean_rule_with_trash(
     let mut pending: Vec<Approved> = Vec::new();
 
     for path in &scan.paths {
-        let (real, size) = match deletable_path(path, &profile_canon) {
+        if cancellation.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        let (real, size) = match deletable_path(path, &profile_canon, rule.min_age_hours) {
             Ok(v) => v,
             Err(reason) => {
                 report.skipped.push(SkippedItem::new(path.clone(), reason));
                 continue;
             }
         };
+        if cancellation.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
         match target {
             CleanMode::Permanent => {
                 match std::fs::remove_file(&real) {
@@ -358,21 +494,63 @@ pub fn clean_rule_with_trash(
             CleanMode::Trash => {
                 pending.push((real, size, path.clone()));
                 if pending.len() == TRASH_BATCH {
-                    send_to_trash(&pending, trash, &mut report);
+                    send_to_trash(
+                        &pending,
+                        trash,
+                        &mut report,
+                        &profile_canon,
+                        rule.min_age_hours,
+                        cancellation,
+                    );
                     pending.clear();
-                    tick(report.deleted, report.freed_bytes);
+                    tick(report.deleted, report.freed_bytes + report.recycled_bytes);
                 }
             }
             CleanMode::Auto => unreachable!("effective_mode never returns Auto"),
         }
     }
-    if !pending.is_empty() {
-        send_to_trash(&pending, trash, &mut report);
-        tick(report.deleted, report.freed_bytes);
+    report.cancelled |= cancellation.is_cancelled();
+    if !pending.is_empty() && !report.cancelled {
+        send_to_trash(
+            &pending,
+            trash,
+            &mut report,
+            &profile_canon,
+            rule.min_age_hours,
+            cancellation,
+        );
+        tick(report.deleted, report.freed_bytes + report.recycled_bytes);
     }
 
-    remove_emptied_directories(&patterns, &excludes, &profile_canon)?;
+    if !report.cancelled {
+        remove_emptied_directories(
+            &patterns,
+            &excludes,
+            &profile_canon,
+            rule.min_age_hours,
+            cancellation,
+        )?;
+    }
+    report.cancelled |= cancellation.is_cancelled();
     Ok(report)
+}
+
+pub fn clean_rule_cancellable(
+    rule: &Rule,
+    mode: CleanMode,
+    tick: CleanTick,
+    cancellation: &Cancellation,
+) -> Result<CleanReport, RuleError> {
+    clean_rule_with_trash_cancellable(
+        rule,
+        mode,
+        &system_env,
+        &query_recycle_bin,
+        &empty_recycle_bin,
+        &trash_delete,
+        tick,
+        cancellation,
+    )
 }
 
 pub fn clean_rule(rule: &Rule, mode: CleanMode, tick: CleanTick) -> Result<CleanReport, RuleError> {
@@ -403,6 +581,7 @@ pub fn empty_recycle_bin() -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::rules::{Risk, Rule, RuleKind};
+    use crate::scan::scan_rule_with_api;
     use std::fs;
     use std::fs::OpenOptions;
     use std::path::Path;
@@ -435,6 +614,7 @@ mod tests {
             label: "Temporary files".into(),
             paths: vec![r"%TEMP%\**\*".into()],
             exclude: vec![],
+            min_age_hours: 0,
             risk,
             kind: RuleKind::Files,
             default_checked: true,
@@ -453,6 +633,7 @@ mod tests {
             label: "Recycle Bin".into(),
             paths: vec![],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::RecycleBin,
             default_checked: false,
@@ -470,6 +651,148 @@ mod tests {
 
     fn forbidden_recycle_empty() -> Result<(), String> {
         panic!("the recycle bin API must not be called for a \"files\" rule");
+    }
+
+    #[test]
+    fn cancellation_stops_permanent_deletion_after_the_current_file() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let cancellation = Cancellation::default();
+        let report = clean_rule_with_trash_cancellable(
+            &temp_rule(Risk::Low),
+            CleanMode::Permanent,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &|_| panic!("permanent cleanup never calls the shell"),
+            &mut |_, _| cancellation.cancel(),
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(report.freed_bytes, 3);
+        assert!(dir.path().join(r"AppData\Local\Temp\sub\b.txt").exists());
+    }
+
+    #[test]
+    fn cancellation_waits_for_one_shell_batch_and_keeps_remaining_files() {
+        let dir = TempDir::new().unwrap();
+        temp_files(dir.path(), TRASH_BATCH + 3);
+        let lookup = lookup_for(dir.path());
+        let cancellation = Cancellation::default();
+        let calls = std::cell::Cell::new(0);
+        let trash = |paths: &[PathBuf]| {
+            calls.set(calls.get() + 1);
+            for path in paths {
+                fs::remove_file(path).unwrap();
+            }
+            cancellation.cancel();
+            Ok(())
+        };
+        let report = clean_rule_with_trash_cancellable(
+            &temp_rule(Risk::Low),
+            CleanMode::Trash,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &trash,
+            &mut |_, _| {},
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(report.deleted, TRASH_BATCH as u64);
+        assert_eq!(report.recycled_bytes, TRASH_BATCH as u64 * 4);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(
+            fs::read_dir(dir.path().join(r"AppData\Local\Temp"))
+                .unwrap()
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn cancellation_counts_committed_moves_from_a_failed_batch_without_retrying() {
+        let dir = TempDir::new().unwrap();
+        temp_files(dir.path(), 5);
+        let lookup = lookup_for(dir.path());
+        let cancellation = Cancellation::default();
+        let calls = std::cell::Cell::new(0);
+        let trash = |paths: &[PathBuf]| {
+            calls.set(calls.get() + 1);
+            fs::remove_file(&paths[0]).unwrap();
+            fs::remove_file(&paths[1]).unwrap();
+            cancellation.cancel();
+            Err("batch interrupted".to_string())
+        };
+        let report = clean_rule_with_trash_cancellable(
+            &temp_rule(Risk::Low),
+            CleanMode::Trash,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &trash,
+            &mut |_, _| {},
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(report.deleted, 2);
+        assert_eq!(report.recycled_bytes, 8);
+        assert_eq!(
+            fs::read_dir(dir.path().join(r"AppData\Local\Temp"))
+                .unwrap()
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn cancellation_during_recycle_measurement_never_empties_it() {
+        let cancellation = Cancellation::default();
+        let report = clean_rule_with_trash_cancellable(
+            &recycle_bin_rule(),
+            CleanMode::Permanent,
+            &|_| None,
+            &|| {
+                cancellation.cancel();
+                Ok((10, 1024))
+            },
+            &|| panic!("cancelled measurement must not empty the bin"),
+            &|_| panic!("recycle rule never calls trash"),
+            &mut |_, _| {},
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.freed_bytes, 0);
+    }
+
+    #[test]
+    fn cancellation_during_recycle_empty_keeps_its_completed_result() {
+        let cancellation = Cancellation::default();
+        let report = clean_rule_with_trash_cancellable(
+            &recycle_bin_rule(),
+            CleanMode::Permanent,
+            &|_| None,
+            &|| Ok((10, 1024)),
+            &|| {
+                cancellation.cancel();
+                Ok(())
+            },
+            &|_| panic!("recycle rule never calls trash"),
+            &mut |_, _| {},
+            &cancellation,
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(report.deleted, 10);
+        assert_eq!(report.freed_bytes, 1024);
     }
 
     fn junction(link: &Path, target: &Path) {
@@ -495,7 +818,7 @@ mod tests {
         let f = dir.path().join("a.txt");
         fs::write(&f, b"aaa").unwrap();
         let (_, size) =
-            deletable_path(&f.to_string_lossy(), &profile).expect("should be deletable");
+            deletable_path(&f.to_string_lossy(), &profile, 0).expect("should be deletable");
         assert_eq!(size, 3);
     }
 
@@ -505,7 +828,7 @@ mod tests {
         let profile = std::fs::canonicalize(dir.path()).unwrap();
         let d = dir.path().join("a.txt");
         fs::create_dir(&d).unwrap();
-        let err = deletable_path(&d.to_string_lossy(), &profile).unwrap_err();
+        let err = deletable_path(&d.to_string_lossy(), &profile, 0).unwrap_err();
         assert!(err.contains("regular file"), "reason = {err}");
     }
 
@@ -522,7 +845,7 @@ mod tests {
         let trap = profile_dir.join("a.txt");
         junction(&trap, &outside);
 
-        let err = deletable_path(&trap.to_string_lossy(), &profile).unwrap_err();
+        let err = deletable_path(&trap.to_string_lossy(), &profile, 0).unwrap_err();
         assert!(err.contains("reparse point"), "reason = {err}");
         assert!(outside.join("precious.txt").exists());
     }
@@ -539,7 +862,7 @@ mod tests {
         fs::write(&f, b"precious").unwrap();
         let profile = std::fs::canonicalize(&profile_dir).unwrap();
 
-        let err = deletable_path(&f.to_string_lossy(), &profile).unwrap_err();
+        let err = deletable_path(&f.to_string_lossy(), &profile, 0).unwrap_err();
         assert!(err.contains("reparse"), "reason = {err}");
         assert!(f.exists());
     }
@@ -555,7 +878,7 @@ mod tests {
         fs::write(&f, b"precious").unwrap();
         let profile = std::fs::canonicalize(&profile_dir).unwrap();
 
-        let err = deletable_path(&f.to_string_lossy(), &profile).unwrap_err();
+        let err = deletable_path(&f.to_string_lossy(), &profile, 0).unwrap_err();
         assert!(err.contains("outside the user profile"), "reason = {err}");
         assert!(f.exists());
     }
@@ -637,7 +960,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.deleted, 2);
-        assert_eq!(report.freed_bytes, 8);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.recycled_bytes, 8);
         let temp = dir.path().join("AppData").join("Local").join("Temp");
         assert!(!temp.join("a.txt").exists());
     }
@@ -650,6 +974,102 @@ mod tests {
             fs::write(temp.join(format!("f{n:05}.txt")), b"junk").unwrap();
         }
         (count * 4) as u64
+    }
+
+    fn age_temp_files(profile: &Path, count: usize) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        for n in 0..count {
+            fs::File::options()
+                .write(true)
+                .open(
+                    profile
+                        .join(r"AppData\Local\Temp")
+                        .join(format!("f{n:05}.txt")),
+                )
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn retention_rechecks_files_modified_after_the_clean_rescan_in_both_modes() {
+        for (mode, count) in [
+            (CleanMode::Permanent, 2),
+            (CleanMode::Trash, TRASH_BATCH + 1),
+        ] {
+            let dir = TempDir::new().unwrap();
+            temp_files(dir.path(), count);
+            age_temp_files(dir.path(), count);
+            let victim = dir
+                .path()
+                .join(r"AppData\Local\Temp")
+                .join(format!("f{:05}.txt", count - 1));
+            let lookup = lookup_for(dir.path());
+            let mut rule = temp_rule(Risk::Low);
+            rule.min_age_hours = 24;
+            let initial = scan_rule_with_api(&rule, &lookup, &forbidden_recycle_query).unwrap();
+            assert_eq!(initial.file_count, count as u64);
+            let mut edited = false;
+            let trash = |paths: &[PathBuf]| {
+                paths
+                    .iter()
+                    .try_for_each(|path| fs::remove_file(path).map_err(|error| error.to_string()))
+            };
+            let report = clean_rule_with_trash(
+                &rule,
+                mode,
+                &lookup,
+                &forbidden_recycle_query,
+                &forbidden_recycle_empty,
+                &trash,
+                &mut |_, _| {
+                    if !edited {
+                        fs::write(&victim, b"active installer data").unwrap();
+                        edited = true;
+                    }
+                },
+            )
+            .unwrap();
+            assert!(edited);
+            assert_eq!(report.deleted, (count - 1) as u64, "{mode:?}");
+            assert_eq!(fs::read(&victim).unwrap(), b"active installer data");
+            assert_eq!(report.skipped.len(), 1);
+            assert!(report.skipped[0].reason.contains("retained"));
+        }
+    }
+
+    #[test]
+    fn retention_is_checked_again_before_retrying_a_failed_trash_batch() {
+        let dir = TempDir::new().unwrap();
+        temp_files(dir.path(), 3);
+        age_temp_files(dir.path(), 3);
+        let victim = dir.path().join(r"AppData\Local\Temp\f00002.txt");
+        let lookup = lookup_for(dir.path());
+        let mut rule = temp_rule(Risk::Low);
+        rule.min_age_hours = 24;
+        let trash = |paths: &[PathBuf]| {
+            if paths.len() > 1 {
+                fs::write(&victim, b"active installer data").unwrap();
+                return Err("batch interrupted".to_string());
+            }
+            fs::remove_file(&paths[0]).map_err(|error| error.to_string())
+        };
+        let report = clean_rule_with_trash(
+            &rule,
+            CleanMode::Trash,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &trash,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.deleted, 2);
+        assert_eq!(report.recycled_bytes, 8);
+        assert_eq!(fs::read(&victim).unwrap(), b"active installer data");
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.skipped[0].reason.contains("retained"));
     }
 
     /// The item itself: 59,000 files handed over one at a time measured about
@@ -680,7 +1100,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.deleted, 5_000);
-        assert_eq!(report.freed_bytes, bytes);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.recycled_bytes, bytes);
         assert!(report.skipped.is_empty());
         assert_eq!(
             *sizes.borrow(),
@@ -753,7 +1174,8 @@ mod tests {
         // One failed batch of four, then the four retries.
         assert_eq!(*calls.borrow(), vec![4, 1, 1, 1, 1]);
         assert_eq!(report.deleted, 3);
-        assert_eq!(report.freed_bytes, 12);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.recycled_bytes, 12);
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].path.ends_with("f00002.txt"));
         assert_eq!(report.skipped[0].reason, "the file is in use");
@@ -788,9 +1210,76 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.deleted, 1);
-        assert_eq!(report.freed_bytes, 4);
+        assert_eq!(report.freed_bytes, 0);
+        assert_eq!(report.recycled_bytes, 4);
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].path.ends_with("f00001.txt"));
+    }
+
+    #[test]
+    fn a_failed_trash_batch_rechecks_junction_ancestors_before_retrying() {
+        for target_inside_profile in [false, true] {
+            let base = TempDir::new().unwrap();
+            let profile = base.path().join("profile");
+            let temp = profile.join(r"AppData\Local\Temp");
+            let victim_dir = temp.join("sub");
+            let retained_dir = profile.join("retained-original");
+            let target = if target_inside_profile {
+                profile.join("precious")
+            } else {
+                base.path().join("outside")
+            };
+            fs::create_dir_all(&victim_dir).unwrap();
+            fs::create_dir_all(&target).unwrap();
+            fs::write(temp.join("a.txt"), b"junk").unwrap();
+            fs::write(victim_dir.join("b.txt"), b"old junk").unwrap();
+            let sentinel = target.join("b.txt");
+            fs::write(&sentinel, b"precious data").unwrap();
+            let lookup = lookup_for(&profile);
+            let calls = std::cell::RefCell::new(Vec::<Vec<PathBuf>>::new());
+            let trash = |paths: &[PathBuf]| {
+                calls.borrow_mut().push(paths.to_vec());
+                if paths.len() > 1 {
+                    // Keep the original files in our disposable profile and
+                    // replace only their former parent with the attack link.
+                    fs::rename(&victim_dir, &retained_dir).unwrap();
+                    junction(&victim_dir, &target);
+                    return Err("batch interrupted".to_string());
+                }
+                fs::remove_file(&paths[0]).map_err(|error| error.to_string())
+            };
+            let rule = temp_rule(Risk::Medium);
+            assert_eq!(rule.min_age_hours, 0, "guards must apply without retention");
+            let report = clean_rule_with_trash(
+                &rule,
+                CleanMode::Trash,
+                &lookup,
+                &forbidden_recycle_query,
+                &forbidden_recycle_empty,
+                &trash,
+                &mut |_, _| {},
+            )
+            .unwrap();
+
+            assert_eq!(fs::read(&sentinel).unwrap(), b"precious data");
+            assert_eq!(fs::read(retained_dir.join("b.txt")).unwrap(), b"old junk");
+            let calls = calls.borrow();
+            assert_eq!(calls.len(), 2, "the batch and the one safe retry only");
+            assert_eq!(calls[0].len(), 2);
+            assert_eq!(calls[1].len(), 1);
+            assert!(calls[1][0].ends_with("a.txt"));
+            assert_eq!(report.deleted, 1);
+            assert_eq!(report.recycled_bytes, 4);
+            assert_eq!(report.skipped.len(), 1);
+            assert!(report.skipped[0].path.ends_with(r"sub\b.txt"));
+            assert!(if target_inside_profile {
+                report.skipped[0].reason.contains("reparse ancestor")
+            } else {
+                report.skipped[0]
+                    .reason
+                    .contains("outside the user profile")
+            });
+        }
     }
 
     /// `Permanent` mode stays one `remove_file` per file — and therefore one
@@ -1015,11 +1504,15 @@ mod tests {
     fn merge_adds_two_reports_together() {
         let mut a = CleanReport {
             freed_bytes: 10,
+            recycled_bytes: 0,
+            cancelled: false,
             deleted: 2,
             skipped: vec![SkippedItem::new("x", "y")],
         };
         a.merge(CleanReport {
             freed_bytes: 5,
+            recycled_bytes: 0,
+            cancelled: false,
             deleted: 1,
             skipped: vec![SkippedItem::new("z", "w")],
         });

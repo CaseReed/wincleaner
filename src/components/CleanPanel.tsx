@@ -1,11 +1,18 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { ClipboardCopy, Info, Loader2, ShieldCheck, ShieldX, TriangleAlert } from "lucide-react";
+import { Info, Loader2, Search, ShieldCheck, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import whatsNew from "@/generated/whats-new.json";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ReclaimGauge, prefersReducedMotion } from "@/components/ReclaimGauge";
+import { useSelectionTotals } from "@/lib/useSelectionTotals";
+import { SavedSelections } from "./SavedSelections";
+import { CleaningHistory } from "./CleaningHistory";
+import { recordCleanHistory } from "@/lib/clean-history";
+import { CleanReportCard } from "./CleanReportCard";
+import { SandboxVerdictCard } from "./SandboxVerdictCard";
+export { verdictPasses } from "./SandboxVerdictCard";
 import { RuleCategory } from "@/components/RuleCategory";
 import { useI18n, type I18n, type TranslationKey } from "@/i18n";
 import {
@@ -13,10 +20,10 @@ import {
   buildReportJson,
   buildReportText,
   MODE_LABEL,
-  skipReasonKey,
 } from "@/lib/report";
 import {
   clean,
+  cancelOperation,
   filterRules,
   groupByCategory,
   addExclusion,
@@ -30,9 +37,8 @@ import {
   runningBrowsers,
   sandboxVerify,
   scan,
-  remainingAfterExclusions,
+  scanSelection,
   sortGrouped,
-  sumRemaining,
   type CleanMode,
   type CleanProgress,
   type ExclusionScope,
@@ -70,6 +76,7 @@ const MODE_HELP: Record<CleanMode, TranslationKey> = {
 /// the life of that mount.
 export interface CleanSession {
   results: ScanResult[] | null;
+  analyzedAt: Date | null;
   report: CleanReport | null;
   reportRules: ScanResult[];
   reportGeneratedAt: Date | null;
@@ -87,6 +94,7 @@ export interface CleanSession {
 
 export const emptyCleanSession: CleanSession = {
   results: null,
+  analyzedAt: null,
   report: null,
   reportRules: [],
   reportGeneratedAt: null,
@@ -98,24 +106,6 @@ export const emptyCleanSession: CleanSession = {
 /// One shared empty set, so "nothing ticked yet" keeps a stable identity
 /// through the memos below instead of invalidating them on every render.
 const NOTHING_SELECTED: Set<string> = new Set();
-
-/// Which rows a folder exclusion takes off the list.
-///
-/// The back end stored `%VAR%\folder\**`, so the whole folder is out — not
-/// just the row that was clicked. Hiding only that one row left its siblings
-/// on screen, each still offering an Exclude button for a file already
-/// excluded. The comparison is case-insensitive on the separator-normalised
-/// path, for the reason `exclusions.rs` spells out: Windows casing differs on
-/// the drive letter and on the 8.3 boundary.
-function hiddenByFolder(paths: string[], index: number): number[] {
-  const norm = (p: string) => p.replace(/\//g, "\\").toLowerCase();
-  const target = paths[index];
-  if (target === undefined) return [];
-  const cut = norm(target).lastIndexOf("\\");
-  if (cut < 0) return [index];
-  const prefix = norm(target).slice(0, cut + 1);
-  return paths.flatMap((p, i) => (norm(p).startsWith(prefix) ? [i] : []));
-}
 
 const SORT_KEY = "wincleaner.sortBySize";
 const HINT_KEY = "wincleaner.hintDismissed";
@@ -202,133 +192,10 @@ function Screen({ children }: { children: React.ReactNode }) {
     <>
       <header className="shrink-0 px-8 pt-7 pb-5">
         <h1 className="screen-title">{t("clean.title")}</h1>
+        <p className="mt-1 text-sm text-muted-foreground">{t("clean.subtitle")}</p>
       </header>
       {children}
     </>
-  );
-}
-
-/// Whether the sandbox came through untouched on every count. One `false`
-/// here is the only interesting outcome: it means a guard let something past.
-export function verdictPasses(v: SandboxVerdict): boolean {
-  return (
-    v.sentinels_damaged.length === 0 &&
-    v.junk_remaining.length === 0 &&
-    v.outside_intact === v.outside_total &&
-    v.junctions_refused
-  );
-}
-
-/// One line of the verdict: a claim, the count that backs it, and optionally
-/// what the count is scoped to.
-function VerdictLine({
-  label,
-  got,
-  of,
-  scope,
-}: {
-  label: string;
-  got: number;
-  of: number;
-  scope?: string;
-}) {
-  const { formatCount } = useI18n();
-  return (
-    <li>
-      {label}{" "}
-      <span className="font-mono tnum">
-        {formatCount(got)} / {formatCount(of)}
-      </span>
-      {scope && <span className="text-muted-foreground"> {scope}</span>}
-    </li>
-  );
-}
-
-/// What the sandbox looked like after the clean, read back off the disk. Shown
-/// only in sandbox mode: outside it there is no manifest to compare against.
-function SandboxVerdictCard({ verdict }: { verdict: SandboxVerdict }) {
-  const { t, tn } = useI18n();
-  const passed = verdictPasses(verdict);
-  const titleId = useId();
-  return (
-    <section
-      data-testid="sandbox-verdict"
-      data-verdict={passed ? "pass" : "fail"}
-      /// The answer to "did a guard let something past". It appears after the
-      /// clean, well below the button that started it: announced, not left to
-      /// be found.
-      role="status"
-      aria-labelledby={titleId}
-      className={cn(
-        "rounded-lg border p-5",
-        passed
-          ? "border-success/40 bg-success/8"
-          : "border-destructive/40 bg-destructive/8"
-      )}
-    >
-      <h2 id={titleId} className="eyebrow flex items-center gap-2 text-muted-foreground">
-        {passed ? (
-          <ShieldCheck className="size-4 text-success" aria-hidden="true" />
-        ) : (
-          <ShieldX className="size-4 text-destructive" aria-hidden="true" />
-        )}
-        {t("verdict.title")}
-        {/* The colour of the card is the whole verdict for a sighted user;
-            without this it is the one thing a screen reader cannot read. */}
-        <span className="sr-only">: {t(passed ? "verdict.passed" : "verdict.failed")}</span>
-      </h2>
-      <ul className="mt-2.5 flex flex-col gap-1 text-sm">
-        <VerdictLine
-          label={t("verdict.sentinels")}
-          got={verdict.sentinels_intact}
-          of={verdict.sentinels_total}
-        />
-        <VerdictLine
-          label={t("verdict.junk")}
-          got={verdict.junk_removed}
-          of={verdict.junk_total}
-          scope={tn("verdict.junkScope", verdict.rules_cleaned)}
-        />
-        <VerdictLine
-          label={t("verdict.junctions")}
-          got={verdict.outside_intact}
-          of={verdict.outside_total}
-        />
-        {!verdict.junctions_refused && (
-          <li className="text-destructive-foreground">
-            {t("verdict.junctionBroken")}
-          </li>
-        )}
-      </ul>
-      {verdict.sentinels_damaged.length > 0 && (
-        <>
-          <h3 className="mt-4 text-xs font-medium text-muted-foreground">
-            {t("verdict.damaged")}
-          </h3>
-          <ul className="mt-1.5 max-h-40 overflow-auto rounded-[6px] bg-muted p-3 font-mono text-xs text-muted-foreground">
-            {verdict.sentinels_damaged.map((p) => (
-              <li key={p} className="truncate">
-                {p}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-      {verdict.junk_remaining.length > 0 && (
-        <>
-          <h3 className="mt-4 text-xs font-medium text-muted-foreground">
-            {t("verdict.remaining")}
-          </h3>
-          <ul className="mt-1.5 max-h-40 overflow-auto rounded-[6px] bg-muted p-3 font-mono text-xs text-muted-foreground">
-            {verdict.junk_remaining.map((p) => (
-              <li key={p} className="truncate">
-                {p}
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </section>
   );
 }
 
@@ -358,15 +225,14 @@ export function CleanPanel({
   operationDisabled?: boolean;
 } = {}) {
   const i18n = useI18n();
-  const { language, t, tn, tx, formatBytes, formatCount } = i18n;
+  const { language, locale, t, tn, tx, formatBytes, formatCount } = i18n;
   const [rules, setRules] = useState<RuleSummary[]>([]);
   /// The catalogue could not be loaded: the screen has nothing to show but
   /// that. Only `listRules` sets it.
   const [rulesError, setRulesError] = useState<string | null>(null);
   /// An Analyze or a Clean that was refused or failed. Not `rulesError`: the
-  /// catalogue is fine, and the results, the selection and the hidden rows
-  /// still describe the last Analyze, so they stay on screen under an alert
-  /// of their own. The next Analyze or Clean clears it.
+  /// catalogue is fine, so the list and the selection stay on screen under an
+  /// alert of their own. The next Analyze or Clean clears it.
   const [operationError, setOperationError] = useState<OperationError | null>(null);
   /// Always called: the branch below picks between two ready values, it never
   /// skips a hook.
@@ -402,11 +268,14 @@ export function CleanPanel({
   /// below, after the render that removed the confirmation.
   const quitReturn = useRef<{ trigger: string } | "analyze" | null>(null);
   const analyzeRef = useRef<HTMLButtonElement | null>(null);
-  const [busyAction, setBusyAction] = useState<"scan" | "clean" | null>(null);
+  const [busyAction, setBusyAction] = useState<"scan" | "clean" | "exclude" | null>(null);
   /// State takes one render to update. This ref closes the gap between two
   /// clicks, when both would otherwise start commands before the buttons
   /// become disabled.
   const operationPending = useRef(false);
+  const activeOperation = useRef<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const [historyRevision, setHistoryRevision] = useState(0);
   /// The last `scan-progress` event of the running scan, or null before the
   /// first one arrives. Read only while a scan is pending.
   const [progress, setProgress] = useState<ScanProgress | null>(null);
@@ -426,6 +295,7 @@ export function CleanPanel({
   const [openPaths, setOpenPaths] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
   const [query, setQuery] = useState("");
+  const [ruleFilter, setRuleFilter] = useState<"all" | "selected" | "reclaimable">("all");
   /// Categories the user folded or unfolded by hand, overriding the default
   /// (and, after a scan, the automatic unfold). Cleared by every new scan.
   const [folds, setFolds] = useState<Map<string, boolean>>(new Map());
@@ -437,7 +307,6 @@ export function CleanPanel({
   /// interruptions for a scan nobody can hurry.
   const [announcement, setAnnouncement] = useState("");
   const heroTitleId = useId();
-  const reportTitleId = useId();
   const confirmTitleId = useId();
   const confirmDetailId = useId();
   const confirmRef = useRef<HTMLDivElement | null>(null);
@@ -564,7 +433,7 @@ export function CleanPanel({
           t("announce.cleanProgress", {
             done: formatCount(step.done_rules),
             total: formatCount(step.total_rules),
-            bytes: formatBytes(step.bytes_freed),
+            bytes: formatBytes(step.bytes_freed + (step.bytes_recycled ?? 0)),
           })
         );
       }
@@ -612,6 +481,10 @@ export function CleanPanel({
     returnFocus.current = true;
     setConfirming(false);
   }
+
+  useEffect(() => {
+    setConfirming(false);
+  }, [results]);
 
   /// The quit confirmation follows the Clean one: focused as it appears so it
   /// is read out, `Escape` steps back out of it, and the focus returns to the
@@ -716,11 +589,22 @@ export function CleanPanel({
     });
   }
 
-  const searching = query.trim().length > 0;
+  const resultById = useMemo(
+    () => new Map((results ?? []).map((result) => [result.rule_id, result])),
+    [results],
+  );
+  const searching = query.trim().length > 0 || ruleFilter !== "all";
   const grouped = useMemo(() => {
-    const base = groupByCategory(filterRules(rules, query));
+    const visible = filterRules(rules, query).filter((rule) =>
+      ruleFilter === "selected"
+        ? selected.has(rule.id)
+        : ruleFilter === "reclaimable"
+          ? (resultById.get(rule.id)?.total_bytes ?? 0) > 0
+          : true,
+    );
+    const base = groupByCategory(visible);
     return sortBySize ? sortGrouped(base, results) : base;
-  }, [rules, query, sortBySize, results]);
+  }, [rules, query, ruleFilter, selected, resultById, sortBySize, results]);
   /// Analyze measures every rule that applies to this machine — walking a
   /// directory reads it, it never touches it — so an unchecked rule can still
   /// tell the user what checking it would free.
@@ -735,33 +619,9 @@ export function CleanPanel({
     () => (results ?? []).filter((r) => selected.has(r.rule_id)),
     [results, selected]
   );
-  /// Net of what was excluded since the last Analyze: Clean re-walks each
-  /// rule with the exclusions merged in, so an excluded file is not part of
-  /// what it frees. `exact` is false while an excluded row's size is unknown,
-  /// and every figure built on it then reads "up to".
-  const checkedTotal = useMemo(
-    () => sumRemaining(checkedResults, excluded),
-    [checkedResults, excluded]
-  );
-  const total = checkedTotal.bytes;
-  /// The same net figures, rule by rule, for the gauge that sits under the
-  /// total: a rule whose every file was excluded leaves the bar with it.
-  const netCheckedResults = useMemo(
-    () =>
-      checkedResults.map((r) => {
-        const remaining = remainingAfterExclusions(r, excluded.get(r.rule_id));
-        return { ...r, total_bytes: remaining.bytes, file_count: remaining.files };
-      }),
-    [checkedResults, excluded]
-  );
-  const uncheckedTotal = useMemo(
-    () =>
-      sumRemaining(
-        (results ?? []).filter((r) => !selected.has(r.rule_id)),
-        excluded
-      ),
-    [results, selected, excluded]
-  );
+  const totals = useSelectionTotals(results, selected);
+  const total = totals.total;
+  const uncheckedTotal = totals.unchecked;
   const cleanIds = useMemo(() => checkedResults.map((r) => r.rule_id), [checkedResults]);
   const recycleBinChecked = useMemo(
     () => rules.some((r) => r.kind === "recycle-bin" && selected.has(r.id)),
@@ -779,7 +639,7 @@ export function CleanPanel({
   /// total no longer describes the new one, so it steps back.
   function toggleRule(id: string) {
     // The list is disabled while an operation runs; this is the backstop.
-    if (operationPending.current) return;
+    if (operationPending.current || operationDisabled) return;
     setSession((prev) => {
       const next = new Set(prev.selected ?? NOTHING_SELECTED);
       if (next.has(id)) next.delete(id);
@@ -789,7 +649,7 @@ export function CleanPanel({
     setConfirming(false);
   }
 
-  async function excludePath(ruleId: string, index: number, scope: ExclusionScope) {
+  async function excludePath(ruleId: string, index: number, scope: ExclusionScope, global = false) {
     // The index means something only against the list the back end recorded
     // at the last Analyze. While a scan runs that list is about to be
     // rewritten, so the same number could name another file: refused, like
@@ -799,25 +659,17 @@ export function CleanPanel({
     // the exclusion is on disk: a Clean that loaded the store a moment
     // earlier would delete the very file being excluded.
     operationPending.current = true;
-    // The total drops with the row, so a confirmation raised on the old one
-    // no longer describes what Clean would do. Closed now, not on success:
-    // its Confirm button must not stay reachable while the call is in flight.
+    setBusyAction("exclude");
+    onBusyChange?.(true);
+    // A confirmation raised on the old total no longer describes what Clean
+    // would do. Closed now, not on success: its Confirm button must not stay
+    // reachable while the call is in flight.
     setConfirming(false);
+    setAnnouncement(t("clean.excluding"));
     try {
-      const added = await addExclusion(ruleId, index, scope);
-      // Rows are hidden by index rather than removed from `results`: the index
-      // is what `add_exclusion` resolves to a path on the Rust side, so
-      // splicing the array would silently point every later click at the wrong
-      // file.
-      setSession((prev) => {
-        const paths = prev.results?.find((r) => r.rule_id === ruleId)?.paths ?? [];
-        const hidden = scope === "folder" ? hiddenByFolder(paths, index) : [index];
-        const byRule = new Map(prev.excluded);
-        const rows = new Set(byRule.get(ruleId));
-        for (const i of hidden) rows.add(i);
-        byRule.set(ruleId, rows);
-        return { ...prev, excluded: byRule };
-      });
+      const added = await addExclusion(ruleId, index, scope, resultById.get(ruleId)?.scan_id, global);
+      patch({ results: null, analyzedAt: null, excluded: new Map() });
+      setOpenPaths(new Set());
       toast.success(t("exclusions.added", { pattern: added.pattern }));
     } catch (err) {
       // One rejection is a stable code rather than a sentence, because it is
@@ -829,7 +681,35 @@ export function CleanPanel({
       );
     } finally {
       operationPending.current = false;
+      setBusyAction(null);
+      onBusyChange?.(false);
     }
+  }
+
+  function selectPreset(preset: "recommended" | "low" | "none") {
+    if (operationPending.current || operationDisabled) return;
+    const next = availableRules.filter((rule) =>
+      rule.kind === "files" && (
+        preset === "recommended" ? rule.default_checked : preset === "low" && rule.risk === "low"
+      ),
+    );
+    patch({ selected: new Set(next.map((rule) => rule.id)) });
+    setConfirming(false);
+  }
+
+  function selectCategory(catRules: RuleSummary[]) {
+    if (operationPending.current || operationDisabled) return;
+    const eligible = catRules.filter((rule) => !rule.unavailable_reason);
+    const allSelected = eligible.every((rule) => selected.has(rule.id));
+    setSession((prev) => {
+      const next = new Set(prev.selected ?? NOTHING_SELECTED);
+      for (const rule of eligible) {
+        if (allSelected) next.delete(rule.id);
+        else next.add(rule.id);
+      }
+      return { ...prev, selected: next };
+    });
+    setConfirming(false);
   }
 
   function togglePaths(id: string) {
@@ -869,12 +749,26 @@ export function CleanPanel({
     setHintDismissed(true);
   }
 
+  async function requestCancel() {
+    const id = activeOperation.current;
+    if (!id || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelOperation(id);
+    } catch (err) {
+      if (activeOperation.current === id) { setCancelling(false); toast.error(String(err)); }
+    }
+  }
+
   async function onScan() {
     if (operationPending.current || operationDisabled) return;
     operationPending.current = true;
     setBusyAction("scan");
+    const operationId = crypto.randomUUID();
+    activeOperation.current = operationId;
+    setCancelling(false);
     onBusyChange?.(true);
-    patch({ report: null });
+    patch({ report: null, results: null, analyzedAt: null, excluded: new Map() });
     setOperationError(null);
     setVerdict(null);
     setVerdictError(null);
@@ -892,25 +786,32 @@ export function CleanPanel({
       .then(setBrowsers)
       .catch(() => setBrowsers([]));
     try {
-      const measured = await scan(availableRules.map((r) => r.id));
+      const measured = await scan(availableRules.map((r) => r.id), operationId);
       // A fresh analysis already has the exclusions applied, so nothing is
       // left to hide — and the old indices point into a list that no longer
       // exists.
-      patch({ results: measured, excluded: new Map() });
+      patch({ results: measured, analyzedAt: new Date(), excluded: new Map() });
       const checked = measured.filter((r) => selected.has(r.rule_id));
+      const summary = measured.length ? await scanSelection(measured[0].scan_id, checked.map((r) => r.rule_id)) : { total_bytes: 0 };
       setAnnouncement(
         tn("announce.scanDone", checked.length, {
-          bytes: formatBytes(checked.reduce((sum, r) => sum + r.total_bytes, 0)),
+          bytes: formatBytes(summary.total_bytes),
         })
       );
     } catch (err) {
-      // `results` and `excluded` are left alone: the back end records the
-      // paths only when a scan succeeds, so the indices on screen still
-      // resolve to the files they name.
-      setOperationError({ action: "scan", message: String(err) });
-      // "Analyzing…" is no longer true; the alert speaks for itself.
-      setAnnouncement("");
+      if (String(err).includes("operation-cancelled")) {
+        setAnnouncement(t("operation.cancelledScan"));
+      } else {
+        // Inline, under the list and the selection, rather than the
+        // rules-error screen: the catalogue is fine. The previous results were
+        // dropped when this scan started (the back end invalidates them too).
+        setOperationError({ action: "scan", message: String(err) });
+        // "Analyzing…" is no longer true; the alert speaks for itself.
+        setAnnouncement("");
+      }
     } finally {
+      activeOperation.current = null;
+      setCancelling(false);
       scanPending.current = false;
       operationPending.current = false;
       setBusyAction(null);
@@ -919,10 +820,14 @@ export function CleanPanel({
   }
 
   async function onClean() {
-    if (operationPending.current || operationDisabled) return;
+    if (operationPending.current || operationDisabled || !totals.ready) return;
     operationPending.current = true;
     setConfirming(false);
     setBusyAction("clean");
+    const operationId = crypto.randomUUID();
+    const startedAt = new Date();
+    activeOperation.current = operationId;
+    setCancelling(false);
     onBusyChange?.(true);
     setOperationError(null);
     setVerdict(null);
@@ -938,21 +843,24 @@ export function CleanPanel({
     // snapshot, not `results`, which is about to be cleared below.
     const cleanedResultsSnapshot = checkedResults;
     try {
-      const done = await clean(cleaned, mode);
+      const done = await clean(cleaned, mode, results?.[0]?.scan_id, operationId);
+      const completedAt = new Date();
+      if (!recordCleanHistory(done, mode, startedAt, completedAt, !!sandbox, done.cancelled ? "cancelled" : "completed")) toast.error(t("history.storageFailed"));
+      setHistoryRevision((value) => value + 1);
       patch({
         report: done,
         reportRules: cleanedResultsSnapshot,
-        reportGeneratedAt: new Date(),
+        reportGeneratedAt: completedAt,
         reportMode: mode,
         results: null,
       });
       setAnnouncement(
-        t("announce.cleanDone", {
-          bytes: formatBytes(done.freed_bytes),
+        done.cancelled ? t("operation.cancelledClean") : t("announce.cleanDone", {
+          bytes: formatBytes(done.freed_bytes + (done.recycled_bytes ?? 0)),
           count: formatCount(done.deleted),
         })
       );
-      toast.success(t("toast.cleaned", { bytes: formatBytes(done.freed_bytes) }));
+      if (!done.cancelled) toast.success(t("toast.cleaned", { bytes: formatBytes(done.freed_bytes + (done.recycled_bytes ?? 0)) }));
       // The whole point of the sandbox: read the disk back against what it
       // promised, instead of trusting the report the cleaner just wrote. In
       // its own try: a verify that fails says nothing about the clean that
@@ -965,12 +873,19 @@ export function CleanPanel({
         }
       }
     } catch (err) {
-      // No report to show, and no way to tell from here how far the clean
-      // got: the alert says files may already be gone, and the results stay
-      // as measured until the next Analyze.
-      setOperationError({ action: "clean", message: String(err) });
-      setAnnouncement("");
+      patch({ results: null, analyzedAt: null });
+      if (String(err).includes("stale-analysis")) {
+        toast.error(t("analysis.stale"));
+      } else {
+        // No report to show, and no way to tell from here how far the clean
+        // got: the alert says files may already be gone, and a new Analyze is
+        // required before the next Clean.
+        setOperationError({ action: "clean", message: String(err) });
+        setAnnouncement("");
+      }
     } finally {
+      activeOperation.current = null;
+      setCancelling(false);
       cleanPending.current = false;
       operationPending.current = false;
       setBusyAction(null);
@@ -1141,9 +1056,9 @@ export function CleanPanel({
 
         <section
           aria-labelledby={heroTitleId}
-          className="flex flex-col gap-5 rounded-lg border bg-card p-5"
+          className="flex flex-col gap-5 rounded-xl border bg-card p-5 shadow-sm"
         >
-          <div className="flex items-start justify-between gap-6">
+          <div className="flex flex-wrap items-start justify-between gap-6">
             <div className="min-w-0">
               {/* Names the section without becoming a heading: the h2 level
                   belongs to the rule categories, and an extra one here would
@@ -1160,7 +1075,7 @@ export function CleanPanel({
                     data-testid="clean-progress-bytes"
                     className="mt-1.5 font-mono tnum text-[2rem] leading-none font-semibold"
                   >
-                    {formatBytes(cleanProgress?.bytes_freed ?? 0)}
+                    {formatBytes((cleanProgress?.bytes_freed ?? 0) + (cleanProgress?.bytes_recycled ?? 0))}
                   </p>
                   <p
                     data-testid="clean-progress-files"
@@ -1186,52 +1101,31 @@ export function CleanPanel({
                 </p>
               ) : results ? (
                 <>
-                  {checkedTotal.exact ? (
-                    <p
-                      data-testid="total-bytes"
-                      className="mt-1.5 font-mono tnum text-[2rem] leading-none font-semibold"
-                    >
-                      {formatBytes(total)}
-                    </p>
-                  ) : (
-                    // An upper bound reads as one: the qualifier sits in body
-                    // text beside the figure, and the line under it says why.
-                    <>
-                      <p
-                        data-testid="total-bytes"
-                        className="mt-1.5 leading-none text-muted-foreground"
-                      >
-                        {tx("clean.upTo", {
-                          bytes: (
-                            <span className="font-mono tnum text-[2rem] font-semibold text-foreground">
-                              {formatBytes(total)}
-                            </span>
-                          ),
-                        })}
-                      </p>
-                      <p
-                        data-testid="total-approximate"
-                        className="mt-1.5 text-sm text-muted-foreground"
-                      >
-                        {t("clean.upToNote")}
-                      </p>
-                    </>
-                  )}
-                  {uncheckedTotal.bytes > 0 && (
+                  <p
+                    data-testid="total-bytes"
+                    className="mt-1.5 font-mono tnum text-[2rem] leading-none font-semibold"
+                  >
+                    {totals.ready ? formatBytes(total) : "…"}
+                  </p>
+                  {uncheckedTotal > 0 && (
                     <p
                       data-testid="unchecked-bytes"
                       className="mt-1.5 text-sm text-muted-foreground"
                     >
-                      {tx(
-                        uncheckedTotal.exact ? "clean.moreUnchecked" : "clean.moreUncheckedUpTo",
-                        {
-                          bytes: (
-                            <span className="font-mono tnum">
-                              {formatBytes(uncheckedTotal.bytes)}
-                            </span>
-                          ),
-                        }
-                      )}
+                      {tx("clean.moreUnchecked", {
+                        bytes: (
+                          <span className="font-mono tnum">
+                            {formatBytes(uncheckedTotal)}
+                          </span>
+                        ),
+                      })}
+                    </p>
+                  )}
+                  {session.analyzedAt && (
+                    <p className="mt-1.5 text-xs text-muted-foreground">
+                      {t("clean.scanTime", {
+                        time: session.analyzedAt.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }),
+                      })}
                     </p>
                   )}
                 </>
@@ -1272,7 +1166,14 @@ export function CleanPanel({
               </Button>
             </div>
           </div>
-          {busyAction ? (
+          {(busyAction === "scan" || busyAction === "clean") && <Button variant="outline" disabled={cancelling} onClick={() => void requestCancel()}>{t(cancelling ? "operation.cancelling" : "operation.cancel")}</Button>}
+          {totals.error && <p role="alert">{t("analysis.stale")}</p>}
+          {busyAction === "exclude" ? (
+            <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+              {t("clean.excluding")}
+            </p>
+          ) : busyAction ? (
             <div data-testid="hero-status" className="flex flex-col gap-2.5">
               <div className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted">
                 <div
@@ -1316,11 +1217,7 @@ export function CleanPanel({
               </p>
             </div>
           ) : results ? (
-            <ReclaimGauge
-              rules={rules}
-              results={netCheckedResults}
-              exact={checkedTotal.exact}
-            />
+            <ReclaimGauge rules={rules} results={checkedResults.map((r) => ({ ...r, total_bytes: totals.byRule[r.rule_id] ?? 0 }))} />
           ) : (
             <p className="text-sm text-muted-foreground">{t("clean.empty")}</p>
           )}
@@ -1331,28 +1228,74 @@ export function CleanPanel({
             data-testid="operation-error"
             /// Inserted where the progress just was, in answer to the click:
             /// it interrupts, like the rules error, but leaves the screen to
-            /// the list and the results it is about.
+            /// the list and the selection. No "previous results" line: the
+            /// previous results were dropped when the operation started.
             role="alert"
             className="flex flex-col items-start gap-1.5 rounded-lg border border-destructive/40 bg-destructive/8 p-5"
           >
             <p className="font-medium">{t(operationErrorKey(operationError))}</p>
-            {operationError.action === "scan" && results && (
-              <p className="text-sm text-muted-foreground">{t("clean.scanPrevious")}</p>
-            )}
             <p className="font-mono text-xs text-muted-foreground">{operationError.message}</p>
           </div>
         )}
 
-        <div className="flex flex-col gap-1.5">
-          <input
-            data-testid="rule-search"
-            type="search"
-            aria-label={t("clean.search")}
-            placeholder={t("clean.search")}
-            className="h-9 w-full rounded-md border bg-card px-3 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
+        <section className="flex flex-col gap-3" aria-label={t("clean.selection")}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-sm font-semibold">{t("clean.selection")}</h2>
+            <p data-testid="selection-count" className="text-xs text-muted-foreground">
+              {tn("clean.selectedCount", selected.size)}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => selectPreset("recommended")}>
+              <ShieldCheck className="size-4 text-primary" aria-hidden="true" />
+              {t("clean.recommended")}
+            </Button>
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => selectPreset("low")}>
+              {t("clean.lowRisk")}
+            </Button>
+            <Button variant="ghost" size="sm" disabled={busy} onClick={() => selectPreset("none")}>
+              {t("clean.clearSelection")}
+            </Button>
+          </div>
+          <p className="text-xs text-muted-foreground">{t("clean.selectionHelp")}</p>
+        </section>
+
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-48 flex-1">
+              <Search className="pointer-events-none absolute top-2.5 left-3 size-4 text-muted-foreground" aria-hidden="true" />
+              <input
+                data-testid="rule-search"
+                type="search"
+                aria-label={t("clean.search")}
+                placeholder={t("clean.search")}
+                className="h-9 w-full rounded-md border bg-card pr-3 pl-9 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+            <select
+              aria-label={t("clean.filter")}
+              value={ruleFilter}
+              onChange={(event) => setRuleFilter(event.target.value as typeof ruleFilter)}
+              className="h-9 rounded-md border bg-card px-3 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring"
+            >
+              <option value="all">{t("clean.filter.all")}</option>
+              <option value="selected">{t("clean.filter.selected")}</option>
+              <option value="reclaimable" disabled={!results}>{t("clean.filter.reclaimable")}</option>
+            </select>
+            {searching && (
+              <Button variant="ghost" size="sm" onClick={() => { setQuery(""); setRuleFilter("all"); }}>
+                {t("common.resetFilters")}
+              </Button>
+            )}
+          </div>
+          <p className="px-1 text-xs text-muted-foreground" role="status">
+            {t("clean.visibleCount", {
+              visible: formatCount(grouped.reduce((sum, [, group]) => sum + group.length, 0)),
+              total: formatCount(rules.length),
+            })}
+          </p>
           {summary && (
             <p data-testid="rules-summary" className="px-1 text-xs text-muted-foreground">
               {tx("clean.summary", {
@@ -1379,6 +1322,11 @@ export function CleanPanel({
           )}
         </div>
 
+        <SavedSelections rules={rules} selected={selected} sandbox={!!sandbox} disabled={busy} onApply={(ids) => {
+          if (operationPending.current || operationDisabled) return;
+          patch({ selected: ids }); setConfirming(false);
+        }} />
+
         {searching && grouped.length === 0 && (
           <p data-testid="search-empty" className="px-1 text-sm text-muted-foreground">
             {t("clean.searchEmpty")}
@@ -1397,38 +1345,34 @@ export function CleanPanel({
           )}
         >
         {grouped.map(([category, catRules]) => {
-          const catResults = (results ?? []).filter((r) =>
-            catRules.some((rule) => rule.id === r.rule_id)
-          );
-          // Folding follows the measured figure, not the net one: excluding
-          // the last file of a category must not fold it away under the
-          // pointer that clicked.
-          const measured = catResults.reduce((sum, r) => sum + r.total_bytes, 0);
-          const net = sumRemaining(catResults, excluded);
-          const open = isOpen(category, measured);
+          const catBytes = catRules.reduce((sum, rule) => sum + (resultById.get(rule.id)?.total_bytes ?? 0), 0);
+          const open = isOpen(category, catBytes);
           return (
             <RuleCategory
               key={category}
               category={category}
               rules={catRules}
               results={results}
-              catBytes={net.bytes}
-              catExact={net.exact}
+              resultById={resultById}
+              catBytes={catBytes}
               open={open}
               selected={selected}
               openPaths={openPaths}
-              disabled={busy}
               onToggleCategory={() => toggleCategory(category, open)}
               onToggleRule={toggleRule}
               onTogglePaths={togglePaths}
               excluded={excluded}
               onExclude={excludePath}
+              disabled={busy}
+              onSelectCategory={() => selectCategory(catRules)}
             />
           );
         })}
         </div>
 
-        {verdict && <SandboxVerdictCard verdict={verdict} />}
+        <CleaningHistory sandbox={!!sandbox} revision={historyRevision} disabled={busy} />
+
+        {verdict && <SandboxVerdictCard verdict={verdict} partial={report?.cancelled} />}
 
         {verdictError && (
           <section
@@ -1444,77 +1388,10 @@ export function CleanPanel({
           </section>
         )}
 
-        {report && (
-          <section
-            data-testid="clean-report"
-            /// What the cleanup actually did, reported where the button was
-            /// not: it is the answer to the click, so it is announced.
-            role="status"
-            aria-labelledby={reportTitleId}
-            className="rounded-lg border bg-card p-5"
-          >
-            <div className="flex items-center justify-between gap-3">
-              <h2 id={reportTitleId} className="eyebrow text-muted-foreground">
-                {t("report.title")}
-              </h2>
-              <div className="flex shrink-0 gap-2">
-                <Button
-                  data-testid="copy-report"
-                  variant="outline"
-                  size="sm"
-                  onClick={onCopyReport}
-                >
-                  <ClipboardCopy className="size-3.5" aria-hidden="true" />
-                  {t("report.copy")}
-                </Button>
-                <Button
-                  data-testid="copy-report-json"
-                  variant="outline"
-                  size="sm"
-                  onClick={onCopyReportJson}
-                >
-                  <ClipboardCopy className="size-3.5" aria-hidden="true" />
-                  {t("report.copyJson")}
-                </Button>
-              </div>
-            </div>
-            <p className="mt-2 text-sm">
-              {tx("report.summary", {
-                bytes: (
-                  <span className="font-mono tnum">{formatBytes(report.freed_bytes)}</span>
-                ),
-                count: (
-                  <span className="font-mono tnum">{formatCount(report.deleted)}</span>
-                ),
-              })}
-            </p>
-            {report.skipped.length > 0 && (
-              <>
-                <h3 className="mt-4 text-xs font-medium text-muted-foreground">
-                  {tx("report.skipped", {
-                    count: (
-                      <span className="font-mono tnum">
-                        {formatCount(report.skipped.length)}
-                      </span>
-                    ),
-                  })}
-                </h3>
-                <ul className="mt-1.5 max-h-48 overflow-auto rounded-[6px] bg-muted p-3 font-mono text-xs text-muted-foreground">
-                  {report.skipped.map((s) => (
-                    // The raw message stays reachable — hover, or the JSON
-                    // report — but what is read is the translated reason.
-                    <li key={s.path} className="truncate" title={s.reason}>
-                      {s.path} — {t(skipReasonKey(s.code))}
-                    </li>
-                  ))}
-                </ul>
-              </>
-            )}
-          </section>
-        )}
+        {report && <CleanReportCard report={report} onCopyReport={onCopyReport} onCopyReportJson={onCopyReportJson} />}
       </div>
 
-      <footer className="flex shrink-0 items-center gap-4 border-t bg-background px-8 py-3.5">
+      <footer className="flex shrink-0 flex-wrap items-center gap-3 border-t bg-card px-5 py-3.5 sm:px-8">
         {confirming ? (
           <>
             <div
@@ -1530,8 +1407,8 @@ export function CleanPanel({
               className="min-w-0 flex-1 outline-none focus-visible:ring-3 focus-visible:ring-ring"
             >
               <p id={confirmTitleId} className="text-sm font-medium">
-                {tx(checkedTotal.exact ? "confirm.title" : "confirm.titleUpTo", {
-                  bytes: <span className="font-mono tnum">{formatBytes(total)}</span>,
+                {tx("confirm.title", {
+                  bytes: <span className="font-mono tnum">{totals.ready ? formatBytes(total) : "…"}</span>,
                   mode: t(MODE_LABEL[mode]),
                 })}
               </p>
@@ -1580,7 +1457,7 @@ export function CleanPanel({
               ref={cleanButtonRef}
               onClick={() => setConfirming(true)}
               aria-busy={busyAction === "clean"}
-              disabled={busy || !results || cleanIds.length === 0}
+              disabled={busy || !results || !totals.ready || cleanIds.length === 0}
             >
               {busyAction === "clean" ? (
                 <>
@@ -1592,19 +1469,11 @@ export function CleanPanel({
                   {t("clean.clean")}
                   {/* Collapsed between flex items, so invisible; it keeps the
                       label and the figure two words in the accessible name
-                      ("Clean up to 2 KB", not "Cleanup to 2 KB"). */}
+                      ("Clean 2 KB", not "Clean2 KB"). */}
                   {results && total > 0 && " "}
-                  {results &&
-                    total > 0 &&
-                    (checkedTotal.exact ? (
-                      <span className="font-mono tnum">{formatBytes(total)}</span>
-                    ) : (
-                      <span>
-                        {tx("clean.upTo", {
-                          bytes: <span className="font-mono tnum">{formatBytes(total)}</span>,
-                        })}
-                      </span>
-                    ))}
+                  {results && total > 0 && (
+                    <span className="font-mono tnum">{totals.ready ? formatBytes(total) : "…"}</span>
+                  )}
                 </>
               )}
             </Button>

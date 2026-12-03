@@ -6,6 +6,10 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(
 import {
   scan,
   clean,
+  cancelOperation,
+  scanPaths,
+  scanSelection,
+  addExclusion,
   listRules,
   listStartup,
   setStartupEnabled,
@@ -20,20 +24,44 @@ import {
 } from "./api";
 
 describe("api", () => {
-  beforeEach(() => invoke.mockReset());
+  beforeEach(() => { invoke.mockReset(); });
 
   it("scan sends ruleIds in camelCase", async () => {
     invoke.mockResolvedValue([]);
-    await scan(["windows.temp"]);
-    expect(invoke).toHaveBeenCalledWith("scan", { ruleIds: ["windows.temp"] });
+    await scan(["windows.temp"], "scan-run");
+    expect(invoke).toHaveBeenCalledWith("scan", { ruleIds: ["windows.temp"], operationId: "scan-run" });
   });
 
-  it("clean sends ruleIds and mode", async () => {
+  it("clean sends ruleIds, mode and the reviewed generation", async () => {
     invoke.mockResolvedValue({ freed_bytes: 0, deleted: 0, skipped: [] });
-    await clean(["edge.cache"], "auto");
+    await clean(["edge.cache"], "auto", 42, "clean-run");
     expect(invoke).toHaveBeenCalledWith("clean", {
       ruleIds: ["edge.cache"],
       mode: "auto",
+      scanId: 42,
+      operationId: "clean-run",
+    });
+  });
+
+  it("cancels only the named operation", async () => {
+    invoke.mockResolvedValue(true);
+    expect(await cancelOperation("scan-run")).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("cancel_operation", { operationId: "scan-run" });
+  });
+
+  it("requests totals and path pages from the reviewed generation", async () => {
+    invoke.mockResolvedValue({});
+    await scanSelection(42, ["edge.cache"]);
+    expect(invoke).toHaveBeenLastCalledWith("scan_selection", { scanId: 42, ruleIds: ["edge.cache"] });
+    await scanPaths(42, "edge.cache", 100);
+    expect(invoke).toHaveBeenLastCalledWith("scan_paths", { scanId: 42, ruleId: "edge.cache", offset: 100 });
+  });
+
+  it.each([false, true])("adds scoped protection using an index and generation (global: %s)", async (global) => {
+    invoke.mockResolvedValue({});
+    await addExclusion("edge.cache", 105, "folder", 42, global);
+    expect(invoke).toHaveBeenLastCalledWith("add_exclusion", {
+      ruleId: "edge.cache", index: 105, scope: "folder", scanId: 42, global,
     });
   });
 

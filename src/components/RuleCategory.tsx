@@ -1,5 +1,6 @@
 import { useId } from "react";
-import { ChevronRight, FileX, FolderX } from "lucide-react";
+import { ChevronRight } from "lucide-react";
+import { RulePaths } from "./RulePaths";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -9,12 +10,7 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { useI18n } from "@/i18n";
-import {
-  remainingAfterExclusions,
-  type ExclusionScope,
-  type RuleSummary,
-  type ScanResult,
-} from "@/lib/api";
+import type { ExclusionScope, RuleSummary, ScanResult } from "@/lib/api";
 import { ruleCategory, ruleDescription, ruleLabel } from "@/lib/rule-i18n";
 
 /// Community rules carry a `winapp2.` id. The attribution is rendered only when
@@ -26,64 +22,30 @@ function hasWinapp2Rule(rules: RuleSummary[]): boolean {
 
 const WINAPP2_URL = "https://github.com/MoscaDotTo/Winapp2";
 
-/// One of the two per-path actions. Icon-only, so the accessible name carries
-/// the whole meaning — including which path and which rule, since the icon
-/// repeats on every row and "Exclude this file" alone would be ambiguous to
-/// anyone reading the buttons out of context.
-function ExcludeButton({
-  testId,
-  label,
-  disabled,
-  onClick,
-  children,
-}: {
-  testId: string;
-  label: string;
-  disabled: boolean;
-  onClick: () => void;
-  children: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      data-testid={testId}
-      aria-label={label}
-      title={label}
-      disabled={disabled}
-      onClick={onClick}
-      className="shrink-0 cursor-pointer rounded p-1 text-muted-foreground opacity-0 outline-none transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-3 focus-visible:ring-ring group-hover:opacity-100 motion-reduce:transition-none"
-    >
-      {children}
-    </button>
-  );
-}
-
 /// One category: its header — a real toggle, chevron included — and, when it is
 /// open, the rows of the rules it holds.
 export function RuleCategory({
   category,
   rules: catRules,
   results,
+  resultById,
   catBytes,
-  catExact,
   open,
   selected,
   openPaths,
   excluded,
-  disabled,
   onToggleCategory,
   onToggleRule,
   onTogglePaths,
   onExclude,
+  disabled,
+  onSelectCategory,
 }: {
   category: string;
   rules: RuleSummary[];
   results: ScanResult[] | null;
-  /// What the category's rules are now expected to free, net of exclusions —
-  /// the same figure the hero sums — and whether it is exact or only an upper
-  /// bound (see `remainingAfterExclusions`).
+  resultById: Map<string, ScanResult>;
   catBytes: number;
-  catExact: boolean;
   open: boolean;
   selected: Set<string>;
   openPaths: Set<string>;
@@ -92,15 +54,16 @@ export function RuleCategory({
   /// end resolves to a path, so removing an entry from `result.paths` would
   /// shift every later index onto the wrong file.
   excluded: Map<string, Set<number>>;
+  onToggleCategory: () => void;
+  onToggleRule: (id: string) => void;
+  onTogglePaths: (id: string) => void;
+  onExclude: (ruleId: string, index: number, scope: ExclusionScope, global: boolean) => void;
   /// An Analyze or a Clean is running. Every control in the category is
   /// disabled, not merely out of the pointer's reach: an Exclude pressed from
   /// the keyboard at the end of a scan would send an index into the list the
   /// back end is rewriting, and could name another file.
   disabled: boolean;
-  onToggleCategory: () => void;
-  onToggleRule: (id: string) => void;
-  onTogglePaths: (id: string) => void;
-  onExclude: (ruleId: string, index: number, scope: ExclusionScope) => void;
+  onSelectCategory?: () => void;
 }) {
   const { language, t, tn, tx, formatBytes, formatCount } = useI18n();
   const headingId = useId();
@@ -110,12 +73,20 @@ export function RuleCategory({
   /// group that carries one, every native rule in a category agreeing.
   const categoryRule = catRules.find((r) => r.category_fr);
   const categoryLabel = categoryRule ? ruleCategory(categoryRule, language) : category;
+  const available = catRules.filter((rule) => !rule.unavailable_reason);
+  const checkedCount = available.filter((rule) => selected.has(rule.id)).length;
   return (
     <section className="flex flex-col gap-1.5" aria-labelledby={headingId}>
-      <div
-        className="flex cursor-pointer items-center justify-between gap-6 rounded px-1 py-1 outline-none hover:bg-accent"
-        onClick={disabled ? undefined : onToggleCategory}
-      >
+      <div className="flex items-center gap-3 rounded px-1 py-1">
+        {onSelectCategory && (
+          <Checkbox
+            aria-label={t("clean.selectCategory", { category: categoryLabel })}
+            checked={available.length > 0 && checkedCount === available.length}
+            indeterminate={checkedCount > 0 && checkedCount < available.length}
+            disabled={disabled || available.length === 0}
+            onCheckedChange={onSelectCategory}
+          />
+        )}
         <h2 className="contents" id={headingId}>
           <button
             type="button"
@@ -126,6 +97,7 @@ export function RuleCategory({
             /// always resolves.
             aria-controls={listId}
             disabled={disabled}
+            onClick={onToggleCategory}
             className="flex min-w-0 items-center gap-1.5 rounded text-left outline-none focus-visible:ring-3 focus-visible:ring-ring"
           >
             <ChevronRight
@@ -138,18 +110,12 @@ export function RuleCategory({
             <span className="eyebrow truncate text-muted-foreground">{categoryLabel}</span>
           </button>
         </h2>
-        <p className="shrink-0 text-xs text-muted-foreground">
+        <p className="ml-auto shrink-0 text-xs text-muted-foreground">
           {tn("rules.count", catRules.length)}
           {results && (
             <>
               {" · "}
-              {catExact ? (
-                <span className="font-mono tnum">{formatBytes(catBytes)}</span>
-              ) : (
-                tx("clean.upTo", {
-                  bytes: <span className="font-mono tnum">{formatBytes(catBytes)}</span>,
-                })
-              )}
+              <span className="font-mono tnum">{formatBytes(catBytes)}</span>
             </>
           )}
         </p>
@@ -160,16 +126,13 @@ export function RuleCategory({
           hide them would be up to 80 nodes of dead weight per category. */}
       <ul id={listId} hidden={!open} className="overflow-hidden rounded-lg border bg-card">
         {open && catRules.map((rule, index) => {
-              const result = (results ?? []).find((r) => r.rule_id === rule.id);
+              const result = resultById.get(rule.id);
               const unavailable = rule.unavailable_reason;
-              // Net of what was excluded since the last Analyze, the way the
-              // hero counts it. The file count drops exactly; the bytes only
-              // when nothing is left, since a scan result carries no per-file
-              // size — otherwise they stay as an "up to", which the hint below
-              // explains.
-              const remaining = result
-                ? remainingAfterExclusions(result, excluded.get(rule.id))
-                : null;
+              // The file count drops by what was just excluded; the byte total
+              // does NOT. A scan result carries no per-file size, so there is
+              // nothing to subtract — inventing one would be worse than saying
+              // the figure is stale, which is what the hint below does.
+              const justExcluded = excluded.get(rule.id)?.size ?? 0;
               const label = ruleLabel(rule, language);
               const description = ruleDescription(rule, language);
               return (
@@ -182,7 +145,7 @@ export function RuleCategory({
                       id={rule.id}
                       aria-label={label}
                       checked={selected.has(rule.id)}
-                      disabled={!!unavailable || disabled}
+                      disabled={disabled || !!unavailable}
                       onCheckedChange={() => onToggleRule(rule.id)}
                     />
                     <span
@@ -191,7 +154,7 @@ export function RuleCategory({
                           ? "min-w-0 flex-1 truncate text-sm text-muted-foreground"
                           : "min-w-0 flex-1 cursor-pointer truncate text-sm select-none"
                       }
-                      onClick={() => !unavailable && !disabled && onToggleRule(rule.id)}
+                      onClick={() => !disabled && !unavailable && onToggleRule(rule.id)}
                     >
                       {label}
                     </span>
@@ -212,7 +175,7 @@ export function RuleCategory({
                         {t("rules.allVolumes")}
                       </Badge>
                     )}
-                    {result && remaining && (
+                    {result && (
                       <div
                         data-testid={`result-${rule.id}`}
                         className="flex shrink-0 items-baseline gap-3"
@@ -234,33 +197,21 @@ export function RuleCategory({
                             {t("rules.cached")}
                           </span>
                         )}
-                        {/* At least as wide as before, so the exact figures
-                            stay aligned; an "up to" grows to the left. */}
                         <span
-                          data-testid={`bytes-${rule.id}`}
                           className={cn(
-                            "min-w-24 text-right text-sm whitespace-nowrap",
-                            !remaining.exact && "text-muted-foreground",
+                            "w-24 text-right font-mono tnum text-sm",
+                            justExcluded > 0 && "text-muted-foreground",
                           )}
                         >
-                          {remaining.exact ? (
-                            <span className="font-mono tnum">
-                              {formatBytes(remaining.bytes)}
-                            </span>
-                          ) : (
-                            tx("clean.upTo", {
-                              bytes: (
-                                <span className="font-mono tnum">
-                                  {formatBytes(remaining.bytes)}
-                                </span>
-                              ),
-                            })
-                          )}
+                          {formatBytes(result.total_bytes)}
                         </span>
                         <span className="w-20 text-right font-mono tnum text-sm text-muted-foreground">
-                          {formatCount(remaining.files)}
+                          {/* One index per excluded row, and `file_count` is
+                              that same list's length, so this cannot go
+                              negative. */}
+                          {formatCount(result.file_count - justExcluded)}
                           <span className="sr-only">
-                            {tn("rules.filesSr", remaining.files)}
+                            {tn("rules.filesSr", result.file_count - justExcluded)}
                           </span>
                         </span>
                       </div>
@@ -274,7 +225,7 @@ export function RuleCategory({
                       {t("rules.unavailable", { reason: unavailable })}
                     </p>
                   )}
-                  {remaining && !remaining.exact && (
+                  {justExcluded > 0 && (
                     <p
                       data-testid={`stale-${rule.id}`}
                       className="px-4 pb-3 pl-11 text-xs text-muted-foreground"
@@ -300,7 +251,7 @@ export function RuleCategory({
                       {description}
                     </p>
                   )}
-                  {result && result.paths.length > 0 && (
+                  {result && (result.path_count ?? result.paths.length) > 0 && (
                     <Collapsible
                       open={openPaths.has(rule.id)}
                       onOpenChange={() => onTogglePaths(rule.id)}
@@ -338,45 +289,7 @@ export function RuleCategory({
                         role="region"
                         aria-label={t("rules.pathsOf", { label })}
                       >
-                        <ul className="mx-4 mb-3 ml-11 max-h-48 overflow-auto rounded-[6px] bg-muted p-3 font-mono text-xs text-muted-foreground">
-                          {result.paths.map((p, index) =>
-                            excluded.get(rule.id)?.has(index) ? null : (
-                              <li
-                                key={p}
-                                className="group flex items-center gap-2 py-0.5"
-                              >
-                                <span className="min-w-0 flex-1 truncate">{p}</span>
-                                {/* The two actions stay in the DOM at all
-                                    times — revealed on hover, but never
-                                    `display:none` — so they keep their place
-                                    in the tab order and a keyboard user can
-                                    reach them at all. */}
-                                <ExcludeButton
-                                  testId={`exclude-file-${rule.id}-${index}`}
-                                  label={t("rules.excludeFileOf", {
-                                    path: p,
-                                    label,
-                                  })}
-                                  disabled={disabled}
-                                  onClick={() => onExclude(rule.id, index, "file")}
-                                >
-                                  <FileX aria-hidden="true" className="size-3.5" />
-                                </ExcludeButton>
-                                <ExcludeButton
-                                  testId={`exclude-folder-${rule.id}-${index}`}
-                                  label={t("rules.excludeFolderOf", {
-                                    path: p,
-                                    label,
-                                  })}
-                                  disabled={disabled}
-                                  onClick={() => onExclude(rule.id, index, "folder")}
-                                >
-                                  <FolderX aria-hidden="true" className="size-3.5" />
-                                </ExcludeButton>
-                              </li>
-                            ),
-                          )}
-                        </ul>
+                        {openPaths.has(rule.id) && <RulePaths key={result.scan_id} result={result} label={label} disabled={disabled} onExclude={onExclude} />}
                       </CollapsibleContent>
                     </Collapsible>
                   )}

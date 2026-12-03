@@ -65,6 +65,26 @@ const CLEAN_REPORT: CleanReport = {
 const GENERATED_AT = new Date("2026-09-12T14:32:00.000Z");
 
 describe("buildReportData", () => {
+  it("marks an interrupted cleanup as partial in both export formats", () => {
+    const data = buildReportData(RULES, SCANNED,
+      { freed_bytes: 10, recycled_bytes: 20, deleted: 3, skipped: [], cancelled: true },
+      "auto", "0.10.2", GENERATED_AT);
+    expect(buildReportJson(data).status).toBe("cancelled");
+    expect(buildReportText(data, i18n())).toContain("Cleanup cancelled");
+    expect(buildReportJson(data).totals.files_processed).toBe(3);
+  });
+  it("keeps permanent deletion and recycling distinct in mixed-mode reports", () => {
+    const data = buildReportData(RULES, SCANNED,
+      { freed_bytes: 1024, recycled_bytes: 4096, deleted: 3, skipped: [] },
+      "auto", "0.10.2", GENERATED_AT);
+    expect(buildReportJson(data).totals).toEqual({
+      files_processed: 3, bytes_permanently_removed: 1024, bytes_recycled: 4096,
+    });
+    const text = buildReportText(data, i18n());
+    expect(text).toContain("1 KB permanently removed");
+    expect(text).toContain("4 KB sent to the Recycle Bin (still on disk)");
+    expect(text).not.toContain("5 KB");
+  });
   it("pairs scanned rules with their labels and carries the clean totals", () => {
     const data = buildReportData(RULES, SCANNED, CLEAN_REPORT, "trash", "0.7.0", GENERATED_AT);
     expect(data.rules).toEqual([
@@ -117,10 +137,10 @@ describe("buildReportText", () => {
     const text = buildReportText(data, i18n());
     expect(text).toContain("WinCleaner 0.7.0");
     expect(text).toContain("Mode: Recycle Bin");
-    expect(text).toContain("Per rule: measured by the last Analyze. Totals: actually freed.");
+    expect(text).toContain("Per rule: measured by the last Analyze. Totals: logical sizes removed, not measured free disk space.");
     expect(text).toContain("Temporary files — 12 files measured, 1.2 GB");
     expect(text).toContain("Recycle Bin — 40 files measured, 128 MB (2 skipped)");
-    expect(text).toContain("Total: 52 files, 1.3 GB freed");
+    expect(text).toContain("Total: 52 files processed, 1.3 GB permanently removed");
     expect(text).toContain("Skipped:");
     // The translated reason, not the raw message: the report is read by a
     // person, and the raw one stays in the JSON and in the row's tooltip.
@@ -146,6 +166,8 @@ describe("buildReportJson", () => {
   it("is a stable, language-neutral, snake_case shape", () => {
     const data = buildReportData(RULES, SCANNED, CLEAN_REPORT, "permanent", "0.7.0", GENERATED_AT);
     expect(buildReportJson(data)).toEqual({
+      schema_version: 2,
+      status: "completed",
       version: "0.7.0",
       generated_at: "2026-09-12T14:32:00.000Z",
       mode: "permanent",
@@ -166,7 +188,7 @@ describe("buildReportJson", () => {
           skipped: 2,
         },
       ],
-      totals: { files_deleted: 52, bytes_freed: 1_422_707_916 },
+      totals: { files_processed: 52, bytes_permanently_removed: 1_422_707_916, bytes_recycled: 0 },
       skipped: [
         {
           path: String.raw`C:\Users\T\AppData\Local\Temp\lock.tmp`,
@@ -184,6 +206,6 @@ describe("buildReportJson", () => {
     const data = buildReportData(RULES, SCANNED, CLEAN_REPORT, "trash", "0.7.0", GENERATED_AT);
     const json = buildReportJson(data);
     expect(json.rules[1].files_measured).toBe(40);
-    expect(json.totals.files_deleted).toBe(52);
+    expect(json.totals.files_processed).toBe(52);
   });
 });

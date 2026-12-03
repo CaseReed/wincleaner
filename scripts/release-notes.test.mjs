@@ -54,4 +54,11 @@ describe("buildReleaseNotes", () => {
   it("throws clearly when the section is missing", () => {
     expect(() => buildReleaseNotes(CHANGELOG, "9.9.9")).toThrow(/9\.9\.9/);
   });
+
+  it("identifies signed installers without claiming that the portable executable is signed", () => {
+    const notes = buildReleaseNotes(CHANGELOG, "0.2.0", true);
+    expect(notes).toContain("Installers signed via SignPath Foundation; the portable executable is unsigned.");
+    expect(notes).not.toContain("Installers are unsigned until");
+    expect(notes).toContain("- A first entry.");
+  });
 });

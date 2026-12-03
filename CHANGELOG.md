@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Cooperative scan/cleanup cancellation, with partial cleanup reports.
+- Named rule selections, reconciled against the current catalogue on load.
+- A local history of the last 20 cleanups, with duration and anonymized export.
+- Protection of a scanned file or folder across all cleaning rules.
+- Folder-local Space exploration and a native WebView2 sandbox smoke test.
+- Cleanup presets (recommended rules, low-risk files, deselect all), category
+  selection, and filters for selected rules or rules with reclaimable space.
+- Search, location filters, clickable folder breakdowns and sorting in Space,
+  with a measurement timestamp and counts. The measured results and filters
+  survive navigation.
+- Startup search by program or command, status filters, summary counts,
+  refresh and retry actions, and a loading state.
+
+### Changed
+
+- Fetch cleanup paths on demand in pages of 100, using generation-bound handles.
+- Preserve temporary files and empty temporary folders modified in the last
+  24 hours, or carrying an unknown/future timestamp.
+- Separate cleanup reporting, sandbox verification, path views, selections and
+  history into focused components; isolate snapshot and Space IPC modules.
+- Keep releases in draft until tagged-commit checks, native smoke, complete
+  artifacts, configured signing and downloaded checksum verification pass.
+- Refresh the navigation and screen hierarchy, with an icon sidebar at the
+  minimum window width and clearer selection and measurement controls.
+
+### Fixed
+
+- Invalidate retained previews after protection changes on any screen, and
+  reject stale scan handles in the engine. This replaces the "up to" totals
+  shown after an exclusion: the figures are dropped until the next Analyze.
+- Count shared paths once in selected cleanup totals, live progress and CLI.
+- Distinguish permanent deletion from files moved to the Recycle Bin in
+  progress, reports and exports; neither is presented as measured disk space.
+- Keep a rule in progress until it finishes instead of showing 100% midway.
+- Revalidate containment, junction guards and file age before retrying failed
+  Recycle Bin batches; access errors no longer count as successful moves.
+- Serialize exclusion edits, Space measurements and startup operations with
+  cleanup and sandbox transitions. Pending operations survive navigation.
+- Preserve Explorer indices after sorting or filtering, hide old rows during
+  measurement, and reset a location filter if its folder is no longer measured.
+- Report a successful startup change separately from a failed follow-up read.
+
 ## [0.10.3] - 2026-12-03
 
 0.10.2 was prepared but never published; its fixes ship here, listed first.

@@ -18,19 +18,38 @@ click Check for updates or enable automatic checks (off by default).
 - **Everything is measured, only the checked rules are cleaned.** Analyze sizes
   every rule that applies to this machine, checked or not, so you can see what
   ticking one would free before ticking it.
+- **Guided selection.** Restore the recommended rules, select only low-risk
+  file rules, or deselect everything. Both presets leave the Recycle Bin
+  unchecked. Select visible rules by category and filter to selected rules or
+  rules holding reclaimable bytes without losing the rest of your selection.
 - **Two deletion modes plus Auto.** Auto sends low-risk items to permanent
   deletion and everything else to the recycle bin.
+- **Cancel long operations.** Analysis stops without keeping a partial preview;
+  cleanup stops after the current file or Windows batch and keeps a partial report.
+- **Reusable selections and local history.** Save named rule selections and view
+  the last 20 cleanups with durations and separate permanent/recycled totals.
+  The history export contains no file paths or detailed errors.
+- **Global protections.** Protect a scanned file or its folder in every cleaning
+  rule. Changing a protection requires a new analysis before cleaning. Paths
+  load in pages of 100, and totals count shared files only once.
 - **A Space screen, read-only.** The 100 largest files and the 20 largest
   folders of your Downloads, Desktop, Documents, Pictures, Videos and Music,
   with "Reveal in Explorer". It measures and shows; it never deletes.
+  Search the measured items, filter by known folder, or sort by size, filename
+  or modification date (files only). Results and filters survive navigation;
+  a new measurement hides the previous Explorer actions until it finishes.
+  Explore a root or listed folder to measure its own largest items, including
+  files too small to appear in the initial overview.
 - **Startup manager.** Enable or disable what starts with your session, without
   ever deleting a registry value.
+  Search names and commands, filter by status, and refresh after an external
+  change. RunOnce entries stay read-only; failed reads offer a retry.
 - **Settings screen.** Version, licence and third-party notices, plus "What's
   new" for the running version, extracted from `CHANGELOG.md` at build time and
   shown offline — nothing is fetched.
 - **English and French interface.** Pick the language in Settings or let it
-  follow Windows; rule names and release notes come from their own sources and
-  stay in English.
+  follow Windows. Built-in rules have French labels; community rule names and
+  release notes stay in their source language.
 - **Light and dark themes**, including the Windows title bar.
 - **Keyboard and screen-reader friendly.** Every screen is operable without
   a mouse, every control is named and every result is announced.
@@ -48,7 +67,7 @@ one is dropped, so the same bytes are never counted or deleted twice.
 
 | Category | Rule | Default | Risk |
 | --- | --- | --- | --- |
-| System | Temporary files (`%TEMP%`) | Checked | Low |
+| System | Temporary files (`%TEMP%`, modified at least 24 hours ago) | Checked | Low |
 | System | Recycle Bin | **Unchecked** | Low |
 | System | Thumbnail cache | Checked | Low |
 | System | Recent items | **Unchecked** | Medium |
@@ -66,8 +85,8 @@ apps.
 
 ## Safety model
 
-- **No command takes a path.** The front end only ever sends rule ids and a
-  mode; cleaning always re-scans before deleting.
+- **No command takes a path.** Filesystem commands use rule ids and indices
+  into generation-bound results; cleaning always re-scans before deleting.
 - **Profile containment verified on disk**, not merely declared: before walking
   a root, and again before every deletion, the path is resolved with
   `canonicalize` and must stay under the resolved `%USERPROFILE%`. Any
@@ -88,6 +107,10 @@ apps.
 - **Confirmation before cleaning.** The Clean button always goes through a
   confirmation that announces the mode and names what the operation will
   destroy with no way back.
+- **Operations stay consistent across navigation.** Analysis, cleanup,
+  exclusion edits, Space measurements and startup operations share an
+  operation permit. Conflicting requests are refused immediately, and a
+  profile cannot change while any of them is pending.
 - **Proven on every push.** An automated harness runs the real scan and clean
   code against a synthetic profile full of decoy user data and junctions, and
   fails the build if a single file that should have survived does not — and it
@@ -125,16 +148,16 @@ for the state of the SignPath setup.
 
 `WinCleaner_<version>_x64-portable.exe` on the same Releases page is the bare
 executable, nothing to install. Create an empty file named **`portable.txt`**
-next to it and WinCleaner stops writing to `%APPDATA%`: the exclusions list and
-the Recycle Bin measurement go to `<exe dir>\WinCleaner\` instead, so a copy
-on a USB stick leaves nothing behind on the machine it is run from. The content
-of the marker is never read. Settings → About says "Portable" when the mode is
+next to it to store the exclusions list and Recycle Bin measurement in
+`<exe dir>\WinCleaner\` instead of `%APPDATA%`. The content of the marker is
+never read. Settings → About says "Portable" when the mode is
 active. Only the installers are submitted to SignPath: the portable executable
 stays unsigned even on a release whose notes say the installers are signed.
 
-Theme, language and the automatic-update consent are WebView2 `localStorage`
-and stay where WebView2 puts them — portable mode does not move those. The
-WebView2 runtime is still required; it ships with Windows 11.
+Theme, language, automatic-update consent, named selections and cleanup history
+use WebView2 `localStorage` and stay on the host machine; portable mode does not
+move or erase them. Sandbox selections and history use separate storage keys.
+The WebView2 runtime is still required; it ships with Windows 11.
 
 ## Command line
 
@@ -199,12 +222,18 @@ replayed before every release.
 
 ## Contributing
 
+Coding agents share [AGENTS.md](AGENTS.md), with verification selected by change
+scope. Detailed constraints live in [docs/engineering.md](docs/engineering.md).
+The repository skill `wincleaner-rule` covers native rule and fixture changes.
+
 Continuous integration (`.github/workflows/ci.yml`) runs on every pull request
 targeting `main`: front-end tests (Vitest), front-end build, Rust tests
 (`cargo test -- --test-threads=1`) and lint (`cargo clippy -D warnings`). A pull
 request must pass those checks before review.
 
-Adding a cleaning rule usually means editing `src-tauri/rules.toml` alone.
+Adding a cleaning rule requires an entry in `src-tauri/rules.toml` and matching
+junk fixtures in `src-tauri/src/sandbox.rs`; add sentinels for nearby user data.
+See [the safety harness](docs/safety-harness.md#adding-a-rule).
 Paths may only use `%TEMP%`, `%LOCALAPPDATA%`, `%APPDATA%` and `%USERPROFILE%`,
 and must resolve under the user profile — anything else is refused at load
 time. `label_fr`, `description_fr` and `category_fr` are optional: set them to
@@ -242,7 +271,10 @@ Team roles:
 Every release is built by GitHub Actions from the tagged source of this
 repository and signed only after manual approval of the signing request.
 
-Privacy policy: WinCleaner does not collect, store or transmit any user data.
+Privacy policy: WinCleaner has no telemetry or account. Preferences, exclusions,
+cached Recycle Bin measurements, named selections and the last 20 cleanup
+summaries are stored locally. History contains no file paths or detailed errors;
+it can be cleared in the app. No file contents or cleanup results are uploaded.
 Its only network access is the optional update check (off by default, or one
 explicit click), which sends a single request to `api.github.com` carrying no
 identifier other than the application version. See the

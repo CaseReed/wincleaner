@@ -509,6 +509,7 @@ risk = "low"
 id = "windows.temp"
 category = "System"
 label = "Temporary files"
+min_age_hours = 24
 paths = ["%TEMP%\\**\\*"]
 exclude = []
 risk = "low"
@@ -694,7 +695,14 @@ fn a_directory_swapped_for_a_junction_between_trash_batches_is_refused_in_the_ne
 
     let temp_dir = fx.profile.join(r"AppData\Local\Temp");
     for n in 0..TRASH_BATCH {
-        std::fs::write(temp_dir.join(format!("aaa{n:05}.tmp")), b"filler").unwrap();
+        let path = temp_dir.join(format!("aaa{n:05}.tmp"));
+        std::fs::write(&path, b"filler").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600))
+            .unwrap();
     }
 
     let rules = native_rules(&fx);

@@ -1,0 +1,5 @@
+# Project policy: work with the selected model, without orchestration.
+# Model, reasoning effort, and connected plugins inherit user/session settings.
+# Re-enable collaboration only when the user requests it.
+[features]
+multi_agent = false

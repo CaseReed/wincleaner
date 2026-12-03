@@ -173,10 +173,11 @@ pub fn build_report(
             cached: result.cached,
         })
         .collect();
+    let unique = crate::analysis::unique_totals(measured.iter().map(|(_, result)| result));
     let totals = Totals {
         rules: rules.len() as u32,
-        files: rules.iter().map(|r| r.file_count).sum(),
-        bytes: rules.iter().map(|r| r.total_bytes).sum(),
+        files: unique.file_count,
+        bytes: unique.total_bytes,
     };
     AnalyzeReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -418,6 +419,7 @@ mod tests {
             exclude: vec![],
             risk: Risk::Low,
             kind: RuleKind::Files,
+            min_age_hours: 0,
             default_checked: true,
             note: None,
             label_fr: None,
@@ -435,6 +437,7 @@ mod tests {
             paths: Vec::new(),
             skipped: 0,
             cached: false,
+            path_bytes: Vec::new(),
         }
     }
 

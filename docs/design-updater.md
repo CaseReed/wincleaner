@@ -8,8 +8,9 @@ Everything below was verified on
 
 ## 1. Goals and privacy stance
 
-WinCleaner's headline promise (`README.md`, `CLAUDE.md`) is *no telemetry, no
-network access*. An updater is, unavoidably, network access. The promise has to
+WinCleaner's headline promise (`README.md`,
+[engineering invariants](engineering.md)) is *no telemetry, no network access*.
+An updater is, unavoidably, network access. The promise has to
 be **narrowed honestly, not quietly dropped**. What we commit to:
 
 - Exactly **one** outbound request per check: `GET` on the manifest, plus a
@@ -37,8 +38,9 @@ an opt-out default is not.
   property, the off-by-default switch, and linking here.
 - `README.md` "Installation": the updater cannot work while the repo is private
   (§4).
-- `CLAUDE.md` "Invariants": the "Network-free CSP" bullet stays *true as
-  written*, but gains a sentence saying the updater does its HTTP in Rust
+- [Engineering invariants](engineering.md#update-checks-and-webview-permissions):
+  the "Network-free CSP" bullet stays *true as written*, but gains a sentence
+  saying the updater does its HTTP in Rust
   (`reqwest`), never from the webview.
 - `src/lib/tauri-config.test.ts` asserts every capability starts with `core:`
   ("declares no plugin granting disk or network access"). It **will fail** the

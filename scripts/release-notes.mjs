@@ -20,9 +20,12 @@ const CHANGELOG_LINK =
 
 /// Returns the full release body markdown for `version`: the raw CHANGELOG
 /// section, then a blank line, then the unsigned note and the changelog link.
-export function buildReleaseNotes(changelog, version) {
+export function buildReleaseNotes(changelog, version, signedInstallers = false) {
   const { body } = extractSection(changelog, version);
-  return `${body}\n\n${UNSIGNED_NOTE}\n${CHANGELOG_LINK}\n`;
+  const note = signedInstallers
+    ? "Installers signed via SignPath Foundation; the portable executable is unsigned."
+    : UNSIGNED_NOTE;
+  return `${body}\n\n${note}\n${CHANGELOG_LINK}\n`;
 }
 
 function main() {

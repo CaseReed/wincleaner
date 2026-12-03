@@ -1,3 +1,5 @@
+pub mod analysis;
+pub mod cancellation;
 pub mod clean;
 pub mod cli;
 pub mod commands;
@@ -8,6 +10,7 @@ pub mod rules;
 pub mod sandbox;
 pub mod scan;
 pub mod space;
+pub mod space_commands;
 pub mod startup;
 pub mod update;
 pub mod winapp2;
@@ -162,6 +165,9 @@ pub fn run() {
             commands::list_rules,
             commands::rules_summary,
             commands::scan,
+            analysis::scan_paths,
+            analysis::scan_selection,
+            cancellation::cancel_operation,
             commands::clean,
             commands::running_browsers,
             commands::quit_browser,
@@ -177,8 +183,9 @@ pub fn run() {
             commands::sandbox_verify,
             commands::sandbox_orphans,
             commands::sandbox_remove_orphans,
-            commands::space_scan,
-            commands::space_reveal,
+            space_commands::space_scan,
+            space_commands::space_reveal,
+            space_commands::space_explore,
         ])
         .run(tauri::generate_context!())
         .expect("error while launching WinCleaner");

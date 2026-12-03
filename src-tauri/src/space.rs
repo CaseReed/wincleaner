@@ -24,9 +24,9 @@ use walkdir::WalkDir;
 pub const TOP_FILES: usize = 100;
 /// Largest folders handed to the front end.
 pub const TOP_FOLDERS: usize = 20;
-/// How far below a known folder a directory may sit and still be ranked.
-/// Deeper than this the answer stops being actionable: nobody tidies
-/// `Pictures\2019\raw\export\v2`, they tidy `Pictures\2019`.
+/// How far below the measured folder a directory may sit and still be ranked.
+/// Exploring a discovered folder resets this depth, so deeper contents become
+/// accessible without retaining an unbounded directory tree.
 pub const FOLDER_DEPTH: usize = 3;
 
 /// One measured known folder. `name` is the stable id below, not a label: the
@@ -40,7 +40,8 @@ pub struct SpaceRoot {
 }
 
 /// One of the largest files. `index` is its position in this result, and the
-/// only thing `space_reveal` accepts: no path ever travels back from the front
+/// handle, together with the result generation, that `space_reveal` accepts:
+/// no path ever travels back from the front
 /// end (`CLAUDE.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceFile {
@@ -64,6 +65,12 @@ pub struct SpaceFolder {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceResult {
+    /// Generation assigned by LastSpace, never a caller-supplied path.
+    #[serde(default)]
+    pub scan_id: u64,
+    /// None for the overview; otherwise the folder whose rankings are shown.
+    #[serde(default)]
+    pub scope: Option<SpaceRoot>,
     pub roots: Vec<SpaceRoot>,
     pub files: Vec<SpaceFile>,
     pub folders: Vec<SpaceFolder>,
@@ -189,6 +196,10 @@ pub fn walk_root(name: &str, path: &str, profile_canon: &Path) -> RootScan {
             scan.skipped += 1;
             continue;
         };
+        if is_reparse_point(&md) {
+            scan.skipped += 1;
+            continue;
+        }
         let bytes = md.len();
         scan.bytes += bytes;
         scan.files += 1;
@@ -279,6 +290,8 @@ pub fn scan_space_with(
     });
 
     let mut result = SpaceResult {
+        scan_id: 0,
+        scope: None,
         roots: Vec::new(),
         files: Vec::new(),
         folders: Vec::new(),

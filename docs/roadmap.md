@@ -2,12 +2,58 @@
 
 Written after v0.7.0 (2026-09-12). The direction for the next versions is to
 widen what the application is useful for while staying inside its invariants
-(see `CLAUDE.md`): no elevation, no registry cleaner, no Tauri command that
-takes a path, declarative rules, confirmation before every Clean, and never an
-automatic update install.
+(see [engineering invariants](engineering.md)): no elevation, no registry
+cleaner, no Tauri command that takes a path, declarative rules, confirmation
+before every Clean, and never an automatic update install.
 
 Each version below is a goal, not a promise of a date. Items move between
 versions when a measurement or a user report says they should.
+
+## Product audit follow-through (2026-10-01)
+
+The owner requested implementation of the whole audit. This checklist tracks
+the scope; completion requires behavior tests and the applicable checks in
+AGENTS.md, not just the presence of a UI control.
+
+- [x] Invalidate cleanup previews after exclusion edits across screens.
+- [x] Count shared community-rule files once in selection and CLI totals.
+- [x] Separate permanently removed bytes from bytes sent to the Recycle Bin.
+- [x] Report completed rules accurately during long cleanups.
+- [x] Gate releases on tagged-commit tests, artifact checks and applicable signing;
+      publish the draft only when all required stages succeed.
+- [x] Paginate path lists and fetch their details on demand with stable handles.
+- [x] Split cleanup UI and backend command responsibilities into focused modules.
+- [x] Add automated native smoke coverage on a disposable sandbox; pin external
+      GitHub Actions to verified commit SHAs.
+- [x] Support cooperative cancellation and truthful partial cleanup reports.
+- [x] Save named rule selections and reconcile them against the current catalogue.
+- [x] Protect a scanned file or folder across all cleaning rules.
+- [x] Explore a selected folder's own largest files and subfolders.
+- [x] Keep bounded local cleanup history with duration, results and anonymized export.
+- [x] Preserve recent temporary files using an explicit retention window, including
+      the deletion-time check and representative safety fixtures.
+
+The existing signing credentials and updater phase-3 prerequisites remain release
+gates: no automatic installation, invented key, or unsigned auto-update path.
+
+Verification completed locally on 2026-10-02:
+
+- Frontend: 376 tests in the full suite, followed by two passing regressions
+  for interrupted sandbox verdicts; production TypeScript/Vite build passed.
+- Rust: 302 unit tests and all seven safety-harness scenarios passed, running
+  single-threaded; Clippy passed with warnings denied.
+- Native WebView2 [smoke test](native-smoke.md): real IPC, six synthetic junk
+  files removed, all 54 preserved-data sentinels intact, junctions refused and
+  disposable sandbox removed. The native React window also passed sandbox
+  analysis and the cleanup confirmation/Escape check.
+- Release helpers: 17 fixture tests and workflow validation passed; local MSI
+  and NSIS packaging succeeded. Staging the three actual binaries and verifying
+  their SHA-256 manifest also passed. Version consistency and whitespace checks
+  passed.
+
+No real-profile cleanup, actual Recycle Bin deletion, installer execution or
+remote release/signing run was performed. The remaining opt-in manual scenarios
+are documented in [manual verification](manual-verification.md).
 
 ## v0.8.0 — Fine control over what leaves
 

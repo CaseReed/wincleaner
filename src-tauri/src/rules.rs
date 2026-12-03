@@ -37,6 +37,10 @@ pub struct Rule {
     pub paths: Vec<String>,
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Keep files whose modification time is less than this many hours old.
+    /// Zero disables retention; unknown and future timestamps are kept when set.
+    #[serde(default)]
+    pub min_age_hours: u32,
     pub risk: Risk,
     #[serde(default)]
     pub kind: RuleKind,
@@ -72,6 +76,21 @@ fn checked_by_default() -> bool {
     true
 }
 
+/// Shared by the scan and the final deletion guard. A clock rollback or an
+/// unreadable modification time must never make a recent file look disposable.
+pub(crate) fn meets_min_age(
+    min_age_hours: u32,
+    modified: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> bool {
+    min_age_hours == 0
+        || modified
+            .and_then(|time| now.duration_since(time).ok())
+            .is_some_and(|age| {
+                age >= std::time::Duration::from_secs(u64::from(min_age_hours) * 3600)
+            })
+}
+
 #[derive(Debug, Deserialize)]
 struct RuleFile {
     #[serde(default)]
@@ -80,6 +99,8 @@ struct RuleFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleError {
+    /// Cooperative interruption: an incomplete scan cannot become a preview.
+    Cancelled,
     /// The path does not start with `%VAR%\`.
     NotVarPrefixed(String),
     /// Variable missing from the allow-list.
@@ -107,6 +128,7 @@ pub enum RuleError {
 impl fmt::Display for RuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            RuleError::Cancelled => write!(f, "operation-cancelled"),
             RuleError::NotVarPrefixed(p) => write!(
                 f,
                 "path \"{p}\" must start with a variable, for example %TEMP%\\"
@@ -344,6 +366,25 @@ pub fn embedded_rules() -> Result<Vec<Rule>, RuleError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_keeps_unknown_future_and_recent_timestamps() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10 * 86400);
+        assert!(!meets_min_age(24, None, now));
+        assert!(!meets_min_age(24, Some(now + Duration::from_secs(1)), now));
+        assert!(!meets_min_age(
+            24,
+            Some(now - Duration::from_secs(86399)),
+            now
+        ));
+        assert!(meets_min_age(
+            24,
+            Some(now - Duration::from_secs(86400)),
+            now
+        ));
+        assert!(meets_min_age(0, None, now));
+    }
 
     fn fake_env(name: &str) -> Option<String> {
         match name {
@@ -799,6 +840,7 @@ default_checked = false"#,
             label: "Test".into(),
             paths: vec![r"%LOCALAPPDATA%\TestApp\**\*".into()],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Medium,
             kind: RuleKind::Files,
             default_checked: false,
@@ -847,7 +889,12 @@ note = "Closes the saved sessions.""#,
             Some("Closes the saved sessions.")
         );
         assert_eq!(
-            load_rules_with(RULES_TOML, &fake_env).unwrap()[0].note,
+            load_rules_with(
+                &src.replace("\nnote = \"Closes the saved sessions.\"", ""),
+                &fake_env
+            )
+            .unwrap()[0]
+                .note,
             None
         );
     }
@@ -876,6 +923,7 @@ note = "Closes the saved sessions.""#,
             label: "Test".into(),
             paths: vec![r"%TEMP%\**\*".into()],
             exclude: vec![],
+            min_age_hours: 0,
             risk: Risk::Low,
             kind: RuleKind::Files,
             default_checked: true,

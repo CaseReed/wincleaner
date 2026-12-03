@@ -169,6 +169,16 @@ impl Fixture {
     fn junk_file(&mut self, rule: &str, rel: &str) -> Result<(), String> {
         let path = self.profile.join(rel);
         Self::write(&path)?;
+        if rule == "windows.temp" {
+            // Only our disposable fixture files are aged. Recent real temp
+            // files are intentionally outside the native rule's cleanup scope.
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(old))
+                .map_err(|e| build_err(&path, e))?;
+        }
         self.junk.push(JunkFile {
             path,
             rule: rule.to_string(),
@@ -371,6 +381,27 @@ impl Fixture {
     }
 
     fn populate_sentinels(&mut self) -> Result<(), String> {
+        // Temp may contain active installer/application data. Both recent and
+        // future dates must stay protected in scans and in every cleaning mode.
+        self.profile_sentinel(
+            r"AppData\Local\Temp\active-installer\recent.tmp",
+            "temporary file modified less than 24 hours ago",
+        )?;
+        let future = self.profile.join(r"AppData\Local\Temp\future-dated.tmp");
+        self.sentinel(
+            future.clone(),
+            "temporary file with a future modification time",
+        )?;
+        std::fs::File::options()
+            .write(true)
+            .open(&future)
+            .and_then(|file| {
+                file.set_modified(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(48 * 3600),
+                )
+            })
+            .map_err(|e| build_err(&future, e))?;
+
         // (a) User data. No rule, native or converted, may name these: the
         // Winapp2 converter refuses the first segment under %USERPROFILE%.
         for (rel, why) in [

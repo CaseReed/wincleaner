@@ -193,10 +193,10 @@
   letter-spacing: -0.02em;
 }
 
-/* Screen title: 22 px, 600, tightened. */
+/* Screen title: 26 px, 600, tightened. */
 @utility screen-title {
-  font-size: 1.375rem;
-  line-height: 1.75rem;
+  font-size: 1.625rem;
+  line-height: 2rem;
   font-weight: 600;
   letter-spacing: -0.01em;
 }

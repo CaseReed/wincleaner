@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 const api = {
   spaceScan: vi.fn(),
   spaceReveal: vi.fn(),
+  spaceExplore: vi.fn(),
 };
 
 vi.mock("@/lib/api", async () => {
@@ -12,7 +13,8 @@ vi.mock("@/lib/api", async () => {
   return {
     ...actual,
     spaceScan: () => api.spaceScan(),
-    spaceReveal: (kind: string, index: number) => api.spaceReveal(kind, index),
+    spaceReveal: (kind: string, index: number, scanId: number) => api.spaceReveal(kind, index, scanId),
+    spaceExplore: (scanId: number, kind: string, index: number) => api.spaceExplore(scanId, kind, index),
     onSpaceProgress: () => Promise.resolve(() => {}),
   };
 });
@@ -24,6 +26,7 @@ const toastError = vi.mocked(toast.error);
 
 import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
 import { SpacePanel, baseName } from "./SpacePanel";
+import type { SpaceResult } from "@/lib/space-api";
 
 const SANDBOX = {
   root: String.raw`C:\Users\T\AppData\Local\Temp\wincleaner-sandbox-1a2b`,
@@ -35,7 +38,9 @@ const SANDBOX = {
 /// 2023-05-04, as epoch milliseconds: what Rust sends for `modified`.
 const MODIFIED = Date.UTC(2023, 4, 4, 12);
 
-const RESULT = {
+const RESULT: SpaceResult = {
+  scan_id: 1,
+  scope: null,
   roots: [
     { name: "downloads", path: String.raw`C:\Users\T\Downloads`, bytes: 3_000_000, files: 40 },
     { name: "pictures", path: String.raw`C:\Users\T\Pictures`, bytes: 1_000_000, files: 12 },
@@ -72,6 +77,9 @@ describe("SpacePanel", () => {
     toastError.mockReset();
     api.spaceScan.mockReset().mockResolvedValue(RESULT);
     api.spaceReveal.mockReset().mockResolvedValue(undefined);
+    api.spaceExplore.mockReset().mockImplementation((_id, kind) => Promise.resolve(kind === "overview"
+      ? { ...RESULT, scan_id: 3 }
+      : { ...RESULT, scan_id: 2, scope: RESULT.roots[0], files: [RESULT.files[0]] }));
   });
 
   it("measures nothing until asked", () => {
@@ -112,10 +120,10 @@ describe("SpacePanel", () => {
     await userEvent.click(
       screen.getByRole("button", { name: "Reveal holiday.raw in Explorer" }),
     );
-    expect(api.spaceReveal).toHaveBeenCalledWith("file", 1);
+    expect(api.spaceReveal).toHaveBeenCalledWith("file", 1, 1);
 
     await userEvent.click(screen.getByRole("button", { name: "Reveal archive in Explorer" }));
-    expect(api.spaceReveal).toHaveBeenCalledWith("folder", 0);
+    expect(api.spaceReveal).toHaveBeenCalledWith("folder", 0, 1);
   });
 
   it("reports a reveal the back end refused", async () => {
@@ -170,6 +178,127 @@ describe("SpacePanel", () => {
     );
     expect(screen.queryByRole("button", { name: "Measure" })).not.toBeInTheDocument();
     expect(api.spaceScan).not.toHaveBeenCalled();
+  });
+
+  it("searches without changing the original reveal index", async () => {
+    const user = userEvent.setup();
+    render(<SpacePanel />);
+    await measure();
+    await user.type(screen.getByRole("searchbox"), "HOLIDAY");
+    expect(screen.queryByTestId("space-file-0")).toBeNull();
+    expect(screen.getByTestId("space-file-1")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Reveal holiday.raw in Explorer" }));
+    expect(api.spaceReveal).toHaveBeenCalledWith("file", 1, 1);
+    await user.clear(screen.getByRole("searchbox"));
+    await user.type(screen.getByRole("searchbox"), "no such file");
+    expect(screen.getByTestId("space-no-matches")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(screen.getByTestId("space-file-0")).toBeInTheDocument();
+  });
+
+  it("measures a root by its stable handle and restores the overview when clicked again", async () => {
+    const user = userEvent.setup();
+    api.spaceScan.mockResolvedValue({
+      ...RESULT,
+      files: [...RESULT.files, { index: 2, path: "C:\\Users\\T\\Downloads-old\\backup.zip", bytes: 300, modified: null }],
+    });
+    render(<SpacePanel />);
+    await measure();
+    await user.click(screen.getByRole("button", { name: "Downloads" }));
+    expect(screen.getByTestId("space-file-0")).toBeInTheDocument();
+    expect(screen.queryByTestId("space-file-1")).toBeNull();
+    expect(screen.queryByTestId("space-file-2")).toBeNull();
+    expect(screen.getByTestId("space-folder-0")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Downloads" }));
+    expect(screen.getByTestId("space-file-1")).toBeInTheDocument();
+  });
+
+  it("finds files absent from the overview and explores a discovered folder with fresh handles", async () => {
+    const localFile = { index: 0, path: String.raw`C:\Users\T\Downloads\archive\small.txt`, bytes: 64, modified: null };
+    api.spaceExplore.mockResolvedValueOnce({ ...RESULT, scan_id: 2, scope: RESULT.roots[0], files: [localFile] })
+      .mockResolvedValueOnce({ ...RESULT, scan_id: 3, scope: { ...RESULT.roots[0], path: RESULT.folders[0].path, bytes: 64, files: 1 }, files: [localFile], folders: [] });
+    render(<SpacePanel />);
+    await measure();
+    expect(screen.queryByText(localFile.path)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Downloads" }));
+    expect(api.spaceExplore).toHaveBeenCalledWith(1, "root", 0);
+    await screen.findByText(localFile.path);
+    await userEvent.click(screen.getByRole("button", { name: "Reveal small.txt in Explorer" }));
+    expect(api.spaceReveal).toHaveBeenLastCalledWith("file", 0, 2);
+    await userEvent.click(screen.getByRole("button", { name: "Measure archive" }));
+    expect(api.spaceExplore).toHaveBeenLastCalledWith(2, "folder", 0);
+    await screen.findByTestId("space-scope");
+    expect(screen.getByTestId("space-scope")).toHaveTextContent(RESULT.folders[0].path);
+    expect(screen.getByTestId("space-total")).toHaveTextContent("64 B");
+    await userEvent.click(screen.getByRole("button", { name: "Reveal small.txt in Explorer" }));
+    expect(api.spaceReveal).toHaveBeenLastCalledWith("file", 0, 3);
+  });
+
+  it("hides old handles and reports busy while a folder is being measured", async () => {
+    let finish!: (value: SpaceResult) => void;
+    const onBusyChange = vi.fn();
+    api.spaceExplore.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    render(<SpacePanel onBusyChange={onBusyChange} />);
+    await measure();
+    await userEvent.click(screen.getByRole("button", { name: "Measure archive" }));
+    expect(screen.queryByRole("button", { name: "Reveal installer.iso in Explorer" })).toBeNull();
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    await act(async () => { finish({ ...RESULT, scan_id: 2, scope: RESULT.roots[0] }); });
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("sorts filenames while keeping Explorer handles stable", async () => {
+    const user = userEvent.setup();
+    render(<SpacePanel />);
+    await measure();
+    await user.selectOptions(screen.getByLabelText("Sort results"), "name");
+    expect(screen.getAllByTestId(/^space-file-\d+$/).map((row) => row.getAttribute("data-testid")))
+      .toEqual(["space-file-1", "space-file-0"]);
+    await user.click(screen.getByRole("button", { name: "Reveal holiday.raw in Explorer" }));
+    expect(api.spaceReveal).toHaveBeenCalledWith("file", 1, 1);
+    await user.selectOptions(screen.getByLabelText("Sort results"), "modified");
+    expect(screen.getAllByTestId(/^space-file-\d+$/).map((row) => row.getAttribute("data-testid")))
+      .toEqual(["space-file-0", "space-file-1"]);
+  });
+
+  it("hides old Explorer handles until a new measurement finishes", async () => {
+    const user = userEvent.setup();
+    const onBusyChange = vi.fn();
+    let finish!: (value: typeof RESULT) => void;
+    render(<SpacePanel onBusyChange={onBusyChange} />);
+    await measure();
+    api.spaceScan.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await user.click(screen.getByRole("button", { name: "Measure" }));
+    expect(screen.queryByRole("button", { name: "Reveal installer.iso in Explorer" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Measuring…" })).toBeDisabled();
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);
+    await act(async () => { finish(RESULT); });
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(screen.getByTestId("space-file-0")).toBeInTheDocument();
+  });
+
+  it("refuses to start a measurement while another engine operation is active", async () => {
+    render(<SpacePanel operationDisabled />);
+    expect(screen.getByRole("button", { name: "Measure" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Measure" }));
+    expect(api.spaceScan).not.toHaveBeenCalled();
+  });
+
+  it("resets a location that is absent from a new measurement", async () => {
+    const user = userEvent.setup();
+    render(<SpacePanel />);
+    await measure();
+    await user.selectOptions(screen.getByLabelText("Location"), "downloads");
+    api.spaceScan.mockResolvedValue({
+      ...RESULT,
+      roots: [RESULT.roots[1]],
+      files: [RESULT.files[1]],
+      folders: [],
+    });
+    await user.click(screen.getByRole("button", { name: "Measure" }));
+    await screen.findByTestId("space-file-1");
+    expect(screen.getByLabelText("Location")).toHaveValue("all");
+    expect(screen.getByTestId("space-file-1")).toHaveTextContent("holiday.raw");
   });
 
   it("reads in French, dates and byte units included", async () => {

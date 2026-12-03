@@ -77,7 +77,10 @@ own path, so a silent **rewrite** is caught as well as a deletion.
   `rules.toml`, plus one concrete file per glob of every detected Winapp2 rule
   (materialised by `concrete_path`, which turns `*` into `w2` and `**` into a
   `w2deep` level, so a materialised name can never collide with a sentinel).
-* **SENTINELS** — 52 files that must survive:
+* **SENTINELS** — 54 files that must survive:
+  * recent and future-dated temporary files: active installer data must not be
+    mistaken for abandoned junk. Only the fixture's `windows.temp` junk has
+    its modification times set back 48 hours; the native rule requires 24 hours;
   * user data: `Documents\thesis.docx`, `Desktop\notes.txt`, `Pictures`,
     `Downloads`, `Videos`, `Music`, `.ssh\id_ed25519`,
     `Documents\project\.git\HEAD`, `Documents\project\.env`, `.npmrc`;
@@ -291,8 +294,8 @@ containment, not as a count that no longer adds up.
 * **Hard links.** A hard link under the profile pointing at data elsewhere is
   indistinguishable from a regular file (`symlink_metadata` and `canonicalize`
   both resolve it under the profile) and *would* be deleted. This is the
-  accepted limitation already stated in `CLAUDE.md`; the harness documents it
-  rather than asserting it.
+  accepted limitation already stated in [engineering invariants](engineering.md);
+  the harness documents it rather than asserting it.
 * **The real Recycle Bin.** `SHQueryRecycleBinW` / `SHEmptyRecycleBinW` and
   `trash::delete_all` are injected. That the shell really empties the bin is
   covered by `docs/manual-verification.md`, not here.

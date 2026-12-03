@@ -695,6 +695,7 @@ pub fn convert_with(
             label,
             paths,
             exclude,
+            min_age_hours: 0,
             risk: Risk::Medium,
             kind: RuleKind::Files,
             default_checked: false,

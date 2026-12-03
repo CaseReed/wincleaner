@@ -263,7 +263,10 @@ pub fn save(path: &Path, exclusions: &[Exclusion]) -> Result<(), String> {
 /// is refused by the same code that refuses a bad rule.
 pub fn apply(rules: &mut [Rule], exclusions: &[Exclusion]) {
     for rule in rules.iter_mut() {
-        for ex in exclusions.iter().filter(|e| e.rule_id == rule.id) {
+        for ex in exclusions
+            .iter()
+            .filter(|e| e.rule_id == rule.id || e.rule_id == "*")
+        {
             rule.exclude.push(ex.pattern.clone());
         }
     }
@@ -404,6 +407,7 @@ mod tests {
             exclude: Vec::new(),
             risk: Risk::Low,
             kind: Default::default(),
+            min_age_hours: 0,
             default_checked: true,
             note: None,
             unavailable_reason: None,
@@ -514,6 +518,7 @@ mod tests {
                 exclude: vec![r"%TEMP%\native.txt".to_string()],
                 risk: Risk::Low,
                 kind: Default::default(),
+                min_age_hours: 0,
                 default_checked: true,
                 note: None,
                 unavailable_reason: None,
@@ -529,6 +534,7 @@ mod tests {
                 exclude: Vec::new(),
                 risk: Risk::Low,
                 kind: Default::default(),
+                min_age_hours: 0,
                 default_checked: true,
                 note: None,
                 unavailable_reason: None,
