@@ -169,6 +169,11 @@ repository root.
   already in flight finishes before stopping. Trash batches stay bounded at
   500. Cancelled scans produce no usable preview. Cancelled cleanups return
   committed counts with `cancelled: true`, without claiming rollback.
+- `space_scan` and `space_explore` take an optional `operationId` registered
+  the same way. A cancelled measurement returns `operation-cancelled` before
+  `LastSpace` moves to a new generation, so the rows on screen keep their
+  `scan_id` and stay revealable. Without an id the measurement cannot be
+  stopped.
 - `freed_bytes` means logical bytes permanently removed; `recycled_bytes`
   means logical bytes moved to the bin and still on disk. Neither is measured
   free-space gain. Progress counts a rule as done only when it finishes. JSON

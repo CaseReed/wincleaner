@@ -15,7 +15,8 @@
 //! (`space_root`): a known folder redirected outside it, or planted as a
 //! junction, is refused rather than followed.
 
-use crate::rules::{canonical_profile_with, system_env, RuleError};
+use crate::cancellation::{Cancellation, CANCELLED};
+use crate::rules::{canonical_profile_with, system_env};
 use crate::scan::Containment;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -284,6 +285,18 @@ fn rank<T>(mut items: Vec<(u64, String, T)>, keep: usize) -> Vec<(u64, String, T
 /// walk comes back flagged, so one unreadable folder does not cost the user
 /// the other five. Cloud placeholders are walked and counted (`footprint`).
 pub fn walk_root(name: &str, path: &str, profile_canon: &Path) -> RootScan {
+    walk_root_until(name, path, profile_canon, &Cancellation::default())
+}
+
+/// `walk_root` that stops at the next entry once `cancellation` fires. What it
+/// returns then is partial, and only `scan_space_cancellable` reads it, to
+/// throw it away.
+fn walk_root_until(
+    name: &str,
+    path: &str,
+    profile_canon: &Path,
+    cancellation: &Cancellation,
+) -> RootScan {
     let mut scan = RootScan {
         name: name.to_string(),
         path: path.to_string(),
@@ -344,6 +357,9 @@ pub fn walk_root(name: &str, path: &str, profile_canon: &Path) -> RootScan {
         });
 
     for entry in walk {
+        if cancellation.is_cancelled() {
+            break;
+        }
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
@@ -431,6 +447,31 @@ pub fn scan_space_with(
     profile_canon: &Path,
     progress: &mut (dyn FnMut(SpaceProgress) + Send),
 ) -> SpaceResult {
+    measure_roots(roots, profile_canon, progress, &Cancellation::default())
+}
+
+/// `scan_space_with` that the user can stop. Every walk breaks out at its next
+/// entry, and the partial measurement is dropped rather than returned: a
+/// cancelled request never replaces the last complete one.
+pub(crate) fn scan_space_cancellable(
+    roots: &[(String, String)],
+    profile_canon: &Path,
+    progress: &mut (dyn FnMut(SpaceProgress) + Send),
+    cancellation: &Cancellation,
+) -> Result<SpaceResult, String> {
+    let result = measure_roots(roots, profile_canon, progress, cancellation);
+    if cancellation.is_cancelled() {
+        return Err(CANCELLED.to_string());
+    }
+    Ok(result)
+}
+
+fn measure_roots(
+    roots: &[(String, String)],
+    profile_canon: &Path,
+    progress: &mut (dyn FnMut(SpaceProgress) + Send),
+    cancellation: &Cancellation,
+) -> SpaceResult {
     let total = roots.len() as u32;
     let scans: Mutex<Vec<Option<RootScan>>> = Mutex::new((0..roots.len()).map(|_| None).collect());
     // One lock around the running total, the done count and the callback: the
@@ -442,7 +483,7 @@ pub fn scan_space_with(
             let scans = &scans;
             let progress_state = &progress_state;
             scope.spawn(move || {
-                let scan = walk_root(name, path, profile_canon);
+                let scan = walk_root_until(name, path, profile_canon, cancellation);
                 {
                     let mut state = progress_state.lock().unwrap();
                     state.0 += 1;
@@ -556,13 +597,15 @@ pub fn known_folder_roots() -> Vec<(String, String)> {
 /// the real profile.
 pub fn scan_space(
     progress: &mut (dyn FnMut(SpaceProgress) + Send),
-) -> Result<SpaceResult, RuleError> {
-    let profile_canon = canonical_profile_with(&system_env)?;
-    Ok(scan_space_with(
+    cancellation: &Cancellation,
+) -> Result<SpaceResult, String> {
+    let profile_canon = canonical_profile_with(&system_env).map_err(|e| e.to_string())?;
+    scan_space_cancellable(
         &known_folder_roots(),
         &profile_canon,
         progress,
-    ))
+        cancellation,
+    )
 }
 
 /// The Explorer command for `path`, started by its absolute path under the
@@ -923,5 +966,28 @@ mod tests {
         assert_eq!(steps[0].done, 1);
         assert_eq!(steps[1].done, 2);
         assert_eq!(steps[1].total_bytes, 150, "the total is cumulative");
+    }
+
+    #[test]
+    fn a_cancelled_measurement_stops_and_returns_nothing() {
+        let (dir, downloads) = profile_with_downloads();
+        for index in 0..20 {
+            fs::write(downloads.join(format!("{index}.bin")), vec![0u8; 10]).unwrap();
+        }
+        let canon = fs::canonicalize(dir.path()).unwrap();
+        let path = downloads.to_string_lossy().to_string();
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+
+        let walked = walk_root_until("downloads", &path, &canon, &cancelled);
+        assert_eq!(walked.files, 0, "the walk stops at its next entry");
+        let roots = vec![("downloads".to_string(), path)];
+        assert_eq!(
+            scan_space_cancellable(&roots, &canon, &mut |_| {}, &cancelled).unwrap_err(),
+            CANCELLED
+        );
+        let complete =
+            scan_space_cancellable(&roots, &canon, &mut |_| {}, &Cancellation::default()).unwrap();
+        assert_eq!(complete.roots[0].files, 20);
     }
 }
