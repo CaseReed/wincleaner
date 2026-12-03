@@ -565,6 +565,27 @@ pub fn scan_space(
     ))
 }
 
+/// The Explorer command for `path`, started by its absolute path under the
+/// Windows directory (`FOLDERID_Windows`). A bare `explorer.exe` is looked up
+/// in the folder of the running executable first: a portable copy started
+/// from Downloads would run an `explorer.exe` planted next to it.
+fn explorer_command(path: &Path, select: bool) -> Result<std::process::Command, String> {
+    use std::os::windows::process::CommandExt;
+
+    let windows = known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows)
+        .ok_or("could not start Explorer: the Windows directory is unknown")?;
+    let mut command = std::process::Command::new(Path::new(&windows).join("explorer.exe"));
+    if select {
+        // One argument, comma and all, with only the path quoted: `arg` would
+        // quote the whole thing when the path holds a space, and Explorer then
+        // ignores `/select` and opens Documents instead.
+        command.raw_arg(format!("/select,\"{}\"", path.display()));
+    } else {
+        command.arg(path);
+    }
+    Ok(command)
+}
+
 /// Opens Explorer on `path`: selecting it inside its folder for a file,
 /// showing its contents for a folder.
 ///
@@ -574,16 +595,7 @@ pub fn launch_explorer(path: &Path, select: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let mut command = std::process::Command::new("explorer.exe");
-    if select {
-        // One argument, comma and all, with only the path quoted: `arg` would
-        // quote the whole thing when the path holds a space, and Explorer then
-        // ignores `/select` and opens Documents instead.
-        command.raw_arg(format!("/select,\"{}\"", path.display()));
-    } else {
-        command.arg(path);
-    }
-    command
+    explorer_command(path, select)?
         .creation_flags(CREATE_NO_WINDOW)
         // Not waited on: `explorer.exe` hands the request to the running
         // instance and exits with a non-zero code that means nothing.
@@ -754,6 +766,23 @@ mod tests {
         // The junction contributes nothing to the root's own total either.
         assert_eq!(res.roots[0].bytes, 10);
         assert_eq!(res.skipped_files, 1, "the junction is reported as skipped");
+    }
+
+    /// Built, never spawned: the program is the Windows directory's own
+    /// `explorer.exe`, not a name the loader would first look up beside the
+    /// running executable.
+    #[test]
+    fn explorer_is_started_by_its_absolute_path() {
+        for select in [true, false] {
+            let command = explorer_command(Path::new(r"C:\Users\x\file.bin"), select).unwrap();
+            let program = Path::new(command.get_program());
+            assert!(program.is_absolute(), "{}", program.display());
+            assert!(program.is_file(), "{}", program.display());
+            assert_eq!(
+                program.file_name().unwrap().to_ascii_lowercase(),
+                "explorer.exe"
+            );
+        }
     }
 
     /// The tag decision of the walk. Tags from `winnt.h`: only the name
