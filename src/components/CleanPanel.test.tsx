@@ -1807,6 +1807,9 @@ describe("CleanPanel", () => {
     await screen.findByLabelText("Temporary files");
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await waitFor(() => expect(api.onScanProgress).toHaveBeenCalled());
+    // Before the first event the total is unknown: no value to read out.
+    const bar = screen.getByRole("progressbar", { name: "Analyzing…" });
+    expect(bar).not.toHaveAttribute("aria-valuenow");
 
     act(() =>
       emitProgress({ done: 1, total: 4, rule_id: "windows.temp", label: "Temporary files", total_bytes: 1024 })
@@ -1815,6 +1818,9 @@ describe("CleanPanel", () => {
       "Analyzing 1 / 4 · Temporary files"
     );
     expect(screen.getByTestId("scan-progress-bar")).toHaveStyle({ width: "25%" });
+    expect(bar).toHaveAttribute("aria-valuemin", "0");
+    expect(bar).toHaveAttribute("aria-valuemax", "100");
+    expect(bar).toHaveAttribute("aria-valuenow", "25");
     expect(screen.getByTestId("scan-progress-bytes")).toHaveTextContent("1 KB");
 
     act(() =>
@@ -2004,6 +2010,7 @@ describe("CleanPanel", () => {
       "Cleaning 1 / 4 · Recycle Bin"
     );
     expect(screen.getByTestId("clean-progress-bar")).toHaveStyle({ width: "25%" });
+    expect(screen.getByRole("progressbar", { name: "Cleaning…" })).toHaveAttribute("aria-valuenow", "25");
     expect(screen.getByTestId("clean-progress-bytes")).toHaveTextContent("1 KB");
     expect(screen.getByTestId("clean-progress-files")).toHaveTextContent("500 files processed");
 

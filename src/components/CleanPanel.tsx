@@ -1274,7 +1274,19 @@ export function CleanPanel({
             </p>
           ) : busyAction ? (
             <div data-testid="hero-status" className="flex flex-col gap-2.5">
-              <div className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted">
+              {/* No value before the first event: the total is not known yet. */}
+              <div
+                role="progressbar"
+                aria-label={t(busyAction === "clean" ? "clean.cleaning" : "clean.analyzing")}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={
+                  (busyAction === "clean" ? cleanProgress : progress)
+                    ? Math.round(busyAction === "clean" ? cleanPercent : scanPercent)
+                    : undefined
+                }
+                className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted"
+              >
                 <div
                   data-testid={
                     busyAction === "clean" ? "clean-progress-bar" : "scan-progress-bar"

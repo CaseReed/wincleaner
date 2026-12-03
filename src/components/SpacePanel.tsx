@@ -324,7 +324,15 @@ export function SpacePanel({
 
           {busy ? (
             <div data-testid="space-status" className="flex flex-col gap-2.5">
-              <div className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted">
+              {/* No value before the first event: the total is not known yet. */}
+              <div
+                role="progressbar"
+                aria-label={t("space.measuring")}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={progress ? Math.round(percent) : undefined}
+                className="h-2.5 w-full overflow-hidden rounded-[5px] bg-muted"
+              >
                 <div
                   data-testid="space-progress-bar"
                   className="h-full rounded-[5px]"

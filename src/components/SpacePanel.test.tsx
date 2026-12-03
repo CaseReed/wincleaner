@@ -8,6 +8,9 @@ const api = {
   spaceExplore: vi.fn(),
 };
 
+/// Set by the `onSpaceProgress` mock: plays the events Rust would emit.
+let emitSpace: (p: { done: number; total: number; root: string; total_bytes: number }) => void = () => {};
+
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
@@ -15,7 +18,10 @@ vi.mock("@/lib/api", async () => {
     spaceScan: () => api.spaceScan(),
     spaceReveal: (kind: string, index: number, scanId: number) => api.spaceReveal(kind, index, scanId),
     spaceExplore: (scanId: number, kind: string, index: number) => api.spaceExplore(scanId, kind, index),
-    onSpaceProgress: () => Promise.resolve(() => {}),
+    onSpaceProgress: (cb: typeof emitSpace) => {
+      emitSpace = cb;
+      return Promise.resolve(() => {});
+    },
   };
 });
 
@@ -280,6 +286,19 @@ describe("SpacePanel", () => {
     await act(async () => { finish(RESULT); });
     expect(onBusyChange).toHaveBeenLastCalledWith(false);
     expect(screen.getByTestId("space-file-0")).toBeInTheDocument();
+  });
+
+  it("exposes the measurement as a progress bar with its value", async () => {
+    const user = userEvent.setup();
+    api.spaceScan.mockReturnValue(new Promise(() => {}));
+    render(<SpacePanel />);
+    await user.click(screen.getByRole("button", { name: "Measure" }));
+    const bar = screen.getByRole("progressbar", { name: "Measuring…" });
+    expect(bar).not.toHaveAttribute("aria-valuenow");
+    act(() => emitSpace({ done: 1, total: 3, root: "downloads", total_bytes: 1024 }));
+    expect(bar).toHaveAttribute("aria-valuemin", "0");
+    expect(bar).toHaveAttribute("aria-valuemax", "100");
+    expect(bar).toHaveAttribute("aria-valuenow", "33");
   });
 
   it("refuses to start a measurement while another engine operation is active", async () => {
