@@ -776,16 +776,22 @@ pub async fn quit_browser(process: String) -> Result<u32, String> {
     blocking(move || quit_browser_with(&process, &Machine)).await
 }
 
+/// Async + `spawn_blocking` too: listing every process and walking the
+/// top-level windows once per browser process takes a few hundred
+/// milliseconds on a loaded machine, and it runs at every Analyze.
 #[tauri::command]
-pub fn running_browsers() -> Vec<RunningBrowser> {
-    let mut system = System::new_all();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    let processes: Vec<(String, u32)> = system
-        .processes()
-        .iter()
-        .map(|(pid, p)| (p.name().to_string_lossy().to_string(), pid.as_u32()))
-        .collect();
-    summarise(&processes, &pid_has_visible_window)
+pub async fn running_browsers() -> Result<Vec<RunningBrowser>, String> {
+    blocking(|| {
+        let mut system = System::new_all();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let processes: Vec<(String, u32)> = system
+            .processes()
+            .iter()
+            .map(|(pid, p)| (p.name().to_string_lossy().to_string(), pid.as_u32()))
+            .collect();
+        Ok(summarise(&processes, &pid_has_visible_window))
+    })
+    .await
 }
 
 /// The minimum spacing between two GitHub requests this process will make: a
@@ -1218,6 +1224,15 @@ impl LastPaths {
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(rule_id)?.get(index).cloned()
     }
+
+    /// Forgets every path. Called when the engine switches between the real
+    /// profile and a sandbox: an index into the other world's last analysis
+    /// would otherwise resolve to one of its paths, and a sandbox file lives
+    /// under the real `%TEMP%`, so it would fold into a valid pattern and land
+    /// in the user's real `exclusions.toml`.
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// One exclusion as Settings shows it: the stored entry plus the rule's label,
@@ -1247,7 +1262,7 @@ fn labels_for(active: Option<&ActiveSandbox>) -> Result<HashMap<String, String>,
 
 /// Serializes one complete exclusions update, including the atomic write's
 /// temporary name. Without this, two commands could both load the old list,
-/// overwrite each other, and contend for `exclusions.toml.tmp`.
+/// overwrite each other, and contend for the same temporary file.
 fn update_exclusions_in<T>(
     state: &SandboxState,
     edit: impl FnOnce(&mut Vec<Exclusion>, Option<&ActiveSandbox>) -> Result<(T, bool), String>,
@@ -1504,15 +1519,33 @@ pub async fn remove_exclusion(
 }
 
 #[tauri::command]
-pub async fn sandbox_enter(state: tauri::State<'_, SandboxState>) -> Result<SandboxSummary, String> {
+pub async fn sandbox_enter(
+    state: tauri::State<'_, SandboxState>,
+    last: tauri::State<'_, LastPaths>,
+) -> Result<SandboxSummary, String> {
     let state = state.inner().clone();
-    blocking(move || enter_sandbox(&state)).await
+    let last = last.inner().clone();
+    blocking(move || {
+        let summary = enter_sandbox(&state)?;
+        last.clear();
+        Ok(summary)
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn sandbox_leave(state: tauri::State<'_, SandboxState>) -> Result<(), String> {
+pub async fn sandbox_leave(
+    state: tauri::State<'_, SandboxState>,
+    last: tauri::State<'_, LastPaths>,
+) -> Result<(), String> {
     let state = state.inner().clone();
-    blocking(move || leave_sandbox(&state)).await
+    let last = last.inner().clone();
+    blocking(move || {
+        leave_sandbox(&state)?;
+        last.clear();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3099,7 +3132,7 @@ mod tests {
         });
 
         assert_eq!(crate::exclusions::load(&store).unwrap(), vec![first, second]);
-        assert!(!store.with_extension("toml.tmp").exists());
+        assert!(crate::paths::tests::no_temporary_left(store.parent().unwrap()));
         leave_sandbox(&state).unwrap();
     }
 

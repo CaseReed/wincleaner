@@ -244,7 +244,15 @@ fn remove_emptied_directories(
         if let Some(depth) = root.depth {
             walk = walk.max_depth(depth);
         }
-        for entry in walk.into_iter().filter_map(|e| e.ok()) {
+        // The same pruning as `scan::collect`: `follow_links(false)` stops
+        // junctions and symbolic links, but `walkdir` still descends into the
+        // other reparse points (cloud placeholders), whose empty subfolders the
+        // pass below would otherwise remove.
+        let walk = walk.into_iter().filter_entry(|e| {
+            !(e.file_type().is_dir()
+                && e.metadata().map(|m| is_reparse_point(&m)).unwrap_or(true))
+        });
+        for entry in walk.filter_map(|e| e.ok()) {
             if !entry.file_type().is_dir() {
                 continue;
             }

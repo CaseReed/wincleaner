@@ -54,6 +54,28 @@ pub fn config_dir() -> Result<PathBuf, String> {
     )
 }
 
+/// Writes a store atomically: a full temporary file next to the target, then
+/// a rename over it, so a crash mid-write leaves the previous content rather
+/// than a half-written file. Shared by `exclusions::save` and
+/// `recycle_cache::save`.
+///
+/// The temporary name carries the process id: the command line writes the
+/// Recycle Bin measurement too, and two processes sharing one fixed
+/// `*.tmp` name could rename the other's half-written file over the store.
+pub fn write_atomically(path: &Path, body: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|err| format!("{} cannot be created: {err}", dir.display()))?;
+    }
+    let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, body)
+        .map_err(|err| format!("{} cannot be written: {err}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{} cannot be replaced: {err}", path.display())
+    })
+}
+
 /// Whether this run is portable. Settings → About shows it; nothing else
 /// branches on it, since every store already goes through `config_dir`.
 pub fn is_portable() -> bool {
@@ -61,9 +83,26 @@ pub fn is_portable() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// Whether `dir` holds no `*.tmp` left behind by `write_atomically`.
+    pub(crate) fn no_temporary_left(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+    }
+
+    #[test]
+    fn an_atomic_write_replaces_the_store_and_leaves_no_temporary() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("store.toml");
+        write_atomically(&path, "a = 1\n").unwrap();
+        write_atomically(&path, "a = 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 2\n");
+        assert!(no_temporary_left(dir.path()));
+    }
 
     #[test]
     fn the_marker_moves_the_stores_next_to_the_executable() {

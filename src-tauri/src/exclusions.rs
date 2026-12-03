@@ -248,22 +248,11 @@ pub fn load(path: &Path) -> Result<Vec<Exclusion>, String> {
 /// `std::fs::rename` maps to `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` on
 /// Windows, so the destination is replaced rather than the call failing.
 pub fn save(path: &Path, exclusions: &[Exclusion]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|err| format!("{} cannot be created: {err}", dir.display()))?;
-    }
     let body = toml::to_string_pretty(&ExclusionFile {
         exclusion: exclusions.to_vec(),
     })
     .map_err(|err| format!("the exclusions cannot be serialised: {err}"))?;
-
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, body)
-        .map_err(|err| format!("{} cannot be written: {err}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{} cannot be replaced: {err}", path.display())
-    })
+    crate::paths::write_atomically(path, &body)
 }
 
 /// Merges the stored patterns into the rules' own `exclude` list, in place.
@@ -466,7 +455,7 @@ mod tests {
         }];
         save(&path, &list).unwrap();
         assert_eq!(load(&path).unwrap(), list);
-        assert!(!path.with_extension("toml.tmp").exists());
+        assert!(crate::paths::tests::no_temporary_left(&dir.path().join("sub")));
     }
 
     #[test]
