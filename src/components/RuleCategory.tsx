@@ -124,6 +124,18 @@ export function RuleCategory({
               const unavailable = rule.unavailable_reason;
               const label = ruleLabel(rule, language);
               const description = ruleDescription(rule, language);
+              /// What the row says about the rule besides its name — risk,
+              /// reach, why it is unavailable, what to watch for — read with
+              /// the checkbox rather than left for the eye alone.
+              const noteId = (part: string) => `${listId}-${index}-${part}`;
+              const notes = [
+                rule.risk === "medium" && "risk",
+                rule.kind === "recycle-bin" && "volumes",
+                unavailable && "unavailable",
+                rule.kind === "recycle-bin" && "bin",
+                rule.id === "windows.temp" && "temp",
+                description && "warning",
+              ].filter((part): part is string => !!part);
               return (
                 <li
                   key={rule.id}
@@ -133,6 +145,7 @@ export function RuleCategory({
                     <Checkbox
                       id={rule.id}
                       aria-label={label}
+                      aria-describedby={notes.length ? notes.map(noteId).join(" ") : undefined}
                       checked={selected.has(rule.id)}
                       disabled={disabled || !!unavailable}
                       onCheckedChange={() => onToggleRule(rule.id)}
@@ -149,6 +162,7 @@ export function RuleCategory({
                     </span>
                     {rule.risk === "medium" && (
                       <Badge
+                        id={noteId("risk")}
                         variant="outline"
                         className="border-warning/40 bg-warning/12 text-warning-foreground"
                       >
@@ -157,6 +171,7 @@ export function RuleCategory({
                     )}
                     {rule.kind === "recycle-bin" && (
                       <Badge
+                        id={noteId("volumes")}
                         data-testid={`note-${rule.id}`}
                         variant="outline"
                         className="border-destructive/40 text-destructive"
@@ -200,6 +215,7 @@ export function RuleCategory({
                   </div>
                   {unavailable && (
                     <p
+                      id={noteId("unavailable")}
                       data-testid={`unavailable-${rule.id}`}
                       className="px-4 pb-3 pl-11 text-xs text-muted-foreground"
                     >
@@ -207,17 +223,18 @@ export function RuleCategory({
                     </p>
                   )}
                   {rule.kind === "recycle-bin" && (
-                    <p className="px-4 pb-3 pl-11 text-xs text-muted-foreground">
+                    <p id={noteId("bin")} className="px-4 pb-3 pl-11 text-xs text-muted-foreground">
                       {t("rules.recycleBinNote")}
                     </p>
                   )}
                   {rule.id === "windows.temp" && (
-                    <p className="px-4 pb-3 pl-11 text-xs text-muted-foreground">
+                    <p id={noteId("temp")} className="px-4 pb-3 pl-11 text-xs text-muted-foreground">
                       {t("rules.tempNote")}
                     </p>
                   )}
                   {description && (
                     <p
+                      id={noteId("warning")}
                       data-testid={`warning-${rule.id}`}
                       className="px-4 pb-3 pl-11 text-xs text-warning-foreground"
                     >

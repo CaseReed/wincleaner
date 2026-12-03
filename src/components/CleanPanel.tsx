@@ -283,6 +283,10 @@ export function CleanPanel({
   /// below, after the render that removed the confirmation.
   const quitReturn = useRef<{ trigger: string } | "analyze" | null>(null);
   const analyzeRef = useRef<HTMLButtonElement | null>(null);
+  /// The rule a path was just excluded from. The analysis goes with the
+  /// exclusion, and the pressed button with it: the focus lands on that rule's
+  /// checkbox instead of falling back to the top of the page.
+  const focusAfterExclusion = useRef<string | null>(null);
   const [busyAction, setBusyAction] = useState<"scan" | "clean" | "exclude" | null>(null);
   /// State takes one render to update. This ref closes the gap between two
   /// clicks, when both would otherwise start commands before the buttons
@@ -550,6 +554,15 @@ export function CleanPanel({
     setStaleNotice(false);
   }, [results]);
 
+  /// Once the exclusion call is over and the row is enabled again. The
+  /// checkbox carries the rule id as its `id` (`RuleCategory`).
+  useEffect(() => {
+    const ruleId = focusAfterExclusion.current;
+    if (busyAction !== null || !ruleId) return;
+    focusAfterExclusion.current = null;
+    document.getElementById(ruleId)?.focus();
+  }, [busyAction]);
+
   /// The quit confirmation follows the Clean one: focused as it appears so it
   /// is read out, `Escape` steps back out of it, and the focus returns to the
   /// button that raised it — or, when the browser is actually gone and that
@@ -734,6 +747,7 @@ export function CleanPanel({
       const added = await addExclusion(ruleId, index, scope, resultById.get(ruleId)?.scan_id, global);
       patch({ results: null, analyzedAt: null });
       setOpenPaths(new Set());
+      focusAfterExclusion.current = ruleId;
       toast.success(t("exclusions.added", { pattern: added.pattern }));
     } catch (err) {
       // One rejection is a stable code rather than a sentence, because it is

@@ -457,6 +457,31 @@ describe("CleanPanel", () => {
       await waitFor(() => expect(screen.queryByTestId("total-bytes")).toBeNull());
     });
 
+    /// The pressed button goes with the analysis: without a target, the focus
+    /// falls back to the top of the page.
+    it("moves the focus to the rule once its path is excluded", async () => {
+      const user = await openPaths();
+      await user.click(screen.getByTestId("exclude-file-windows.temp-0"));
+      await waitFor(() => expect(screen.queryByTestId("result-windows.temp")).toBeNull());
+      await waitFor(() => expect(screen.getByLabelText("Temporary files")).toHaveFocus());
+    });
+
+    it("gives the pressed button its focus back when the back end refuses", async () => {
+      let refuse!: (reason: string) => void;
+      api.addExclusion.mockImplementation(() => new Promise((_, reject) => { refuse = reject; }));
+      const user = await openPaths();
+      const button = screen.getByTestId("exclude-folder-windows.temp-1");
+      await user.click(button);
+      await waitFor(() => expect(button).toBeDisabled());
+      // A browser moves the focus off a control that becomes disabled (to the
+      // page itself). jsdom keeps it there, so another control stands in.
+      act(() => screen.getByTestId("rule-search").focus());
+      expect(button).not.toHaveFocus();
+      await act(async () => refuse("not under %TEMP%"));
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(button).toHaveFocus();
+    });
+
     it("keeps the row when the back end refuses", async () => {
       api.addExclusion.mockRejectedValue("not under %TEMP%");
       const user = await openPaths();
@@ -1160,6 +1185,35 @@ describe("CleanPanel", () => {
     expect(screen.queryByTestId("recycle-order-note")).toBeNull();
     await user.click(screen.getByLabelText("Recycle Bin"));
     expect(screen.getByTestId("recycle-order-note")).toHaveTextContent(/emptied first/);
+  });
+
+  /// The badges and notes of a row are read with its checkbox, not left for
+  /// the eye alone.
+  it("describes each rule checkbox with the notes of its row", async () => {
+    api.listRules.mockResolvedValue([
+      ...RULES,
+      RECYCLE_BIN,
+      { id: "app.cache", category: "Applications", label: "App cache", risk: "medium", kind: "files", default_checked: false, note: "Closes the app's session." },
+      { id: "gone.cache", category: "Browsers", label: "Gone cache", risk: "low", kind: "files", default_checked: false, unavailable_reason: "%GONE% is not set" },
+    ]);
+    const user = userEvent.setup();
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByTestId("toggle-category-Applications"));
+
+    expect(screen.getByLabelText("Recycle Bin")).toHaveAccessibleDescription(
+      /^all volumes Empties the recycle bin of every volume/,
+    );
+    expect(screen.getByLabelText("App cache")).toHaveAccessibleDescription(
+      "medium risk Closes the app's session.",
+    );
+    expect(screen.getByLabelText("Gone cache")).toHaveAccessibleDescription(
+      "Unavailable on this machine: %GONE% is not set",
+    );
+    expect(screen.getByLabelText("Temporary files")).toHaveAccessibleDescription(
+      "Close any running installers before cleaning.",
+    );
+    expect(screen.getByLabelText("Microsoft Edge cache")).not.toHaveAttribute("aria-describedby");
   });
 
   it("greys out an unavailable rule and shows the reason", async () => {
