@@ -169,6 +169,10 @@ repository root.
   already in flight finishes before stopping. Trash batches stay bounded at
   500. Cancelled scans produce no usable preview. Cancelled cleanups return
   committed counts with `cancelled: true`, without claiming rollback.
+- While a Clean deletes (`commands::is_cleaning`), a close request is
+  refused with `prevent_close` and the window receives `close-blocked`; the
+  front end points at Cancel. Exiting would lose the report mid-run. Scans
+  and Space measurements close normally: they only read.
 - `space_scan` and `space_explore` take an optional `operationId` registered
   the same way. A cancelled measurement returns `operation-cancelled` before
   `LastSpace` moves to a new generation, so the rows on screen keep their

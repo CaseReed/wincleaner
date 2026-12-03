@@ -127,6 +127,28 @@ fn leave_on_close(window: &tauri::Window) {
     }
 }
 
+/// Event the window receives when its close was refused because a Clean is
+/// deleting. The front end says why and points at Cancel.
+pub const CLOSE_BLOCKED_EVENT: &str = "close-blocked";
+
+/// Keeps the window open while a Clean runs, and tells the front end why.
+/// Closing it would end the process between two files: nothing unsafe, since
+/// each file is either gone or intact, but the report of what was already
+/// removed would vanish, and a trash batch would stop half done. The Clean
+/// screen offers Cancel, which ends the run at the next file; the close then
+/// goes through. Hiding the window and exiting once the Clean ends was the
+/// alternative, rejected: a cleaner that keeps deleting after it seems closed
+/// is the impression this one cannot give.
+fn refuse_close_while_cleaning(window: &tauri::Window) -> bool {
+    use tauri::{Emitter, Manager};
+
+    if !commands::is_cleaning(&window.state::<commands::SandboxState>()) {
+        return false;
+    }
+    let _ = window.emit(CLOSE_BLOCKED_EVENT, ());
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Blocking load: an invalid rules.toml forbids startup.
@@ -189,13 +211,16 @@ pub fn run() {
         // Paths of the last Space measurement, ranked: what lets
         // `space_reveal` take a row index instead of a path.
         .manage(commands::LastSpace::default())
-        .on_window_event(|window, event| {
-            if matches!(
-                event,
-                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-            ) {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if refuse_close_while_cleaning(window) {
+                    api.prevent_close();
+                    return;
+                }
                 leave_on_close(window);
             }
+            tauri::WindowEvent::Destroyed => leave_on_close(window),
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_mode,

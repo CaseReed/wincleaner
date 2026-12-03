@@ -1037,8 +1037,35 @@ pub struct SandboxState {
     active: Arc<Mutex<Option<ActiveSandbox>>>,
     operation: Arc<Mutex<()>>,
     user_lock: Option<Arc<std::path::Path>>,
+    cleaning: Arc<std::sync::atomic::AtomicBool>,
     revision: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) cancellations: Operations,
+}
+
+/// Whether a Clean is deleting right now. The window reads it on a close
+/// request: closing would end the process between two files, and the report
+/// of what was already removed would be lost with it.
+pub fn is_cleaning(state: &SandboxState) -> bool {
+    state.cleaning.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Sets `cleaning` for one Clean and clears it on every way out, an error or
+/// a panic included.
+struct Cleaning<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> Cleaning<'a> {
+    fn start(state: &'a SandboxState) -> Self {
+        state
+            .cleaning
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Cleaning(&state.cleaning)
+    }
+}
+
+impl Drop for Cleaning<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// The lock file `SandboxState::with_user_lock` holds open for each operation,
@@ -1547,6 +1574,7 @@ fn clean_rules_checked(
     cancellation: &Cancellation,
 ) -> Result<CleanReport, String> {
     let _operation = operation_lock(state)?;
+    let _cleaning = Cleaning::start(state);
     if let Some((last, id)) = snapshot {
         last.totals(id, state.revision(), rule_ids)?;
     }
@@ -2881,6 +2909,36 @@ mod tests {
         // The permit is released on completion, so a later transition can run.
         enter_sandbox(&state).unwrap();
         leave_sandbox(&state).unwrap();
+    }
+
+    /// The window refuses to close while this flag is up, so it must cover the
+    /// whole deletion and come down on success and on error alike.
+    #[test]
+    fn a_clean_is_flagged_for_the_window_while_it_runs() {
+        let state = SandboxState::default();
+        enter_sandbox(&state).unwrap();
+        let mut seen = Vec::new();
+        clean_rules_in(
+            &state,
+            &["windows.temp".to_string()],
+            CleanMode::Trash,
+            &mut |_| seen.push(is_cleaning(&state)),
+        )
+        .unwrap();
+        let after_success = is_cleaning(&state);
+        let failed = clean_rules_in(
+            &state,
+            &["unknown-test-rule".to_string()],
+            CleanMode::Trash,
+            &mut |_| {},
+        );
+        let after_error = is_cleaning(&state);
+        leave_sandbox(&state).unwrap();
+
+        assert!(!seen.is_empty() && seen.iter().all(|&cleaning| cleaning));
+        assert!(!after_success);
+        assert!(failed.is_err());
+        assert!(!after_error);
     }
 
     /// Two copies of the application each have their own in-process permit;
