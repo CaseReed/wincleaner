@@ -74,7 +74,9 @@ pub fn parse_ini(src: &str) -> Vec<Winapp2Entry> {
     out
 }
 
-use crate::rules::{check_rule_with, EnvLookup, Risk, Rule, RuleError, RuleKind};
+use crate::rules::{
+    check_rule_with, EnvLookup, Risk, Rule, RuleError, RuleKind, USER_DATA_SEGMENTS,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -92,27 +94,6 @@ const VARIABLES: [(&str, &str); 4] = [
     ("%APPDATA%", "%APPDATA%"),
     ("%USERPROFILE%", "%USERPROFILE%"),
     ("%TEMP%", "%TEMP%"),
-];
-
-/// Directories directly under `%USERPROFILE%` that hold user data, never
-/// caches. `VARIABLES` already refuses `%Documents%` and friends, but the very
-/// same folders are also reachable spelled out
-/// (`%UserProfile%\Documents\Foo\Screenshots`), and that form passes the
-/// variable allow-list: the first segment after the profile is therefore
-/// denied by name. `OneDrive` covers the redirected shape of all of them.
-const USER_DATA_SEGMENTS: [&str; 12] = [
-    "Documents",
-    "Desktop",
-    "Pictures",
-    "Videos",
-    "Music",
-    "Downloads",
-    "OneDrive",
-    "Favorites",
-    "Links",
-    "Contacts",
-    "Saved Games",
-    "Searches",
 ];
 
 /// One line of the app-content deny-list: what it matches on a `FileKey`.

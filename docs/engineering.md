@@ -157,9 +157,21 @@ repository root.
   `canonicalize` both resolve it under the profile). A hard link placed under
   the profile pointing at data located elsewhere will therefore be deleted —
   an accepted limitation, for lack of a counter-measure with no cost.
-- A machine-specific load error (`MissingVar`, `OutsideProfile`) **disables the
-  rule** (`Rule::unavailable_reason`) without preventing startup; only
-  structural `rules.toml` errors stay fatal.
+- A machine-specific load error (`MissingVar`, `OutsideProfile`, `UnsafeVar`)
+  **disables the rule** (`Rule::unavailable_reason`) without preventing
+  startup; only structural `rules.toml` errors stay fatal. A `..` written in a
+  rule is structural; one that only appears in a variable's value is the
+  machine (`UnsafeVar`).
+- Inside the profile is not enough for the variable an include path starts
+  with (`rules.rs::check_anchor`, `%USERPROFILE%` excepted): `UnsafeVar`
+  disables every rule anchored to a value that is the profile itself, a
+  user-data folder (`USER_DATA_SEGMENTS`) or anything under one, the folder of
+  another allowed variable or a parent of one (`%LOCALAPPDATA%` holding
+  `%TEMP%` is the default layout and allowed), or a value carrying an empty,
+  `.`, `..`, or dot- or space-terminated segment below the profile, which the
+  textual comparisons cannot judge. A `%TEMP%` set to `%LOCALAPPDATA%` would
+  otherwise let `windows.temp` sweep it. Excludes are not checked: they never
+  widen a deletion.
 - `default_checked = false` in `rules.toml` for anything irreversible or
   hand-curated (recycle bin, recent items, crash dumps). The Clean button
   always goes through a confirmation that names the irreversible parts.
