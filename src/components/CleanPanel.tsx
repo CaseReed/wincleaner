@@ -946,12 +946,20 @@ export function CleanPanel({
         reportMode: mode,
         results: null,
       });
+      const processedBytes = done.freed_bytes + (done.recycled_bytes ?? 0);
       setAnnouncement(
         done.cancelled ? t("operation.cancelledClean") : tn("announce.cleanDone", done.deleted, {
-          bytes: formatBytes(done.freed_bytes + (done.recycled_bytes ?? 0)),
+          bytes: formatBytes(processedBytes),
         })
       );
-      if (!done.cancelled) toast.success(t("toast.cleaned", { bytes: formatBytes(done.freed_bytes + (done.recycled_bytes ?? 0)) }));
+      // "Cleaned: 0 B processed" would congratulate the user on nothing.
+      if (!done.cancelled) {
+        toast.success(
+          done.deleted === 0 && processedBytes === 0
+            ? t("toast.nothingCleaned")
+            : t("toast.cleaned", { bytes: formatBytes(processedBytes) }),
+        );
+      }
       // The whole point of the sandbox: read the disk back against what it
       // promised, instead of trusting the report the cleaner just wrote. In
       // its own try: a verify that fails says nothing about the clean that

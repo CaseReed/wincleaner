@@ -181,6 +181,7 @@ export const fr: Dictionary = {
   "announce.cleanDone.one": "Nettoyage terminé : {bytes} traités, {count} fichier traité",
   "announce.cleanDone.other": "Nettoyage terminé : {bytes} traités, {count} fichiers traités",
   "toast.cleaned": "Nettoyage effectué : {bytes} traités",
+  "toast.nothingCleaned": "Nettoyage terminé : aucun fichier n’était à traiter.",
 
   // Modes de suppression
   "mode.label": "Mode de suppression",

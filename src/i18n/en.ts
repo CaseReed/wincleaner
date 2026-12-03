@@ -185,6 +185,7 @@ export const en = {
   "announce.cleanDone.one": "Cleanup complete: {bytes} processed, {count} file processed",
   "announce.cleanDone.other": "Cleanup complete: {bytes} processed, {count} files processed",
   "toast.cleaned": "Cleaned: {bytes} processed",
+  "toast.nothingCleaned": "Cleanup complete: no file needed processing.",
 
   // Deletion modes
   "mode.label": "Deletion mode",

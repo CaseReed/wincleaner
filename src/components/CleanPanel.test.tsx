@@ -781,6 +781,52 @@ describe("CleanPanel", () => {
     expect(report).toHaveTextContent("4 KB sent to the Recycle Bin (still on disk)");
     expect(report).not.toHaveTextContent("5 KB permanently removed");
     expect(screen.getByTestId("scan-announcement")).toHaveTextContent("5 KB processed, 3 files processed");
+    expect(toast.success).toHaveBeenCalledWith("Cleaned: 5 KB processed");
+  });
+
+  it("says a cleanup had nothing to process instead of congratulating on 0 B", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 }]);
+    api.clean.mockResolvedValue({ freed_bytes: 0, recycled_bytes: 0, deleted: 0, skipped: [] });
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("total-bytes");
+    await user.click(screen.getByRole("button", { name: /^Clean/ }));
+    await clickConfirm(user);
+    await screen.findByTestId("clean-report");
+    expect(toast.success).toHaveBeenCalledWith("Cleanup complete: no file needed processing.");
+    expect(toast.success).not.toHaveBeenCalledWith(expect.stringContaining("0 B"));
+  });
+
+  it("lists a path skipped twice as two rows", async () => {
+    const user = userEvent.setup();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const path = String.raw`C:\Users\T\AppData\Local\Temp\lock.tmp`;
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 0 }]);
+    api.clean.mockResolvedValue({
+      freed_bytes: 0,
+      deleted: 0,
+      skipped: [
+        { path, reason: "file in use", code: "in-use" },
+        { path, reason: "access denied", code: "access-denied" },
+      ],
+    });
+    try {
+      render(<CleanPanel />);
+      await screen.findByLabelText("Temporary files");
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+      await screen.findByTestId("total-bytes");
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+      await clickConfirm(user);
+      const report = await screen.findByTestId("clean-report");
+      const rows = within(report).getAllByText((_, node) => node?.tagName === "LI" && node.textContent?.startsWith(path) === true);
+      expect(rows.map((row) => row.getAttribute("title"))).toEqual(["file in use", "access denied"]);
+      // React reports colliding keys through console.error.
+      expect(consoleError.mock.calls.flat().join(" ")).not.toMatch(/same key/);
+    } finally {
+      consoleError.mockRestore();
+    }
   });
 
   it("copies the report as text to the clipboard", async () => {
