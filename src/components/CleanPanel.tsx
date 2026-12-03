@@ -10,6 +10,7 @@ import { useSelectionTotals } from "@/lib/useSelectionTotals";
 import { SavedSelections } from "./SavedSelections";
 import { CleaningHistory } from "./CleaningHistory";
 import { recordCleanHistory } from "@/lib/clean-history";
+import { toastError } from "@/lib/errors";
 import { CleanReportCard } from "./CleanReportCard";
 import { SandboxVerdictCard } from "./SandboxVerdictCard";
 export { verdictPasses } from "./SandboxVerdictCard";
@@ -27,7 +28,6 @@ import {
   filterRules,
   groupByCategory,
   addExclusion,
-  EXCLUSION_RULE_ROOT,
   listRules,
   onCleanProgress,
   onScanProgress,
@@ -748,13 +748,9 @@ export function CleanPanel({
       focusAfterExclusion.current = ruleId;
       toast.success(t("exclusions.added", { pattern: added.pattern }));
     } catch (err) {
-      // One rejection is a stable code rather than a sentence, because it is
-      // advice to the user and has to be said in their language.
-      toast.error(
-        String(err).includes(EXCLUSION_RULE_ROOT)
-          ? t("exclusions.rootFolder")
-          : String(err) || t("exclusions.addFailed"),
-      );
+      // The rule-root refusal is a stable code rather than a sentence,
+      // because it is advice to the user and has to be said in their language.
+      toastError(err, t, "exclusions.addFailed");
     } finally {
       operationPending.current = false;
       setBusyAction(null);
@@ -847,7 +843,7 @@ export function CleanPanel({
     try {
       await cancelOperation(id);
     } catch (err) {
-      if (activeOperation.current === id) { setCancelling(false); toast.error(String(err)); }
+      if (activeOperation.current === id) { setCancelling(false); toastError(err, t, "operation.cancelFailed"); }
     }
   }
 

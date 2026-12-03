@@ -56,6 +56,7 @@ export const en = {
   "operation.cancelling": "Stopping after the current operation…",
   "operation.cancelledScan": "Analysis cancelled. Analyze again before cleaning.",
   "operation.cancelledClean": "Cleanup cancelled. The report shows the files already processed.",
+  "operation.cancelFailed": "The operation could not be cancelled.",
   "space.exploreNamed": "Measure {name}",
   "space.scope": "Showing the largest items in {path}",
   "analysis.stale": "The preview has changed. Analyze again before cleaning.",
@@ -83,6 +84,7 @@ export const en = {
   "common.view": "View",
   "common.refresh": "Refresh",
   "common.resetFilters": "Reset filters",
+  "errors.busy": "Another operation is running. Try again once it has finished.",
   "nav.tagline": "A little space. A fresh start.",
   "nav.local": "Your files stay on this PC",
   "nav.localDetail": "No telemetry · no account",
@@ -92,6 +94,8 @@ export const en = {
   "sandbox.leave": "Leave",
   "sandbox.created": "Sandbox profile created",
   "sandbox.removed": "Sandbox removed",
+  "sandbox.createFailed": "The sandbox could not be created.",
+  "sandbox.leaveFailed": "The sandbox could not be left.",
 
   // Cleanup screen
   "clean.title": "Cleanup",
@@ -263,6 +267,7 @@ export const en = {
   "exclusions.loadFailed": "The exclusions could not be read.",
   "exclusions.remove": "Stop excluding {pattern}",
   "exclusions.removed": "Exclusion removed",
+  "exclusions.removeFailed": "This exclusion could not be removed.",
   "exclusions.added": "{pattern} will no longer be cleaned",
   "exclusions.addFailed": "This path could not be excluded.",
   "exclusions.rootFolder":
@@ -319,6 +324,7 @@ export const en = {
   "space.colContents": "Contents",
   "space.colReveal": "Reveal",
   "space.reveal": "Reveal in Explorer",
+  "space.revealFailed": "This item could not be shown in Explorer.",
   "space.revealNamed": "Reveal {name} in Explorer",
   "space.unknownDate": "—",
   "space.readOnly": "Read-only",
@@ -449,6 +455,7 @@ export const en = {
   "sandboxSection.orphans.other": "{count} old sandbox folders ({bytes})",
   "sandboxSection.orphansRemoved.one": "{count} old sandbox folder removed",
   "sandboxSection.orphansRemoved.other": "{count} old sandbox folders removed",
+  "sandboxSection.orphansFailed": "The old sandbox folders could not be removed.",
 
   // Notices section
   "notices.mit": "WinCleaner is released under the MIT licence.",

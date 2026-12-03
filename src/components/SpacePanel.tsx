@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FolderOpen, HardDrive, Loader2, Search } from "lucide-react";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { toastError } from "@/lib/errors";
 import { Badge } from "@/components/ui/badge";
 import {
   Table,
@@ -135,7 +135,7 @@ function RevealButton({ kind, index, path, scanId, disabled }: { kind: RevealKin
       onClick={() => {
         // The row is stale the moment the file moves: the back end says so,
         // and the toast is where that answer belongs.
-        void spaceReveal(kind, index, scanId).catch((err) => toast.error(String(err)));
+        void spaceReveal(kind, index, scanId).catch((err) => toastError(err, t, "space.revealFailed"));
       }}
     >
       <FolderOpen className="size-4" aria-hidden="true" />

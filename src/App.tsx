@@ -16,6 +16,7 @@ import {
   sandboxStatus,
   type SandboxSummary,
 } from "@/lib/api";
+import { toastError } from "@/lib/errors";
 import { markSeen, readLastSeen, shouldAnnounce } from "@/lib/whats-new";
 import { markNotified, readAutoCheck, readLastNotified, shouldNotify } from "@/lib/updates";
 
@@ -119,7 +120,7 @@ function AppBody() {
       }
       toast.success(t("sandbox.created"));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "sandbox.createFailed");
     } finally {
       setSandboxBusy(false);
     }
@@ -142,7 +143,7 @@ function AppBody() {
       }
       toast.success(t("sandbox.removed"));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "sandbox.leaveFailed");
       try {
         const status = await sandboxStatus();
         if (version === sandboxVersion.current) setSandbox(status);

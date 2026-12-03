@@ -190,7 +190,11 @@ describe("leaving the sandbox when it fails", () => {
 
     await leaveOnce();
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("The sandbox could not be left.", {
+        description: "The sandbox is still active: …",
+      }),
+    );
     await waitFor(() => expect(sandboxStatus).toHaveBeenCalledTimes(2));
     expect(screen.getByTestId("sandbox-banner")).toBeInTheDocument();
   });

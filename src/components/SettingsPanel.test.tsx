@@ -6,7 +6,9 @@ import { AUTO_CHECK_KEY } from "@/lib/updates";
 import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
 import { SettingsPanel } from "./SettingsPanel";
 
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/api", async (importOriginal) => ({
+  // The constants (error codes) stay real; every call is a mock.
+  ...(await importOriginal<typeof import("@/lib/api")>()),
   appMode: vi.fn(),
   checkForUpdates: vi.fn(),
   listExclusions: vi.fn(),

@@ -49,6 +49,7 @@ export const fr: Dictionary = {
   "operation.cancelling": "Arrêt après l’opération en cours…",
   "operation.cancelledScan": "Analyse annulée. Relancez l’analyse avant de nettoyer.",
   "operation.cancelledClean": "Nettoyage annulé. Le rapport indique les fichiers déjà traités.",
+  "operation.cancelFailed": "L’opération n’a pas pu être annulée.",
   "space.exploreNamed": "Mesurer {name}",
   "space.scope": "Éléments les plus volumineux dans {path}",
   "analysis.stale": "L’aperçu a changé. Relancez l’analyse avant de nettoyer.",
@@ -76,6 +77,7 @@ export const fr: Dictionary = {
   "common.view": "Voir",
   "common.refresh": "Actualiser",
   "common.resetFilters": "Réinitialiser les filtres",
+  "errors.busy": "Une autre opération est en cours. Réessayez une fois qu’elle sera terminée.",
   "nav.tagline": "De l’espace pour repartir.",
   "nav.local": "Vos fichiers restent sur ce PC",
   "nav.localDetail": "Sans télémétrie · sans compte",
@@ -86,6 +88,8 @@ export const fr: Dictionary = {
   "sandbox.leave": "Quitter",
   "sandbox.created": "Profil bac à sable créé",
   "sandbox.removed": "Bac à sable supprimé",
+  "sandbox.createFailed": "Le bac à sable n’a pas pu être créé.",
+  "sandbox.leaveFailed": "Impossible de quitter le bac à sable.",
 
   // Écran Nettoyage
   "clean.title": "Nettoyage",
@@ -262,6 +266,7 @@ export const fr: Dictionary = {
   "exclusions.loadFailed": "Les exclusions n’ont pas pu être lues.",
   "exclusions.remove": "Ne plus exclure {pattern}",
   "exclusions.removed": "Exclusion supprimée",
+  "exclusions.removeFailed": "Cette exclusion n’a pas pu être supprimée.",
   "exclusions.added": "{pattern} ne sera plus nettoyé",
   "exclusions.addFailed": "Ce chemin n’a pas pu être exclu.",
   "exclusions.rootFolder":
@@ -318,6 +323,7 @@ export const fr: Dictionary = {
   "space.colContents": "Contenu",
   "space.colReveal": "Afficher",
   "space.reveal": "Afficher dans l’Explorateur",
+  "space.revealFailed": "Cet élément n’a pas pu être affiché dans l’Explorateur.",
   "space.revealNamed": "Afficher {name} dans l’Explorateur",
   "space.unknownDate": "—",
   "space.readOnly": "Lecture seule",
@@ -448,6 +454,7 @@ export const fr: Dictionary = {
   "sandboxSection.orphans.other": "{count} anciens dossiers de bac à sable ({bytes})",
   "sandboxSection.orphansRemoved.one": "{count} ancien dossier de bac à sable supprimé",
   "sandboxSection.orphansRemoved.other": "{count} anciens dossiers de bac à sable supprimés",
+  "sandboxSection.orphansFailed": "Les anciens dossiers de bac à sable n’ont pas pu être supprimés.",
 
   // Section Mentions
   "notices.mit": "WinCleaner est distribué sous licence MIT.",

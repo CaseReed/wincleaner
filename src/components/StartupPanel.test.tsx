@@ -103,6 +103,10 @@ describe("StartupPanel", () => {
         "OneDrive could not be changed"
       )
     );
+    // The back end's own words are the detail, not the message.
+    expect(toast.error).toHaveBeenLastCalledWith("OneDrive could not be changed", {
+      description: "access denied",
+    });
   });
 
   it("reflects the enabled state of each entry", async () => {

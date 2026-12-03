@@ -18,6 +18,7 @@ import {
   type UpdateCheck,
 } from "@/lib/api";
 import { useI18n, type LanguagePreference, type TranslationKey } from "@/i18n";
+import { toastError } from "@/lib/errors";
 import { ruleLabel } from "@/lib/rule-i18n";
 import {
   readAutoCheck,
@@ -331,7 +332,7 @@ function ExclusionsSection({ disabled, onChange, onBusyChange }: {
       setExclusions(await listExclusions());
       toast.success(t("exclusions.removed"));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "exclusions.removeFailed");
     } finally {
       pending.current = false;
       setBusy(null);
@@ -435,7 +436,7 @@ function SandboxOrphansLine() {
       setOrphans(await sandboxOrphans());
       toast.success(tn("sandboxSection.orphansRemoved", removed));
     } catch (err) {
-      toast.error(String(err));
+      toastError(err, t, "sandboxSection.orphansFailed");
     } finally {
       setBusy(false);
     }

@@ -14,6 +14,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useI18n, type TranslationKey } from "@/i18n";
+import { toastError } from "@/lib/errors";
 import {
   listStartup,
   setStartupEnabled,
@@ -144,7 +145,7 @@ export function StartupPanel({
         prev.map((e) => (e.id === entry.id ? { ...e, enabled: entry.enabled } : e))
       );
       setAnnouncement(t("startup.changeFailed", { name: entry.name }));
-      toast.error(String(err));
+      toastError(err, t, "startup.changeFailed", { name: entry.name });
     } finally {
       operationPending.current = false;
       setPending(null);

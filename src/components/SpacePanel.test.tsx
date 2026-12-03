@@ -126,8 +126,11 @@ describe("SpacePanel", () => {
     expect(api.spaceReveal).toHaveBeenCalledWith("folder", 0, 1);
   });
 
+  /// The back end words this refusal itself, in English: the toast says it in
+  /// the interface language and keeps those words as its detail.
   it("reports a reveal the back end refused", async () => {
-    api.spaceReveal.mockRejectedValue("\"C:\\Users\\T\\Downloads\\installer.iso\" no longer exists");
+    const refusal = "\"C:\\Users\\T\\Downloads\\installer.iso\" no longer exists";
+    api.spaceReveal.mockRejectedValue(refusal);
     render(<SpacePanel />);
     await measure();
 
@@ -135,7 +138,9 @@ describe("SpacePanel", () => {
       screen.getByRole("button", { name: "Reveal installer.iso in Explorer" }),
     );
     await waitFor(() => expect(toastError).toHaveBeenCalled());
-    expect(String(toastError.mock.calls[0][0])).toContain("no longer exists");
+    expect(toastError).toHaveBeenCalledWith("This item could not be shown in Explorer.", {
+      description: refusal,
+    });
   });
 
   it("names the roots it could not measure", async () => {
