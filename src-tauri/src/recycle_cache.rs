@@ -10,9 +10,12 @@
 //! `exclusions.rs`, it deliberately *fails open*: a store that is missing,
 //! unreadable, corrupt or written by another version is ignored and rewritten,
 //! because the worst a lost cache can do is make one Analyze slow. Nothing is
-//! ever deleted on the strength of a cached figure — `clean.rs` re-queries the
-//! bin through its own path and `SHEmptyRecycleBinW` empties whatever is
-//! actually there.
+//! ever deleted on the strength of a cached figure: `SHEmptyRecycleBinW`
+//! empties whatever is actually there. The clean reads its figure from
+//! before emptying through this cache too (`clean.rs::cached_recycle_query`,
+//! a fresh fingerprint per call), then measures the bin again: emptying
+//! restamps its folders, so that second measure reaches the shell, and the
+//! report gives the difference.
 //!
 //! The fingerprint is the `LastWriteTime` of `<drive>\$Recycle.Bin\<SID>` for
 //! every fixed drive, plus the drive list itself. Windows stamps that

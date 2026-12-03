@@ -516,22 +516,42 @@ pub fn clean_rule_with_trash_cancellable(
     }
 
     if rule.kind == RuleKind::RecycleBin {
-        return Ok(match recycle_empty() {
-            Ok(()) => CleanReport {
-                cancelled: cancellation.is_cancelled(),
-                freed_bytes: scan.total_bytes,
-                recycled_bytes: 0,
-                deleted: scan.file_count,
-                skipped: Vec::new(),
-            },
-            Err(reason) => CleanReport {
-                freed_bytes: 0,
-                recycled_bytes: 0,
-                deleted: 0,
+        if let Err(reason) = recycle_empty() {
+            return Ok(CleanReport {
                 skipped: vec![SkippedItem::new(rule.label.clone(), reason)],
                 cancelled: cancellation.is_cancelled(),
-            },
-        });
+                ..CleanReport::default()
+            });
+        }
+        // Emptying can succeed and leave items behind (one in use, one it may
+        // not delete): what went is the difference between the bin measured
+        // before (the re-scan above) and measured again now. The measure is
+        // taken even after a cancellation, since the emptying is done.
+        let mut report = CleanReport {
+            cancelled: cancellation.is_cancelled(),
+            ..CleanReport::default()
+        };
+        match recycle_query() {
+            Ok((items, bytes)) => {
+                report.deleted = scan.file_count.saturating_sub(items);
+                report.freed_bytes = scan.total_bytes.saturating_sub(bytes);
+                if items > 0 {
+                    report.skipped.push(SkippedItem::new(
+                        rule.label.clone(),
+                        format!(
+                            "{items} item(s), {bytes} bytes, still in the Recycle Bin after emptying it"
+                        ),
+                    ));
+                }
+            }
+            // Emptied by the shell's own account, and not measurable again:
+            // what it was asked to empty is all there is to report.
+            Err(_) => {
+                report.deleted = scan.file_count;
+                report.freed_bytes = scan.total_bytes;
+            }
+        }
+        return Ok(report);
     }
 
     let target = effective_mode(mode, rule.risk);
@@ -621,6 +641,14 @@ pub fn clean_rule_with_trash_cancellable(
     Ok(report)
 }
 
+/// The real Recycle Bin query, through the Analyze's cache
+/// (`recycle_cache.rs`). Each call takes a fresh fingerprint: the measure
+/// before emptying is usually the one the last Analyze stored, while the one
+/// after it, the bin's folders restamped by the emptying, reaches the shell.
+fn cached_recycle_query() -> Result<(u64, u64), String> {
+    crate::recycle_cache::CachedRecycle::new().query(&query_recycle_bin)
+}
+
 pub fn clean_rule_cancellable(
     rule: &Rule,
     mode: CleanMode,
@@ -631,7 +659,7 @@ pub fn clean_rule_cancellable(
         rule,
         mode,
         &system_env,
-        &query_recycle_bin,
+        &cached_recycle_query,
         &empty_recycle_bin,
         &trash_delete,
         tick,
@@ -644,7 +672,7 @@ pub fn clean_rule(rule: &Rule, mode: CleanMode, tick: CleanTick) -> Result<Clean
         rule,
         mode,
         &system_env,
-        &query_recycle_bin,
+        &cached_recycle_query,
         &empty_recycle_bin,
         tick,
     )
@@ -728,6 +756,37 @@ mod tests {
             description_fr: None,
             category_fr: None,
             unavailable_reason: None,
+        }
+    }
+
+    /// A Recycle Bin measured at `before` until it is emptied, and at `after`
+    /// once it has been.
+    struct FakeBin {
+        emptied: std::cell::Cell<bool>,
+        before: (u64, u64),
+        after: (u64, u64),
+    }
+
+    impl FakeBin {
+        fn new(before: (u64, u64), after: (u64, u64)) -> Self {
+            Self {
+                emptied: std::cell::Cell::new(false),
+                before,
+                after,
+            }
+        }
+
+        fn query(&self) -> Result<(u64, u64), String> {
+            Ok(if self.emptied.get() {
+                self.after
+            } else {
+                self.before
+            })
+        }
+
+        fn empty(&self) -> Result<(), String> {
+            self.emptied.set(true);
+            Ok(())
         }
     }
 
@@ -862,14 +921,15 @@ mod tests {
     #[test]
     fn cancellation_during_recycle_empty_keeps_its_completed_result() {
         let cancellation = Cancellation::default();
+        let bin = FakeBin::new((10, 1024), (0, 0));
         let report = clean_rule_with_trash_cancellable(
             &recycle_bin_rule(),
             CleanMode::Permanent,
             &|_| None,
-            &|| Ok((10, 1024)),
+            &|| bin.query(),
             &|| {
                 cancellation.cancel();
-                Ok(())
+                bin.empty()
             },
             &|_| panic!("recycle rule never calls trash"),
             &mut |_, _| {},
@@ -1873,19 +1933,74 @@ mod tests {
     fn the_recycle_bin_rule_calls_the_recycle_bin_api() {
         let dir = TempDir::new().unwrap();
         let lookup = lookup_for(dir.path());
-        let query = || Ok((4u64, 4096u64));
-        let empty = || Ok(());
+        let bin = FakeBin::new((4, 4096), (0, 0));
         let report = clean_rule_with_api(
             &recycle_bin_rule(),
             CleanMode::Auto,
             &lookup,
-            &query,
-            &empty,
+            &|| bin.query(),
+            &|| bin.empty(),
             &mut |_, _| {},
         )
         .unwrap();
         assert_eq!(report.deleted, 4);
         assert_eq!(report.freed_bytes, 4096);
+        assert!(report.skipped.is_empty());
+    }
+
+    /// The report used to repeat the measure taken before emptying, even when
+    /// the shell left items behind. What went is now measured.
+    #[test]
+    fn items_left_in_the_bin_are_not_counted_as_freed() {
+        let dir = TempDir::new().unwrap();
+        let lookup = lookup_for(dir.path());
+        let bin = FakeBin::new((10, 1000), (3, 300));
+        let report = clean_rule_with_api(
+            &recycle_bin_rule(),
+            CleanMode::Auto,
+            &lookup,
+            &|| bin.query(),
+            &|| bin.empty(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.deleted, 7);
+        assert_eq!(report.freed_bytes, 700);
+        assert_eq!(report.recycled_bytes, 0);
+        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
+        assert_eq!(report.skipped[0].path, "Recycle Bin");
+        assert!(
+            report.skipped[0].reason.contains("3 item(s)"),
+            "{:?}",
+            report.skipped
+        );
+    }
+
+    #[test]
+    fn a_bin_that_cannot_be_measured_again_reports_what_it_emptied() {
+        let dir = TempDir::new().unwrap();
+        let lookup = lookup_for(dir.path());
+        let emptied = std::cell::Cell::new(false);
+        let report = clean_rule_with_api(
+            &recycle_bin_rule(),
+            CleanMode::Auto,
+            &lookup,
+            &|| {
+                if emptied.get() {
+                    Err("SHQueryRecycleBinW failed".to_string())
+                } else {
+                    Ok((5, 500))
+                }
+            },
+            &|| {
+                emptied.set(true);
+                Ok(())
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.deleted, 5);
+        assert_eq!(report.freed_bytes, 500);
         assert!(report.skipped.is_empty());
     }
 

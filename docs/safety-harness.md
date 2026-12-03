@@ -51,8 +51,8 @@ fixture to add.
 | Injected | Instead of |
 | --- | --- |
 | `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%` | `rules::system_env` |
-| `RecycleQuery` returning a fixed `(3, 4096)` | `SHQueryRecycleBinW` |
-| `RecycleEmpty` returning `Ok(())` | `SHEmptyRecycleBinW` |
+| `RecycleQuery` returning `(3, 4096)`, then `(0, 0)` once emptied | `SHQueryRecycleBinW` |
+| `RecycleEmpty` emptying that fake bin (one flag per fixture) | `SHEmptyRecycleBinW` |
 | `TrashDelete` recording the batch | `trash::delete_all` |
 | Winapp2 registry probe always answering `false` | `winapp2::registry_key_exists` |
 

@@ -85,8 +85,11 @@ repository root.
   of the exclusions store above, and that asymmetry is deliberate: a missing,
   unreadable or corrupt entry is ignored and rewritten, because a lost cache
   costs one slow Analyze while a lost exclusion costs a file. Nothing is ever
-  deleted on the strength of a cached figure — `clean.rs` re-queries the bin
-  on its own path. The key is the `LastWriteTime` of
+  deleted on the strength of a cached figure: `SHEmptyRecycleBinW` empties
+  whatever is there. The clean reads the bin before emptying through the
+  cache (`clean.rs::cached_recycle_query`, a fresh fingerprint per call),
+  measures it again afterwards, and reports the difference as freed; items
+  still there are reported as skipped. The key is the `LastWriteTime` of
   `<drive>\$Recycle.Bin\<current user SID>` per fixed drive plus the drive
   list; the query stays injected (`scan::RecycleQuery`) so tests use a
   `TempDir` store and a fake fingerprint, never the real bin.

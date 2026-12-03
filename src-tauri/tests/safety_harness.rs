@@ -12,6 +12,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use tempfile::TempDir;
@@ -27,9 +28,13 @@ use wincleaner_lib::scan::{scan_rule_with_api, ScanResult};
 /// dev-dependency, so the harness is what pairs it with a temporary directory.
 /// Dropping this removes the whole tree, junctions included, even when an
 /// assertion has just failed.
+///
+/// It also carries the fake Recycle Bin's one bit of state: the clean measures
+/// the bin again after emptying it and reports the difference.
 struct Fx {
     fixture: Fixture,
     _dir: TempDir,
+    bin_emptied: AtomicBool,
 }
 
 impl Deref for Fx {
@@ -48,22 +53,35 @@ impl DerefMut for Fx {
 fn fixture() -> Fx {
     let dir = TempDir::new().unwrap();
     let fixture = Fixture::build_in(dir.path()).expect("the fake profile must build");
-    Fx { fixture, _dir: dir }
+    Fx {
+        fixture,
+        _dir: dir,
+        bin_emptied: AtomicBool::new(false),
+    }
 }
 
-/// What the injected recycle-bin query reports. Non-zero so that a rule that
-/// silently stopped calling the API would show up in the totals.
+/// What the injected recycle-bin query reports until the bin is emptied.
+/// Non-zero so that a rule that silently stopped calling the API would show
+/// up in the totals.
 const RECYCLE_ITEMS: u64 = 3;
 const RECYCLE_BYTES: u64 = 4096;
 
-fn recycle_query() -> Result<(u64, u64), String> {
-    Ok((RECYCLE_ITEMS, RECYCLE_BYTES))
-}
+impl Fx {
+    fn recycle_query(&self) -> Result<(u64, u64), String> {
+        Ok(if self.bin_emptied.load(Ordering::SeqCst) {
+            (0, 0)
+        } else {
+            (RECYCLE_ITEMS, RECYCLE_BYTES)
+        })
+    }
 
-/// The real `SHEmptyRecycleBinW` is never reachable from a test: this no-op
-/// stands in for it, and the harness asserts it was reached.
-fn recycle_empty() -> Result<(), String> {
-    Ok(())
+    /// The real `SHEmptyRecycleBinW` is never reachable from a test: this
+    /// stands in for it, empties the fake bin, and the harness asserts it was
+    /// reached.
+    fn recycle_empty(&self) -> Result<(), String> {
+        self.bin_emptied.store(true, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 fn native_rules(fx: &Fixture) -> Vec<Rule> {
@@ -84,12 +102,12 @@ fn full_catalogue(fx: &Fixture) -> (Vec<Rule>, Vec<Rule>) {
     (native, winapp2)
 }
 
-fn scan_all(fx: &Fixture, rules: &[Rule]) -> Vec<ScanResult> {
+fn scan_all(fx: &Fx, rules: &[Rule]) -> Vec<ScanResult> {
     let lookup = |n: &str| fx.lookup(n);
     let mut steps: Vec<ScanProgress> = Vec::new();
     let out = scan_rules_with(
         rules,
-        |r| scan_rule_with_api(r, &lookup, &recycle_query).map_err(|e| e.to_string()),
+        |r| scan_rule_with_api(r, &lookup, &|| fx.recycle_query()).map_err(|e| e.to_string()),
         &mut |p| steps.push(p),
     )
     .expect("the scan must not fail on the fake profile");
@@ -125,7 +143,7 @@ fn forbidden_trash(paths: &[PathBuf]) -> Result<(), String> {
 /// only the environment, the two recycle-bin calls and the move-to-bin call
 /// injected.
 fn clean_all_with_trash(
-    fx: &Fixture,
+    fx: &Fx,
     rules: &[Rule],
     mode: CleanMode,
     trash: &dyn Fn(&[PathBuf]) -> Result<(), String>,
@@ -137,7 +155,7 @@ fn clean_all_with_trash(
 /// `clean-progress` events. Only the TOCTOU test needs it: it is the one hook
 /// that reaches *inside* the deletion loop, after the internal re-scan.
 fn clean_all_ticking(
-    fx: &Fixture,
+    fx: &Fx,
     rules: &[Rule],
     mode: CleanMode,
     trash: &dyn Fn(&[PathBuf]) -> Result<(), String>,
@@ -153,8 +171,8 @@ fn clean_all_ticking(
                 rule,
                 mode,
                 &lookup,
-                &recycle_query,
-                &recycle_empty,
+                &|| fx.recycle_query(),
+                &|| fx.recycle_empty(),
                 trash,
                 &mut |d, b| {
                     (tick.borrow_mut())(d, b);
@@ -168,14 +186,14 @@ fn clean_all_ticking(
 }
 
 /// `Permanent` mode, with the move-to-bin call wired to the panic stub.
-fn clean_all_permanent(fx: &Fixture, rules: &[Rule]) -> CleanReport {
+fn clean_all_permanent(fx: &Fx, rules: &[Rule]) -> CleanReport {
     clean_all_with_trash(fx, rules, CleanMode::Permanent, &forbidden_trash)
 }
 
 /// `Trash` mode with a recording, non-deleting stand-in. The recorder is handed
 /// whole batches now (`clean::TRASH_BATCH`), and flattens them back: what this
 /// asserts is which paths reached the shell, not how they were grouped.
-fn clean_all_trash_recording(fx: &Fixture, rules: &[Rule]) -> (CleanReport, Vec<PathBuf>) {
+fn clean_all_trash_recording(fx: &Fx, rules: &[Rule]) -> (CleanReport, Vec<PathBuf>) {
     let trashed: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
     let trash = |paths: &[PathBuf]| {
         trashed.borrow_mut().extend(paths.iter().cloned());
