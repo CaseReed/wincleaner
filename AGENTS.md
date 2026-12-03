@@ -1,9 +1,6 @@
 # WinCleaner
 
 Windows cleaner: Tauri 2 + Rust in `src-tauri/`, React + TypeScript in `src/`.
-Use the conversation's selected model and work directly. Delegation and Mission
-Control require an explicit user request; this project currently disables
-multi-agent tools in `.codex/config.toml`.
 
 ## Context by task
 
