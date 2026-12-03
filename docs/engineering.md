@@ -70,8 +70,14 @@ repository root.
   named above (or `<sandbox root>\exclusions.toml` while a sandbox is active,
   so a sandbox never reads the user's real list) that is absent is an empty
   list, but one that exists and cannot be read or parsed makes scan and clean
-  **error**, never proceed as if nothing were excluded. Written atomically:
-  temporary file, then rename over the target. `commands::update_exclusions_in`
+  **error**, never proceed as if nothing were excluded. So does one that
+  exists but says nothing: `save` writes `version = 1` at the top of every
+  store, and `load` accepts a file holding that header, or — a store from
+  before the header — the `exclusion` key every earlier `save` wrote
+  (`exclusion = []` for an empty list). Zero bytes, blanks or comments only
+  are what an interrupted write leaves and are refused, as is an unknown
+  `version`. Written atomically: temporary file flushed with `sync_all`, then
+  rename over the target. `commands::update_exclusions_in`
   holds the active-profile mutex through the whole load-modify-save transaction,
   so concurrent edits cannot overwrite each other or change stores mid-write.
 - The Recycle Bin measurement cache (`src-tauri/src/recycle_cache.rs`,
@@ -79,8 +85,11 @@ repository root.
   of the exclusions store above, and that asymmetry is deliberate: a missing,
   unreadable or corrupt entry is ignored and rewritten, because a lost cache
   costs one slow Analyze while a lost exclusion costs a file. Nothing is ever
-  deleted on the strength of a cached figure — `clean.rs` re-queries the bin
-  on its own path. The key is the `LastWriteTime` of
+  deleted on the strength of a cached figure: `SHEmptyRecycleBinW` empties
+  whatever is there. The clean reads the bin before emptying through the
+  cache (`clean.rs::cached_recycle_query`, a fresh fingerprint per call),
+  measures it again afterwards, and reports the difference as freed; items
+  still there are reported as skipped. The key is the `LastWriteTime` of
   `<drive>\$Recycle.Bin\<current user SID>` per fixed drive plus the drive
   list; the query stays injected (`scan::RecycleQuery`) so tests use a
   `TempDir` store and a fake fingerprint, never the real bin.
@@ -121,9 +130,19 @@ repository root.
   rule keeps files modified less than 24 hours ago; unknown and future
   modification times are kept too. The scan filters them, and the deletion
   guard checks the current timestamp again before removal or trash staging.
-  A failed trash batch re-checks surviving paths before retrying them. The
-  empty-directory sweep also respects retention, so a recent empty temp
-  directory is kept. Fixture temp junk is aged only inside disposable profiles.
+  A failed trash batch re-checks surviving paths before retrying them. Fixture
+  temp junk is aged only inside disposable profiles.
+- The empty-directory sweep (`clean.rs::remove_emptied_directories`) walks no
+  tree: it tries only the parents of files deleted by this run, below the walk
+  root that reached them, deepest first. A candidate must match the rule's
+  include globs and no exclusion, tested against the folder itself as well
+  (`dir/`, so a Folder exclusion `dir\**` keeps `dir`), be a real directory
+  with no reparse point on it or above it, and pass the rule's age guard;
+  `remove_dir` then fails on anything non-empty. An empty folder this run did
+  not empty is never touched. Deleting a file restamps its folder, so the age
+  guard reads each candidate's timestamp before the run deletes anything
+  (`clean.rs::folders_old_enough`): under `windows.temp` a folder nothing had
+  touched for 24 hours goes once this run empties it, and a fresher one stays.
 - A native rule may set `label_fr`, `description_fr` and `category_fr`
   (`Option<String>`, serde default): the French name, warning and category
   shown when the interface is French. `src/lib/rule-i18n.ts` is the one place
@@ -147,15 +166,33 @@ repository root.
   the profile boundary: a junction inside the profile is refused even when
   its target stays inside the profile or equals the profile root. Glob
   matching, including exclusions and wildcard-root expansion, is
-  case-insensitive to preserve exclusions after case-only renames.
+  case-insensitive to preserve exclusions after case-only renames; walk roots
+  are nested, and found files keyed, on case-folded paths, so one folder
+  spelled two ways is walked and listed once. A name Win32 would reopen as
+  another entry (a trailing dot or space, stripped on open, or an unpaired
+  surrogate) is skipped and counted by the scan (`scan::reopens_as_itself`)
+  and refused by `deletable_path`: `keep.\a.txt` would otherwise pass an
+  exclusion written for `keep` and delete `keep\a.txt`.
 - The guards above do not see hard links: a hard link is one more name on the
   same data, indistinguishable from a regular file (`symlink_metadata` and
   `canonicalize` both resolve it under the profile). A hard link placed under
   the profile pointing at data located elsewhere will therefore be deleted —
   an accepted limitation, for lack of a counter-measure with no cost.
-- A machine-specific load error (`MissingVar`, `OutsideProfile`) **disables the
-  rule** (`Rule::unavailable_reason`) without preventing startup; only
-  structural `rules.toml` errors stay fatal.
+- A machine-specific load error (`MissingVar`, `OutsideProfile`, `UnsafeVar`)
+  **disables the rule** (`Rule::unavailable_reason`) without preventing
+  startup; only structural `rules.toml` errors stay fatal. A `..` written in a
+  rule is structural; one that only appears in a variable's value is the
+  machine (`UnsafeVar`).
+- Inside the profile is not enough for the variable an include path starts
+  with (`rules.rs::check_anchor`, `%USERPROFILE%` excepted): `UnsafeVar`
+  disables every rule anchored to a value that is the profile itself, a
+  user-data folder (`USER_DATA_SEGMENTS`) or anything under one, the folder of
+  another allowed variable or a parent of one (`%LOCALAPPDATA%` holding
+  `%TEMP%` is the default layout and allowed), or a value carrying an empty,
+  `.`, `..`, or dot- or space-terminated segment below the profile, which the
+  textual comparisons cannot judge. A `%TEMP%` set to `%LOCALAPPDATA%` would
+  otherwise let `windows.temp` sweep it. Excludes are not checked: they never
+  widen a deletion.
 - `default_checked = false` in `rules.toml` for anything irreversible or
   hand-curated (recycle bin, recent items, crash dumps). The Clean button
   always goes through a confirmation that names the irreversible parts.

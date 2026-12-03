@@ -74,7 +74,9 @@ pub fn parse_ini(src: &str) -> Vec<Winapp2Entry> {
     out
 }
 
-use crate::rules::{check_rule_with, EnvLookup, Risk, Rule, RuleError, RuleKind};
+use crate::rules::{
+    check_rule_with, EnvLookup, Risk, Rule, RuleError, RuleKind, USER_DATA_SEGMENTS,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -92,27 +94,6 @@ const VARIABLES: [(&str, &str); 4] = [
     ("%APPDATA%", "%APPDATA%"),
     ("%USERPROFILE%", "%USERPROFILE%"),
     ("%TEMP%", "%TEMP%"),
-];
-
-/// Directories directly under `%USERPROFILE%` that hold user data, never
-/// caches. `VARIABLES` already refuses `%Documents%` and friends, but the very
-/// same folders are also reachable spelled out
-/// (`%UserProfile%\Documents\Foo\Screenshots`), and that form passes the
-/// variable allow-list: the first segment after the profile is therefore
-/// denied by name. `OneDrive` covers the redirected shape of all of them.
-const USER_DATA_SEGMENTS: [&str; 12] = [
-    "Documents",
-    "Desktop",
-    "Pictures",
-    "Videos",
-    "Music",
-    "Downloads",
-    "OneDrive",
-    "Favorites",
-    "Links",
-    "Contacts",
-    "Saved Games",
-    "Searches",
 ];
 
 /// One line of the app-content deny-list: what it matches on a `FileKey`.
@@ -178,7 +159,10 @@ fn denied_spec(spec: &str) -> bool {
 /// deliberately will not".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathDrop {
-    /// The first segment under `%USERPROFILE%` is a user-data folder.
+    /// The key reaches user data: the first segment under `%USERPROFILE%` is
+    /// a user-data folder or a wildcard, a wildcard-only spec takes every
+    /// file at the top of the profile, or `RECURSE` sweeps a whole variable
+    /// root (`NO_RECURSE_FROM`).
     UserData,
     /// The key deletes application content, not cache (`APP_CONTENT_DENY`).
     AppContent,
@@ -194,18 +178,23 @@ enum PathDrop {
 /// alias-proof by construction rather than by a list of special cases.
 ///
 /// Applied in order, so `%USERPROFILE%\AppData\Local\Temp\X` reaches `%TEMP%\X`
-/// in two steps.
+/// in two steps. The alias directory itself is rewritten too, not only what
+/// lies under it: `%LocalAppData%\Temp|*.tmp` is `%TEMP%\*.tmp`, and has to
+/// meet `windows.temp` in the overlap check as such.
 fn normalize_alias(path: String) -> String {
     const ALIASES: [(&str, &str); 3] = [
-        (r"%USERPROFILE%\AppData\Local\", r"%LOCALAPPDATA%\"),
-        (r"%USERPROFILE%\AppData\Roaming\", r"%APPDATA%\"),
-        (r"%LOCALAPPDATA%\Temp\", r"%TEMP%\"),
+        (r"%USERPROFILE%\AppData\Local", r"%LOCALAPPDATA%"),
+        (r"%USERPROFILE%\AppData\Roaming", r"%APPDATA%"),
+        (r"%LOCALAPPDATA%\Temp", r"%TEMP%"),
     ];
     let mut path = path;
     for (from, to) in ALIASES {
         let matched = path
             .get(..from.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(from));
+            .is_some_and(|head| head.eq_ignore_ascii_case(from))
+            // The directory itself or a child of it, never a sibling whose
+            // name merely starts the same (`Temporary`, `LocalLow`).
+            && matches!(path.as_bytes().get(from.len()), None | Some(b'\\'));
         if matched {
             path = format!("{to}{}", &path[from.len()..]);
         }
@@ -213,10 +202,24 @@ fn normalize_alias(path: String) -> String {
     path
 }
 
+/// A path segment that does not name exactly one directory under its own
+/// spelling: see `map_path_with_reason`.
+fn unsafe_segment(seg: &str) -> bool {
+    seg.is_empty()
+        || seg == "."
+        || seg == ".."
+        || seg.ends_with(['.', ' '])
+        || seg
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] == b'~' && pair[1].is_ascii_digit())
+}
+
 /// Rewrites a Winapp2 path onto a rules.toml path.
 ///
 /// `None` when the leading variable is not one of the four allowed ones, when
-/// the path carries a `..` segment, when it carries a glob metacharacter we
+/// a segment is `..`, `.`, empty, ends in a dot or a space, or is an 8.3
+/// short name, when the path carries a `/`, when it carries a glob metacharacter we
 /// cannot keep literal, or when it reaches a user-data folder under the
 /// profile. `*` is kept — Winapp2 uses it for profile directories, and
 /// `rules.toml` uses it the same way — but `[`, `]`, `{`, `}` and `?` in a
@@ -251,7 +254,17 @@ fn map_path_with_reason(raw: &str) -> Result<String, PathDrop> {
     if rest.contains('%') {
         return Err(PathDrop::Other);
     }
-    if rest.split('\\').any(|seg| seg == "..") {
+    // Every segment must name one directory under one spelling, or the
+    // deny-lists below compare a name the file system does not use:
+    // - `..`, `.` and an empty segment (`\\`) name no directory of their own;
+    // - Win32 strips a trailing `.` or space when it opens a path, so
+    //   `%UserProfile%\Documents.` walks Documents;
+    // - `~` and a digit is an 8.3 short name (`DOCUME~1`), the alias of a
+    //   long one;
+    // - `/` is a second separator `scan::to_slash` would honour, so
+    //   `%UserProfile%\Documents/x` would pass the first-segment check below
+    //   as one segment named `Documents/x`.
+    if rest.contains('/') || rest.split('\\').skip(1).any(unsafe_segment) {
         return Err(PathDrop::Other);
     }
     // Aliases first: `%USERPROFILE%\AppData\Local\X` is not a user-data path,
@@ -293,11 +306,32 @@ fn split_specs(field: &str) -> impl Iterator<Item = &str> {
 /// Specs of a `FileKey`: a `;`-separated list becomes one glob each, and a
 /// spec we cannot represent is dropped — that only narrows what the rule
 /// deletes.
+///
+/// A spec is a file name, so one carrying a separator or `**` is dropped
+/// too: appended to the base, it would reach directories `map_path` never
+/// judged (`%UserProfile%|Documents\*.*`, `%UserProfile%|**\*.docx`).
 fn specs(field: &str) -> Vec<String> {
     split_specs(field)
-        .filter(|s| representable(s))
+        .filter(|s| representable(s) && !s.contains(['\\', '/']) && !s.contains("**"))
         .map(spec_glob)
         .collect()
+}
+
+/// Directories a `RECURSE` key may not start from: each holds every
+/// application's data at once, or the user's own folders. A key naming one
+/// of them recursively is not a cache, whatever spec it carries
+/// (`%AppData%|*.*|RECURSE`). `%TEMP%` is not listed: `windows.temp` owns it,
+/// and the overlap check drops such a key.
+const NO_RECURSE_FROM: [&str; 4] = [
+    "%USERPROFILE%",
+    r"%USERPROFILE%\AppData",
+    "%LOCALAPPDATA%",
+    "%APPDATA%",
+];
+
+/// A spec made of wildcards and dots only: every file, whatever its name.
+fn wildcard_only(spec: &str) -> bool {
+    spec.chars().all(|c| matches!(c, '*' | '?' | '.'))
 }
 
 /// Specs of an `ExcludeKey`: `None` as soon as ONE spec is unrepresentable.
@@ -329,13 +363,28 @@ fn file_key_globs(value: &str) -> Result<Vec<String>, PathDrop> {
     let recurse = parts.any(|flag| flag.trim().eq_ignore_ascii_case("RECURSE"));
     // The profile root itself is fine for its own top-level files
     // (`%UserProfile%|_viminfo`), but a recursive walk from it descends into
-    // every user-data folder the segment deny-list protects.
-    if recurse && base.eq_ignore_ascii_case("%USERPROFILE%") {
+    // every user-data folder the segment deny-list protects; the same goes
+    // for the roots every application keeps its data under.
+    if recurse
+        && NO_RECURSE_FROM
+            .iter()
+            .any(|root| root.eq_ignore_ascii_case(&base))
+    {
         return Err(PathDrop::UserData);
     }
-    let specs = specs(spec_field);
+    let mut specs = specs(spec_field);
     if specs.is_empty() {
         return Err(PathDrop::Other);
+    }
+    // At the top of the profile a named file (`_viminfo`, `*.log`) is a
+    // leftover; "every file" (`*.*`, `*`, `.*`) is NTUSER.DAT, dotfiles
+    // holding credentials (`.gitconfig`, `.npmrc`) and whatever the user
+    // saved there.
+    if base.eq_ignore_ascii_case("%USERPROFILE%") {
+        specs.retain(|spec| !wildcard_only(spec));
+        if specs.is_empty() {
+            return Err(PathDrop::UserData);
+        }
     }
     let specs: Vec<String> = specs.into_iter().filter(|s| !denied_spec(s)).collect();
     if specs.is_empty() {
@@ -1118,6 +1167,117 @@ FileKey1=%AppData%\\Cafe|*.*\r
         assert_eq!(report.dropped_user_data, 1);
     }
 
+    /// Every spelling the file system resolves to another directory than the
+    /// one written: the deny-lists would judge `Documents.` and `DOCUME~1`
+    /// by a name the walk never uses, and Win32 opens Documents for both.
+    #[test]
+    fn a_segment_that_does_not_name_one_directory_drops_the_key() {
+        for raw in [
+            r"%UserProfile%\Documents.\Foo",
+            r"%UserProfile%\Documents \Foo",
+            r"%UserProfile%\Documents..\Foo",
+            r"%LocalAppData%\Foo.",
+            r"%LocalAppData%\Foo .\Cache",
+            r"%LocalAppData%\A\\B",
+            r"%LocalAppData%\.\A",
+            r"%UserProfile%\DOCUME~1\Foo",
+            r"%LocalAppData%\PROGRA~2\Cache",
+            r"%UserProfile%\Documents/Foo",
+            r"%LocalAppData%\A/..\..\x",
+        ] {
+            assert_eq!(map_path(raw), None, "{raw}");
+        }
+        // A leading dot and a `~` not followed by a digit are ordinary names.
+        assert_eq!(
+            map_path(r"%UserProfile%\.cache\Foo").as_deref(),
+            Some(r"%USERPROFILE%\.cache\Foo")
+        );
+        assert_eq!(
+            map_path(r"%LocalAppData%\~Temp\A~b").as_deref(),
+            Some(r"%LOCALAPPDATA%\~Temp\A~b")
+        );
+        // The trailing separator upstream often writes is not an empty segment.
+        assert_eq!(
+            map_path(r"%LocalAppData%\Foo\").as_deref(),
+            Some(r"%LOCALAPPDATA%\Foo")
+        );
+
+        let src = "[Dots]\nFileKey1=%UserProfile%\\Documents.|*.*|RECURSE\n\
+                   FileKey2=%UserProfile%\\DOCUME~1|*.docx\n";
+        let (converted, report) = convert_with(src, &[], &fake_env);
+        assert!(converted.is_empty(), "{converted:?}");
+        assert_eq!(report.dropped(), 1);
+    }
+
+    /// A spec is a file name. One carrying a separator or `**` reaches
+    /// directories the path checks never saw.
+    #[test]
+    fn a_spec_that_is_not_a_file_name_is_dropped() {
+        let src =
+            "[Specs]\nFileKey1=%UserProfile%|Documents\\*.*;Desktop/*;**\\*.docx;..\\x;_viminfo\n";
+        let (converted, report) = convert_with(src, &[], &fake_env);
+        assert_eq!(report.retained, 1);
+        assert_eq!(converted[0].rule.paths, vec![r"%USERPROFILE%\_viminfo"]);
+
+        let src = "[Specs]\nFileKey1=%LocalAppData%\\A|sub\\*.log;**\n";
+        let (converted, report) = convert_with(src, &[], &fake_env);
+        assert!(converted.is_empty(), "{converted:?}");
+        assert_eq!(report.dropped_no_file_key, 1);
+    }
+
+    /// The top of the profile holds NTUSER.DAT and credential dotfiles: a
+    /// named leftover there is fine, "every file" is not.
+    #[test]
+    fn a_wildcard_only_spec_at_the_profile_root_is_refused() {
+        for key in [
+            "%UserProfile%|*.*",
+            "%UserProfile%|*",
+            "%UserProfile%|.*",
+            "%UserProfile%|?*.*",
+            "%UserProfile%",
+        ] {
+            let src = format!("[Root]\nFileKey1={key}\n");
+            let (converted, report) = convert_with(&src, &[], &fake_env);
+            assert!(converted.is_empty(), "{key}: {converted:?}");
+            assert_eq!(report.dropped_user_data, 1, "{key}");
+        }
+        // Named specs next to a wildcard one survive it.
+        let src = "[Root]\nFileKey1=%UserProfile%|*.*;_viminfo;*.log\n";
+        let (converted, _) = convert_with(src, &[], &fake_env);
+        assert_eq!(
+            converted[0].rule.paths,
+            vec![r"%USERPROFILE%\_viminfo", r"%USERPROFILE%\*.log"]
+        );
+        // Below the root, "every file" of an application folder is a cache.
+        let src = "[Dot]\nFileKey1=%UserProfile%\\.foo\\cache|*.*\n";
+        let (converted, _) = convert_with(src, &[], &fake_env);
+        assert_eq!(converted[0].rule.paths, vec![r"%USERPROFILE%\.foo\cache\*"]);
+    }
+
+    /// `RECURSE` from a variable root sweeps every application's data at once.
+    #[test]
+    fn recursion_from_a_variable_root_is_refused() {
+        for key in [
+            "%AppData%|*.*|RECURSE",
+            "%LocalAppData%|*.log|RECURSE",
+            "%UserProfile%\\AppData|*.tmp|RECURSE",
+            "%UserProfile%\\AppData\\Roaming|*|RECURSE",
+            "%UserProfile%\\AppData\\Local\\|*.*|RECURSE|REMOVESELF",
+        ] {
+            let src = format!("[Root]\nFileKey1={key}\n");
+            let (converted, report) = convert_with(&src, &[], &fake_env);
+            assert!(converted.is_empty(), "{key}: {converted:?}");
+            assert_eq!(report.dropped_user_data, 1, "{key}");
+        }
+        // The same roots without RECURSE name their own top-level files.
+        let src = "[Logs]\nFileKey1=%LocalAppData%|updater.log\nFileKey2=%AppData%|Rim*.log\n";
+        let (converted, _) = convert_with(src, &[], &fake_env);
+        assert_eq!(
+            converted[0].rule.paths,
+            vec![r"%LOCALAPPDATA%\updater.log", r"%APPDATA%\Rim*.log"]
+        );
+    }
+
     /// The whole key goes, and the entry with it when nothing else survives.
     #[test]
     fn a_user_data_file_key_is_dropped_and_counted_apart() {
@@ -1218,12 +1378,34 @@ FileKey1=%AppData%\\Cafe|*.*\r
             map_path(r"%UserProfile%\AppData\Local\Temp\Foo").as_deref(),
             Some(r"%TEMP%\Foo")
         );
-        // The bare directory, with nothing under it, is left alone: there is
-        // no tail to rewrite.
+        // The alias directory itself is the variable too...
         assert_eq!(
             map_path(r"%UserProfile%\AppData\Local").as_deref(),
-            Some(r"%USERPROFILE%\AppData\Local")
+            Some(r"%LOCALAPPDATA%")
         );
+        assert_eq!(map_path(r"%LocalAppData%\Temp").as_deref(), Some(r"%TEMP%"));
+        // ...but a sibling whose name merely starts the same is not.
+        assert_eq!(
+            map_path(r"%UserProfile%\AppData\LocalLow\Foo").as_deref(),
+            Some(r"%USERPROFILE%\AppData\LocalLow\Foo")
+        );
+        assert_eq!(
+            map_path(r"%LocalAppData%\Temporary\Foo").as_deref(),
+            Some(r"%LOCALAPPDATA%\Temporary\Foo")
+        );
+    }
+
+    /// `%LocalAppData%\Temp|*.tmp` is `%TEMP%\*.tmp`: without the bare alias
+    /// it kept its spelled-out form and slipped past the overlap check with
+    /// `windows.temp`, cleaning the same files under a second rule.
+    #[test]
+    fn the_bare_temp_directory_meets_windows_temp_in_the_overlap_check() {
+        use crate::rules::{load_rules_with, RULES_TOML};
+        let native = load_rules_with(RULES_TOML, &fake_env).unwrap();
+        let src = "[Tmp]\nFileKey1=%LocalAppData%\\Temp|*.tmp\n";
+        let (converted, report) = convert_with(src, &native, &fake_env);
+        assert!(converted.is_empty(), "{converted:?}");
+        assert_eq!(report.dropped_overlap, 1);
     }
 
     #[test]
@@ -1822,6 +2004,66 @@ FileKey1=%AppData%\\Cafe|*.*\r
                 "native \"{id}\" walks \"{example}\", which converted rule(s) {hit:?} \
                  also claim"
             );
+        }
+    }
+
+    /// The guards above, proved on the whole embedded catalogue rather than on
+    /// crafted keys: every converted glob is resolved as the scan resolves it
+    /// and asked, through the scan's own `GlobSet`, whether it claims a user
+    /// file, a credential dotfile at the top of the profile or the Vortex
+    /// update staging. Every segment of every glob must also name one
+    /// directory under its own spelling.
+    #[test]
+    fn no_converted_glob_reaches_user_data_or_an_unsafe_segment() {
+        let (converted, report) = convert_with(WINAPP2_INI, &[], &fake_env);
+        assert!(report.retained >= 500, "retained={}", report.retained);
+
+        for c in &converted {
+            for glob in &c.rule.paths {
+                let segments: Vec<&str> = glob.split('\\').collect();
+                let (spec, dirs) = segments.split_last().unwrap();
+                for seg in &dirs[1..] {
+                    assert!(
+                        *seg == "**" || !unsafe_segment(seg),
+                        "\"{}\": segment {seg:?} of {glob}",
+                        c.rule.id
+                    );
+                }
+                // A spec is matched against enumerated names, never opened,
+                // so a trailing dot (`data*.`, DOS for "no extension") only
+                // narrows it; a separator or `**` would widen it.
+                assert!(
+                    !spec.is_empty() && !spec.contains('/') && !spec.contains("**"),
+                    "\"{}\": spec {spec:?} of {glob}",
+                    c.rule.id
+                );
+                if dirs.len() == 1 && dirs[0] == "%USERPROFILE%" {
+                    assert!(!wildcard_only(spec), "\"{}\": {glob}", c.rule.id);
+                }
+            }
+        }
+
+        let patterns = resolved_with_ids(converted.iter().map(|c| &c.rule));
+        let sets = sets_of(&patterns);
+        for probe in [
+            r"C:\Users\Test\Documents\Report.docx",
+            r"C:\Users\Test\Documents\My Games\save.dat",
+            r"C:\Users\Test\Desktop\notes.txt",
+            r"C:\Users\Test\Pictures\Screenshots\shot.png",
+            r"C:\Users\Test\Videos\clip.mp4",
+            r"C:\Users\Test\Music\song.mp3",
+            r"C:\Users\Test\Downloads\setup.exe",
+            r"C:\Users\Test\OneDrive\Documents\Report.docx",
+            r"C:\Users\Test\Saved Games\Game\save.sav",
+            r"C:\Users\Test\NTUSER.DAT",
+            r"C:\Users\Test\.gitconfig",
+            r"C:\Users\Test\_netrc",
+            r"C:\Users\Test\.npmrc",
+            r"C:\Users\Test\.ssh\id_ed25519",
+            r"C:\Users\Test\AppData\Local\Vortex-Updater\vortex-setup-1.0.0.exe",
+        ] {
+            let hit = matching_ids(&sets, &patterns, &crate::scan::to_slash(probe));
+            assert!(hit.is_empty(), "{probe} is claimed by {hit:?}");
         }
     }
 }

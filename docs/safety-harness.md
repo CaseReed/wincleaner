@@ -34,25 +34,30 @@ Additional regressions check case-insensitive wildcard expansion and an
 excluded file surviving a rename that changes only its case. These tests use
 temporary profiles; they are separate from the mutation checks listed above.
 
-**One guard is not proven here.** The reparse `filter_entry` inside
-`scan::collect` has **no privilege-free construct that exercises it**, and
-removing it leaves the harness green. Rust classifies a Windows junction as a
-symbolic link, so `walkdir`'s `follow_links(false)` already refuses it before
-`filter_entry` is consulted — and the branch is guarded by
-`file_type().is_dir()`, which is false for a junction, so it never even fires.
-What `filter_entry` closes is the *other* reparse tags — cloud placeholders,
-volume mount points, app-execution links — none of which an unelevated test can
-create. It is **defence in depth, kept deliberately and asserted by nothing**.
-The day one of those tags becomes creatable without privilege, this is the
-fixture to add.
+**One branch is not proven here.** Below a walk root, `filter_entry` inside
+`scan::collect` refuses three things: junctions and symbolic links (counted as
+skipped; Rust classifies a junction as a symbolic link, so `walkdir`'s
+`follow_links(false)` alone already keeps the walk out of them), folders whose
+name ends in a dot or a space (`scan::reopens_as_itself`), and every other
+reparse-point directory. The first two are covered by the `scan` unit tests
+`a_junction_under_the_root_is_not_followed` and
+`a_name_win32_reopens_as_another_is_never_listed`. The third, and the matching
+refusal of reparse-point *files* further down the same loop, have **no
+privilege-free construct that exercises them**: what they close is the *other*
+reparse tags — cloud placeholders, volume mount points, app-execution links —
+none of which an unelevated test can create. They are **defence in depth, kept
+deliberately and asserted by nothing**. The day one of those tags becomes
+creatable without privilege, this is the fixture to add. (The empty-directory
+sweep no longer walks a tree at all: it only tries the parents of files the
+run deleted, so it has no such branch of its own.)
 
 ## What is injected, and why nothing real is touched
 
 | Injected | Instead of |
 | --- | --- |
 | `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%` | `rules::system_env` |
-| `RecycleQuery` returning a fixed `(3, 4096)` | `SHQueryRecycleBinW` |
-| `RecycleEmpty` returning `Ok(())` | `SHEmptyRecycleBinW` |
+| `RecycleQuery` returning `(3, 4096)`, then `(0, 0)` once emptied | `SHQueryRecycleBinW` |
+| `RecycleEmpty` emptying that fake bin (one flag per fixture) | `SHEmptyRecycleBinW` |
 | `TrashDelete` recording the batch | `trash::delete_all` |
 | Winapp2 registry probe always answering `false` | `winapp2::registry_key_exists` |
 
@@ -189,7 +194,7 @@ application already enforces — the textual `under_profile` check, then
 every deletion to the sandbox. `commands::tests::a_sandbox_scan_never_lists_a_path_outside_the_sandbox_root`
 asserts exactly that.
 
-## The seven tests
+## The eight tests
 
 1. **`the_native_rules_delete_their_junk_and_spare_every_sentinel`** —
    loads `rules.toml` against the fake environment, asserts the ten rules are
@@ -252,6 +257,15 @@ asserts exactly that.
    Asserts the whole load fails with `ParentSegment` (fatal, not merely
    disabled), then runs the remaining valid rule and asserts `Documents` is
    untouched.
+8. **`one_folder_spelled_two_ways_lists_and_cleans_each_file_once`** —
+   `scan::walk_roots` and the scan's file map, case-folded. The real
+   `[CyberLink PowerDirector *]` entry, converted from the embedded Winapp2
+   file, spells one folder `CyberLink` and `Cyberlink`; files sit under
+   `AutoSave`, `WaveForms` and the version folder itself, at the depth where
+   the two spellings' roots overlap (`concrete_path` materialises `**` as one
+   level, which hides it from test 2). Asserts the scan lists each file once,
+   `Trash` mode hands each to the recording stand-in once, and `Permanent`
+   mode deletes all three with nothing skipped.
 
 Runs in about 6 s.
 
@@ -261,9 +275,9 @@ containment, not as a count that no longer adds up.
 
 ## What it does NOT prove
 
-* **The reparse `filter_entry` in `scan::collect`.** See the table above:
-  defence in depth, no privilege-free construct exercises it, removing it
-  leaves the harness green.
+* **The non-link reparse branches of `scan::collect`.** See above: defence in
+  depth, no privilege-free construct exercises them, removing them leaves
+  every test green.
 * **A swap landing inside an already-approved, not-yet-flushed `Trash` batch.**
   `deletable_path` is checked once per file, immediately before it joins a
   batch of at most `clean::TRASH_BATCH` (500); the batch is sent to the shell
