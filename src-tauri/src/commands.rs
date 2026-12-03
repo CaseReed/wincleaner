@@ -2629,9 +2629,19 @@ mod tests {
             _ => None,
         };
         let log = std::cell::RefCell::new(Vec::new());
-        let query = || Ok((2u64, 20u64));
+        // The bin is measured again after emptying: a fake that stayed full
+        // would read as two items left behind.
+        let emptied = std::cell::Cell::new(false);
+        let query = || {
+            Ok(if emptied.get() {
+                (0u64, 0u64)
+            } else {
+                (2u64, 20u64)
+            })
+        };
         let empty = || {
             log.borrow_mut().push("recycle bin emptied".to_string());
+            emptied.set(true);
             Ok(())
         };
 
