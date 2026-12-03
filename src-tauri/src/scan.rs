@@ -338,9 +338,14 @@ pub(crate) fn walk_roots_cancellable(
         .take_while(|_| !cancellation.is_cancelled())
         .flat_map(|p| pattern_roots(&to_slash(p), cancellation))
         .collect();
-    all.sort_by(|a, b| a.path.cmp(&b.path));
+    // Case-folded, both the sort and the containment test: Windows names are
+    // case-insensitive and Winapp2 spells one folder several ways (`DropBox`,
+    // `Dropbox`). Compared as written, a parent and its child spelled
+    // differently were both walked, and a file at the depth they share was
+    // listed twice.
+    all.sort_by_cached_key(|r| r.path.to_lowercase());
 
-    let mut minimal: Vec<WalkRoot> = Vec::new();
+    let mut minimal: Vec<(String, WalkRoot)> = Vec::new();
     for r in all {
         if cancellation.is_cancelled() {
             return Vec::new();
@@ -348,21 +353,22 @@ pub(crate) fn walk_roots_cancellable(
         // A root contained in another would be walked twice: it is absorbed,
         // raising the depth ceiling of the one containing it accordingly. The
         // sort puts parents before their children.
+        let folded = r.path.to_lowercase();
         let parent = minimal
             .iter_mut()
-            .find(|p| r.path == p.path || r.path.starts_with(&format!("{}/", p.path)));
+            .find(|(p, _)| folded == *p || folded.starts_with(&format!("{p}/")));
         match parent {
-            Some(p) => {
+            Some((_, p)) => {
                 let gap = r.path.matches('/').count() - p.path.matches('/').count();
                 p.depth = match (p.depth, r.depth) {
                     (Some(a), Some(b)) => Some(a.max(b + gap)),
                     _ => None,
                 };
             }
-            None => minimal.push(r),
+            None => minimal.push((folded, r)),
         }
     }
-    minimal
+    minimal.into_iter().map(|(_, root)| root).collect()
 }
 
 /// Walks the rule patterns and returns, for each retained file, its Windows
@@ -374,10 +380,12 @@ fn collect(
     profile_canon: &Path,
     min_age_hours: u32,
     cancellation: &Cancellation,
-) -> Result<(BTreeMap<String, u64>, u32), RuleError> {
+) -> Result<(BTreeMap<String, (String, u64)>, u32), RuleError> {
     let include = build_set(patterns)?;
     let exclude = build_set(excludes)?;
-    let mut found: BTreeMap<String, u64> = BTreeMap::new();
+    // Keyed on the case-folded path, holding the path as walked and its size:
+    // one file is one entry whatever spelling of its folder reached it.
+    let mut found: BTreeMap<String, (String, u64)> = BTreeMap::new();
     let mut skipped: u32 = 0;
     let now = std::time::SystemTime::now();
 
@@ -444,7 +452,9 @@ fn collect(
             }
             match entry.metadata() {
                 Ok(md) if meets_min_age(min_age_hours, md.modified().ok(), now) => {
-                    found.insert(win_path, md.len());
+                    found
+                        .entry(win_path.to_lowercase())
+                        .or_insert((win_path, md.len()));
                 }
                 Ok(_) => {}
                 Err(_) => skipped += 1,
@@ -515,11 +525,11 @@ pub fn scan_rule_cancellable(
     Ok(ScanResult {
         rule_id: rule.id.clone(),
         file_count: found.len() as u64,
-        total_bytes: found.values().sum(),
-        paths: found.keys().cloned().collect(),
+        total_bytes: found.values().map(|(_, bytes)| bytes).sum(),
+        paths: found.values().map(|(path, _)| path.clone()).collect(),
         skipped,
         cached: false,
-        path_bytes: found.values().copied().collect(),
+        path_bytes: found.values().map(|(_, bytes)| *bytes).collect(),
     })
 }
 
@@ -940,6 +950,44 @@ mod tests {
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].path, to_slash(&temp.to_string_lossy()));
         assert_eq!(roots[0].depth, Some(2));
+    }
+
+    /// Winapp2 spells one folder two ways in a single entry (`CyberLink` and
+    /// `Cyberlink`, `DropBox` and `Dropbox`). Sorted and compared as written,
+    /// a child sorted after a sibling of its parent and was walked as a
+    /// second root; case-folded, it is absorbed.
+    #[test]
+    fn roots_spelled_with_another_case_are_absorbed_too() {
+        let roots = walk_roots(&[
+            r"C:\Users\T\AppData\Roaming\DropBox\*.db".to_string(),
+            r"C:\Users\T\AppData\Roaming\DropBox\Bin\*.log".to_string(),
+            r"C:\Users\T\AppData\Roaming\Dropbox\installer\*".to_string(),
+        ]);
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert_eq!(roots[0].path, "C:/Users/T/AppData/Roaming/DropBox");
+        assert_eq!(roots[0].depth, Some(2));
+
+        let roots = walk_roots(&[
+            r"C:\Users\T\AppData\Roaming\DropBox\*.db".to_string(),
+            r"C:\Users\T\AppData\Roaming\Dropbox\installer\**\*".to_string(),
+            r"C:\Users\T\AppData\Roaming\DROPBOX\logs\*.log".to_string(),
+        ]);
+        assert_eq!(roots.len(), 1, "{roots:?}");
+        assert!(roots[0]
+            .path
+            .eq_ignore_ascii_case("C:/Users/T/AppData/Roaming/Dropbox"));
+        assert_eq!(roots[0].depth, None);
+    }
+
+    /// Two spellings of one folder reaching the same file keep one entry.
+    #[test]
+    fn one_file_reached_under_two_spellings_is_listed_once() {
+        let dir = fake_profile();
+        let lookup = lookup_for(dir.path());
+        let rule = temp_rule(vec![r"%TEMP%\SUB\*.txt", r"%TEMP%\sub\b.txt"], vec![]);
+        let r = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
+        assert_eq!(r.file_count, 1, "{:?}", r.paths);
+        assert_eq!(r.total_bytes, 5);
     }
 
     #[test]

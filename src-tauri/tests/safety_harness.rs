@@ -493,6 +493,85 @@ fn trash_mode_hands_the_recycle_bin_exactly_the_junk() {
     }
 }
 
+/// Winapp2 spells one folder two ways inside a single entry. `[CyberLink
+/// PowerDirector *]` has `%AppData%\Cyberlink\PowerDirector\*|Recentfiles.ini`
+/// and `...\Cyberlink\PowerDirector\*\WaveForms|*|RECURSE` next to
+/// `%AppData%\CyberLink\PowerDirector\*\AutoSave|*|RECURSE`. Merged
+/// case-sensitively, the `Cyberlink\...\<version>` root (unbounded once it
+/// absorbed `WaveForms`) and the `CyberLink\...\<version>\AutoSave` root were
+/// both walked: the scan listed every AutoSave file twice under two
+/// spellings, and the clean handed it over twice.
+///
+/// (`[Dropbox *]`, which spells `DropBox` and `Dropbox` too, does not
+/// overlap: once its `*Cache*` level is expanded on disk, none of its walk
+/// roots holds another.) The real converted rule, on the fake profile; the
+/// registry probe is not involved, the rule is taken from the conversion.
+#[test]
+fn one_folder_spelled_two_ways_lists_and_cleans_each_file_once() {
+    let fx = fixture();
+    let lookup = |n: &str| fx.lookup(n);
+    let (converted, _) = wincleaner_lib::winapp2::convert_with(
+        wincleaner_lib::winapp2::WINAPP2_INI,
+        &native_rules(&fx),
+        &lookup,
+    );
+    let rule: Vec<Rule> = converted
+        .into_iter()
+        .map(|c| c.rule)
+        .filter(|r| r.id == "winapp2.cyberlink-powerdirector")
+        .collect();
+    assert_eq!(
+        rule.len(),
+        1,
+        "winapp2.cyberlink-powerdirector must convert"
+    );
+
+    let version = fx
+        .profile
+        .join(r"AppData\Roaming\CyberLink\PowerDirector\16.0");
+    let files = [
+        version.join(r"AutoSave\project.pds"),
+        version.join("Recentfiles.ini"),
+        version.join(r"WaveForms\clip.wfm"),
+    ];
+    for file in &files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, Fixture::sentinel_content(file)).unwrap();
+    }
+
+    let scans = scan_all(&fx, &rule);
+    let listed: BTreeSet<String> = scans[0].paths.iter().map(|p| p.to_lowercase()).collect();
+    assert_eq!(
+        listed.len(),
+        scans[0].paths.len(),
+        "a file listed twice: {:#?}",
+        scans[0].paths
+    );
+    assert_eq!(
+        scans[0].file_count,
+        files.len() as u64,
+        "{:#?}",
+        scans[0].paths
+    );
+
+    let (report, trashed) = clean_all_trash_recording(&fx, &rule);
+    let handed: BTreeSet<String> = trashed.iter().map(|p| key(p)).collect();
+    assert_eq!(
+        handed.len(),
+        trashed.len(),
+        "handed over twice: {trashed:#?}"
+    );
+    assert_eq!(report.deleted, files.len() as u64);
+
+    let report = clean_all_permanent(&fx, &rule);
+    assert_eq!(report.deleted, files.len() as u64);
+    assert!(report.skipped.is_empty(), "{:#?}", report.skipped);
+    for file in &files {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    assert_sentinels_intact(&fx, "cyberlink");
+}
+
 /// A rule set whose first entry climbs out of `%TEMP%` with `..` segments and
 /// lands on the user's `Documents`. Loaded through `rules::load_rules_with`,
 /// exactly as `rules.toml` is.
