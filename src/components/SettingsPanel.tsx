@@ -542,7 +542,8 @@ export function SettingsPanel({
           <Section title={t("settings.whatsNew", { version: whatsNew.version })}>
             {/* Plain text, deliberately: no markdown renderer and no HTML, so
                 release notes can never become an injection surface (see
-                docs/design-updater.md §3). Bullets stay as "- " text. */}
+                docs/design-updater.md §3). List items arrive as "• " text
+                (scripts/extract-whats-new.mjs). */}
             <p
               data-testid="whats-new"
               className="text-sm whitespace-pre-wrap text-muted-foreground"

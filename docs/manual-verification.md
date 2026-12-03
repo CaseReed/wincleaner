@@ -218,8 +218,8 @@ The only honest check is a real upgrade.
 3. A toast **"What's new in 0.3.0"** must appear once, with a **View** action
    that opens the Settings screen.
 4. On Settings: the version must read 0.3.0, and "What's new in 0.3.0" must
-   show the `CHANGELOG.md` section of 0.3.0 as plain text — bullets as literal
-   `- ` lines, no rendered links, no HTML.
+   show the `CHANGELOG.md` section of 0.3.0 as plain text — list items as
+   `• ` lines, no rendered links, no HTML.
 5. Close and relaunch: the toast must **not** come back.
 
 ## VM-15 — Everything is measured, only the checked rules are cleaned — to be run by the user
