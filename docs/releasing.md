@@ -100,6 +100,23 @@ configured. See `docs/code-signing.md` for the sign-up procedure and the
 exact secret names. Until then, Smart App Control blocks execution and
 SmartScreen warns on first run.
 
+## Updating Tauri
+
+`@tauri-apps/api` and `@tauri-apps/cli` (npm) and the `tauri` and
+`tauri-build` crates must share the same minor version: the Tauri CLI refuses
+to build when the API package and the crate disagree. Dependabot only proposes
+their patch updates (`.github/dependabot.yml`). Move all four to the latest
+2.x together, in one change:
+
+```
+npm install @tauri-apps/api@^2 @tauri-apps/cli@^2
+cd src-tauri && cargo update -p tauri -p tauri-build
+```
+
+`npm run tauri info` must then report the same minor for the `tauri` crate and
+`@tauri-apps/api`. Run the checks of step 3 above, `npm run test:native`
+included, before committing.
+
 ## Yanking a bad release
 
 1. Delete the GitHub Release: `gh release delete vx.y.z --yes` (add
