@@ -215,6 +215,10 @@ repository root.
 
 - `%TEMP%` may be an 8.3 short path: `system_env` resolves it to its long form
   via `GetLongPathNameW`.
+- The release binary has no console and aborts on panic. `run` installs a
+  panic hook that appends one line to `<config_dir>\crash.log` and shows it
+  in a message box; a window Tauri cannot create gets a message box too,
+  pointing at the WebView2 Runtime. The command line keeps the default hook.
 - The **Space screen is read-only**, and not merely by convention: there is no
   command behind it that deletes, moves or writes anything
   (`src-tauri/src/space.rs`, `space_commands.rs`). It

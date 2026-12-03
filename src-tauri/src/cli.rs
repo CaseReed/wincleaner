@@ -247,7 +247,7 @@ pub fn render_table(report: &AnalyzeReport) -> String {
 /// `YYYY-MM-DDTHH:MM:SSZ`. Same reasoning as `exclusions::today`, whose date
 /// arithmetic this reuses: a timestamp a human reads in a ticket, not a value
 /// anything computes against, so it does not pull in a date crate.
-fn generated_at() -> String {
+pub(crate) fn generated_at() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

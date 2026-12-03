@@ -26,9 +26,83 @@ pub fn startup_error_message(err: &rules::RuleError) -> String {
     )
 }
 
-/// Shows the startup failure message. In release the binary has no console:
-/// without a dialog box, the application would close silently.
-fn show_startup_error(message: &str) {
+/// Text shown when Tauri cannot open the window at all, most often because
+/// the WebView2 Runtime is missing or damaged.
+pub fn launch_error_message(err: &str) -> String {
+    format!(
+        "WinCleaner cannot start.\n\n\
+         The window could not be created:\n{err}\n\n\
+         Installing or repairing the Microsoft Edge WebView2 Runtime usually \
+         fixes this. No file has been touched."
+    )
+}
+
+/// Name of the file under the config directory that keeps one line per crash.
+pub const CRASH_LOG: &str = "crash.log";
+
+/// A panic's message and place, on one line. The payload is a `&str` or a
+/// `String` for every `panic!` with a message; anything else says so.
+fn panic_text(payload: &(dyn std::any::Any + Send), location: Option<(&str, u32)>) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("panic without a message");
+    let place = location
+        .map(|(file, line)| format!(" ({file}:{line})"))
+        .unwrap_or_default();
+    format!("{message}{place}").replace(['\r', '\n'], " ")
+}
+
+/// Appends `line` to `<dir>\crash.log`, creating both if needed.
+fn append_crash_line(dir: &std::path::Path, line: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(CRASH_LOG);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    writeln!(file, "{line}")?;
+    Ok(path)
+}
+
+/// What the crash dialog says: the panic, and where its line was written.
+fn crash_message(text: &str, log: Option<&std::path::Path>) -> String {
+    let logged = match log {
+        Some(path) => format!("This line was added to {}:", path.display()),
+        None => "It could not be written to the crash log:".to_string(),
+    };
+    format!("WinCleaner hit an internal error and has to close.\n\n{logged}\n{text}")
+}
+
+/// Release builds abort on panic and have no console: without this hook, a
+/// panic anywhere closes the window with no trace. It writes one line to the
+/// crash log and shows it. It must not panic itself, so nothing here unwraps.
+/// Installed by `run` only: the command line keeps the default hook, which
+/// prints to its console.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let text = panic_text(
+            info.payload(),
+            info.location().map(|place| (place.file(), place.line())),
+        );
+        let line = format!(
+            "{} WinCleaner {}: {text}",
+            cli::generated_at(),
+            env!("CARGO_PKG_VERSION")
+        );
+        let log = paths::config_dir()
+            .ok()
+            .and_then(|dir| append_crash_line(&dir, &line).ok());
+        show_error(&crash_message(&line, log.as_deref()));
+    }));
+}
+
+/// Shows a fatal error. In release the binary has no console: without a
+/// dialog box, the application would close silently.
+fn show_error(message: &str) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
@@ -151,11 +225,13 @@ fn refuse_close_while_cleaning(window: &tauri::Window) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    install_panic_hook();
+
     // Blocking load: an invalid rules.toml forbids startup.
     if let Err(err) = rules::embedded_rules() {
         let message = startup_error_message(&err);
         eprintln!("{message}");
-        show_startup_error(&message);
+        show_error(&message);
         std::process::exit(1);
     }
 
@@ -182,7 +258,7 @@ pub fn run() {
         }
     });
 
-    tauri::Builder::default()
+    let launched = tauri::Builder::default()
         // First, as the plugin requires. A second launch in this session
         // focuses this window instead of opening another. A copy started from
         // another session, or another build, is not stopped here: the
@@ -249,8 +325,11 @@ pub fn run() {
             space_commands::space_reveal,
             space_commands::space_explore,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while launching WinCleaner");
+        .run(tauri::generate_context!());
+    if let Err(err) = launched {
+        show_error(&launch_error_message(&err.to_string()));
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +343,39 @@ mod tests {
         assert!(msg.starts_with("WinCleaner cannot start"));
         assert!(msg.contains("rules.toml"));
         assert!(msg.contains("%WINDIR%"));
+    }
+
+    #[test]
+    fn a_launch_failure_names_the_error_and_the_usual_cause() {
+        let msg = launch_error_message("WebView2 not found");
+        assert!(msg.starts_with("WinCleaner cannot start"));
+        assert!(msg.contains("WebView2 not found"));
+        assert!(msg.contains("WebView2 Runtime"));
+    }
+
+    #[test]
+    fn a_panic_becomes_one_line_with_its_place() {
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("index 3\nout of range"));
+        assert_eq!(
+            panic_text(owned.as_ref(), Some((r"src\scan.rs", 42))),
+            r"index 3 out of range (src\scan.rs:42)"
+        );
+        let literal: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(panic_text(literal.as_ref(), None), "boom");
+        let other: Box<dyn std::any::Any + Send> = Box::new(7u32);
+        assert_eq!(panic_text(other.as_ref(), None), "panic without a message");
+    }
+
+    #[test]
+    fn each_crash_appends_one_line_to_the_log() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = dir.path().join("WinCleaner");
+        let path = append_crash_line(&config, "first").unwrap();
+        append_crash_line(&config, "second").unwrap();
+        assert_eq!(path, config.join(CRASH_LOG));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        assert!(crash_message("first", Some(&path)).contains(&path.display().to_string()));
+        assert!(crash_message("first", None).contains("could not be written"));
     }
 
     #[test]
