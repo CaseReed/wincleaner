@@ -296,7 +296,7 @@ fn analyze(json: bool, requested: Option<Vec<String>>) -> Result<i32, (i32, Stri
     let exclusions = exclusions::load(&store).map_err(|e| (EXIT_ERROR, e))?.len();
 
     if !json {
-        eprintln!("Analyzing {} rules…", ids.len());
+        to_stderr(&format!("Analyzing {} rules…\n", ids.len()));
     }
     let results =
         scan_rules_in(&SandboxState::default(), &ids, &mut |_| {}).map_err(|e| (EXIT_ERROR, e))?;
@@ -319,6 +319,19 @@ fn analyze(json: bool, requested: Option<Vec<String>>) -> Result<i32, (i32, Stri
     };
     write_out(&mut std::io::stdout().lock(), &text).map_err(|e| (EXIT_ERROR, e))?;
     Ok(EXIT_OK)
+}
+
+/// Writes a diagnostic without `eprint!`, which panics when standard error
+/// cannot be written (closed with `2>&-`, or a pipe whose reader is gone): in
+/// a release build that panic aborts, and the documented exit code is lost
+/// with it. A message nobody can receive is dropped; the exit code still says
+/// what happened.
+fn write_err(err: &mut impl std::io::Write, text: &str) {
+    let _ = err.write_all(text.as_bytes()).and_then(|()| err.flush());
+}
+
+fn to_stderr(text: &str) {
+    write_err(&mut std::io::stderr().lock(), text);
 }
 
 /// Writes the output without `print!`, which panics when the reader has gone
@@ -359,23 +372,23 @@ pub fn main(args: &[OsString]) -> i32 {
         Ok(Command::Help) => match write_out(&mut std::io::stdout().lock(), USAGE) {
             Ok(()) => EXIT_OK,
             Err(message) => {
-                eprintln!("wincleaner: {message}");
+                to_stderr(&format!("wincleaner: {message}\n"));
                 EXIT_ERROR
             }
         },
         Ok(Command::Analyze { json, rules }) => match analyze(json, rules) {
             Ok(code) => code,
             Err((code, message)) => {
-                eprintln!("wincleaner: {message}");
+                to_stderr(&format!("wincleaner: {message}\n"));
                 if code == EXIT_USAGE {
-                    eprint!("{USAGE}");
+                    to_stderr(USAGE);
                 }
                 code
             }
         },
         Err(message) => {
-            eprintln!("wincleaner: {message}");
-            eprint!("{USAGE}");
+            to_stderr(&format!("wincleaner: {message}\n"));
+            to_stderr(USAGE);
             EXIT_USAGE
         }
     }
@@ -410,6 +423,16 @@ mod tests {
         let mut buf = Vec::new();
         write_out(&mut buf, "report\n").unwrap();
         assert_eq!(buf, b"report\n");
+    }
+
+    /// A diagnostic that cannot be written is dropped, never a panic.
+    #[test]
+    fn an_unwritable_standard_error_is_ignored() {
+        write_err(&mut Failing(std::io::ErrorKind::BrokenPipe), "x");
+        write_err(&mut Failing(std::io::ErrorKind::InvalidInput), "x");
+        let mut buf = Vec::new();
+        write_err(&mut buf, "wincleaner: oops\n");
+        assert_eq!(buf, b"wincleaner: oops\n");
     }
 
     fn rule(id: &str) -> Rule {
