@@ -396,50 +396,81 @@ fn session_of(pid: u32) -> Option<u32> {
     Some(session)
 }
 
+/// Whether a process is this user's, in this logon session: the only ones
+/// the browser banner counts and `quit_browser` ends. When either owner
+/// cannot be read the process is kept: the OS refuses another user's process
+/// anyway, and dropping it would silently leave the browser running. The
+/// session goes the other way: the same account can be logged on twice
+/// (console plus RDP), and the other session's browser has windows we cannot
+/// see, so a process whose session cannot be read is not provably ours.
+fn is_ours<U: PartialEq>(
+    me: Option<&U>,
+    owner: Option<&U>,
+    ours: Option<u32>,
+    theirs: Option<u32>,
+) -> bool {
+    let same_user = match (me, owner) {
+        (Some(me), Some(owner)) => owner == me,
+        _ => true,
+    };
+    let same_session = matches!((ours, theirs), (Some(ours), Some(theirs)) if ours == theirs);
+    same_user && same_session
+}
+
+/// One running process `is_ours` kept.
+struct OwnProcess {
+    pid: u32,
+    /// Lowercase executable name.
+    name: String,
+    /// Empty unless asked for: only `quit_browser` reads the command line.
+    cmd: Vec<String>,
+}
+
+/// This user's processes in this session whose name is one of `names`
+/// (lowercase). Refreshes only the owner, plus the command line when
+/// `with_cmd`, rather than every field `System::new_all` would read.
+fn own_processes(names: &[&str], with_cmd: bool) -> Vec<OwnProcess> {
+    let mut kind = sysinfo::ProcessRefreshKind::nothing().with_user(sysinfo::UpdateKind::Always);
+    if with_cmd {
+        kind = kind.with_cmd(sysinfo::UpdateKind::Always);
+    }
+    let mut system = System::new();
+    system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
+    let me = system
+        .process(sysinfo::Pid::from_u32(std::process::id()))
+        .and_then(|p| p.user_id())
+        .cloned();
+    let ours = session_of(std::process::id());
+    system
+        .processes()
+        .iter()
+        .filter_map(|(pid, p)| {
+            let name = p.name().to_string_lossy().to_lowercase();
+            let wanted = names.contains(&name.as_str())
+                && is_ours(me.as_ref(), p.user_id(), ours, session_of(pid.as_u32()));
+            wanted.then(|| OwnProcess {
+                pid: pid.as_u32(),
+                name,
+                cmd: p
+                    .cmd()
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
 /// The real machine behind `quit_browser`.
 struct Machine;
 
 impl ProcessControl for Machine {
     fn list(&self, process: &str) -> Vec<BrowserProcess> {
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::All,
-            true,
-            sysinfo::ProcessRefreshKind::nothing()
-                .with_cmd(sysinfo::UpdateKind::Always)
-                .with_user(sysinfo::UpdateKind::Always),
-        );
-        let me = system
-            .process(sysinfo::Pid::from_u32(std::process::id()))
-            .and_then(|p| p.user_id())
-            .cloned();
-        let ours = session_of(std::process::id());
-        system
-            .processes()
-            .iter()
-            .filter(|(_, p)| p.name().to_string_lossy().to_lowercase() == process)
-            // Our own session only. When either owner cannot be read we keep
-            // the process: the OS refuses another user's process anyway, and
-            // dropping it would silently leave the browser running.
-            .filter(|(_, p)| match (&me, p.user_id()) {
-                (Some(me), Some(owner)) => owner == me,
-                _ => true,
-            })
-            // Our own logon session too, and here the unreadable case goes the
-            // other way: the same account can be logged on twice (console plus
-            // RDP), and the other session's browser has windows we cannot see,
-            // so a process whose session cannot be read is not provably ours
-            // and is skipped rather than terminated.
-            .filter(|(pid, _)| match (session_of(pid.as_u32()), ours) {
-                (Some(theirs), Some(ours)) => theirs == ours,
-                _ => false,
-            })
-            .map(|(pid, p)| BrowserProcess {
-                pid: pid.as_u32(),
-                is_child: p
-                    .cmd()
-                    .iter()
-                    .any(|arg| marks_child_process(&arg.to_string_lossy())),
+        own_processes(&[process], true)
+            .into_iter()
+            .map(|p| BrowserProcess {
+                pid: p.pid,
+                is_child: p.cmd.iter().any(|arg| marks_child_process(arg)),
             })
             .collect()
     }
@@ -879,16 +910,15 @@ pub async fn quit_browser(process: String) -> Result<u32, String> {
 
 /// Async + `spawn_blocking` too: listing every process and walking the
 /// top-level windows once per browser process takes a few hundred
-/// milliseconds on a loaded machine, and it runs at every Analyze.
+/// milliseconds on a loaded machine, and it runs at every Analyze. Counts
+/// the same processes `quit_browser` would end (`is_ours`): another user's
+/// browser is neither in the way of this user's Clean nor ours to close.
 #[tauri::command]
 pub async fn running_browsers() -> Result<Vec<RunningBrowser>, String> {
     blocking(|| {
-        let mut system = System::new_all();
-        system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        let processes: Vec<(String, u32)> = system
-            .processes()
-            .iter()
-            .map(|(pid, p)| (p.name().to_string_lossy().to_string(), pid.as_u32()))
+        let processes: Vec<(String, u32)> = own_processes(&BROWSER_PROCESSES, false)
+            .into_iter()
+            .map(|p| (p.name, p.pid))
             .collect();
         Ok(summarise(&processes, &pid_has_visible_window))
     })
@@ -2751,6 +2781,34 @@ mod tests {
         let rules = cleaning_order(vec![rule("a"), rule("b"), rule("c")]);
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, vec!["a", "b", "c"]);
+    }
+
+    /// The one predicate behind the browser banner and `quit_browser`.
+    #[test]
+    fn only_this_users_processes_in_this_session_are_ours() {
+        let (me, other) = (1u32, 2u32);
+        assert!(is_ours(Some(&me), Some(&me), Some(1), Some(1)));
+        assert!(!is_ours(Some(&me), Some(&other), Some(1), Some(1)));
+        assert!(is_ours(Some(&me), None, Some(1), Some(1)));
+        assert!(is_ours(None, Some(&other), Some(1), Some(1)));
+        assert!(!is_ours(Some(&me), Some(&me), Some(1), Some(2)));
+        assert!(!is_ours(Some(&me), Some(&me), Some(1), None));
+        assert!(!is_ours(Some(&me), Some(&me), None, Some(1)));
+    }
+
+    /// Reads the process list only: the test binary itself is found, by its
+    /// name, as one of this user's processes in this session.
+    #[test]
+    fn this_process_is_listed_as_ours() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().to_lowercase();
+        let found = own_processes(&[name.as_str()], true);
+        let me = found
+            .iter()
+            .find(|p| p.pid == std::process::id())
+            .expect("the running test binary is one of our processes");
+        assert_eq!(me.name, name);
+        assert!(!me.cmd.is_empty());
     }
 
     fn fake_check(n: u32) -> Result<UpdateCheck, String> {

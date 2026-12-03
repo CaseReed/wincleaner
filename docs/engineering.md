@@ -102,12 +102,14 @@ repository root.
   whatever outlived it. That second pass re-lists the browser by name and
   keeps the intersection with the pids found at the start
   (`commands::leftovers`): a pid alone proves nothing, Windows reuses them
-  during the three-second wait. `Machine::list` also keeps only the current
-  logon session (`ProcessIdToSessionId`), so the same account logged on twice
-  (console plus RDP) does not lose the other session's browser; a session that
-  cannot be read is skipped, the opposite of the owner check next to it,
-  because such a process is not provably ours. The machine is behind
-  `ProcessControl`, so no test ever terminates anything.
+  during the three-second wait. Both `Machine::list` and `running_browsers`
+  keep only this user's processes in the current logon session
+  (`commands::is_ours`, `ProcessIdToSessionId`), so the banner never counts
+  another user's browser and the same account logged on twice (console plus
+  RDP) does not lose the other session's browser; a session that cannot be
+  read is skipped, the opposite of the owner check next to it, because such a
+  process is not provably ours. The machine is behind `ProcessControl`, so no
+  test ever terminates anything.
 
 ## Rules and deletion guards
 

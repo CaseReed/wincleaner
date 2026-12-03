@@ -39,8 +39,8 @@ may call is reachable without it. Such a script **can**:
   permanent deletion;
 - remove exclusions, or add one for a path the last analysis listed;
 - enable or disable `HKCU` startup entries (`Run` and the Startup folder);
-- end the background processes of Edge, Chrome or Firefox (never one with a
-  visible window);
+- end the background processes of Edge, Chrome or Firefox that belong to
+  this user's session (never one with a visible window);
 - create and remove the disposable sandbox under `%TEMP%`, open Explorer on a
   measured Space row, and run the manual update check against the fixed
   GitHub URL.
