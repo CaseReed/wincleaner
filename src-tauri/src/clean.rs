@@ -204,6 +204,12 @@ type Approved = (PathBuf, u64, String);
 /// in `deleted` and name none of them in `skipped`. The fallback pays a batch's
 /// worth of calls only on the batch that failed.
 ///
+/// Only a call that succeeded is credited. A file already gone when the
+/// fallback reaches it may have been moved by the failed batch, or removed by
+/// another program, and nothing here tells which: it is reported as not
+/// found, as a file that vanishes between the scan and the deletion is, and
+/// its bytes are not counted as recycled.
+///
 /// Every file credited is also added to `deleted_paths`, under its scanned
 /// path: the emptied-directory sweep only tries the folders those files left.
 fn send_to_trash(
@@ -227,25 +233,13 @@ fn send_to_trash(
         report.cancelled |= cancellation.is_cancelled();
         return;
     }
-    for (real, size, scanned) in batch {
+    for (real, _, scanned) in batch {
         report.cancelled |= cancellation.is_cancelled();
-        // A failed shell operation may already have moved this file. Only an
-        // explicit NotFound proves its name disappeared: access failures must
-        // not be mistaken for successful moves, including after cancellation.
-        match std::fs::symlink_metadata(real) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                report.deleted += 1;
-                report.recycled_bytes += size;
-                deleted_paths.push(scanned.clone());
-                continue;
-            }
-            Err(error) => {
-                report
-                    .skipped
-                    .push(SkippedItem::new(scanned.clone(), error.to_string()));
-                continue;
-            }
-            Ok(_) => {}
+        if let Err(error) = std::fs::symlink_metadata(real) {
+            report
+                .skipped
+                .push(SkippedItem::new(scanned.clone(), error.to_string()));
+            continue;
         }
         if report.cancelled {
             continue;
@@ -262,23 +256,13 @@ fn send_to_trash(
                 continue;
             }
         };
-        let reason = match trash(std::slice::from_ref(&retry_path)) {
-            Ok(()) => None,
-            Err(_)
-                if std::fs::symlink_metadata(&retry_path)
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                None
-            }
-            Err(reason) => Some(reason),
-        };
-        match reason {
-            None => {
+        match trash(std::slice::from_ref(&retry_path)) {
+            Ok(()) => {
                 report.deleted += 1;
                 report.recycled_bytes += retry_size;
                 deleted_paths.push(scanned.clone());
             }
-            Some(reason) => report
+            Err(reason) => report
                 .skipped
                 .push(SkippedItem::new(scanned.clone(), reason)),
         }
@@ -860,7 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_counts_committed_moves_from_a_failed_batch_without_retrying() {
+    fn cancellation_after_a_failed_batch_retries_nothing_and_credits_nothing_gone() {
         let dir = TempDir::new().unwrap();
         temp_files(dir.path(), 5);
         let lookup = lookup_for(dir.path());
@@ -886,8 +870,10 @@ mod tests {
         .unwrap();
         assert!(report.cancelled);
         assert_eq!(calls.get(), 1);
-        assert_eq!(report.deleted, 2);
-        assert_eq!(report.recycled_bytes, 8);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.recycled_bytes, 0);
+        assert_eq!(report.skipped.len(), 2, "{:?}", report.skipped);
+        assert!(report.skipped.iter().all(|s| s.code == SKIP_NOT_FOUND));
         assert_eq!(
             fs::read_dir(dir.path().join(r"AppData\Local\Temp"))
                 .unwrap()
@@ -1347,21 +1333,23 @@ mod tests {
         assert_eq!(report.skipped[0].reason, "the file is in use");
     }
 
-    /// A batch that failed halfway has still moved some of its files. The retry
-    /// cannot find those any more, and calling them "skipped" would claim they
-    /// are still on disk.
+    /// A file gone after a failed call may have been moved by it, or removed
+    /// by another program: nothing proves it reached the Recycle Bin, so it is
+    /// neither counted as deleted nor as recycled bytes, and it is reported.
     #[test]
-    fn a_file_the_failed_batch_did_move_is_still_counted_as_deleted() {
+    fn a_file_gone_after_a_failed_call_is_not_credited() {
         let dir = TempDir::new().unwrap();
         temp_files(dir.path(), 2);
         let lookup = lookup_for(dir.path());
         let trash = |paths: &[PathBuf]| {
-            // The shell moved the first file, then gave up on the batch; the
-            // per-file retries that follow move nothing at all.
-            if paths.len() > 1 {
-                let _ = fs::remove_file(&paths[0]);
-            }
-            Err("the operation could not be completed".to_string())
+            // The batch loses its first file and fails; the retry of the
+            // second loses it too, and fails as well.
+            let _ = fs::remove_file(&paths[0]);
+            Err(if paths.len() > 1 {
+                "the operation could not be completed".to_string()
+            } else {
+                "the source does not exist or is unavailable".to_string()
+            })
         };
 
         let report = clean_rule_with_trash(
@@ -1375,11 +1363,17 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(report.deleted, 1);
+        assert_eq!(report.deleted, 0);
         assert_eq!(report.freed_bytes, 0);
-        assert_eq!(report.recycled_bytes, 4);
-        assert_eq!(report.skipped.len(), 1);
-        assert!(report.skipped[0].path.ends_with("f00001.txt"));
+        assert_eq!(report.recycled_bytes, 0);
+        assert_eq!(report.skipped.len(), 2, "{:?}", report.skipped);
+        assert!(report.skipped[0].path.ends_with("f00000.txt"));
+        assert_eq!(report.skipped[0].code, SKIP_NOT_FOUND);
+        assert!(report.skipped[1].path.ends_with("f00001.txt"));
+        assert_eq!(
+            report.skipped[1].reason,
+            "the source does not exist or is unavailable"
+        );
     }
 
     #[test]
