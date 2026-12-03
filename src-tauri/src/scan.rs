@@ -371,6 +371,11 @@ pub(crate) fn walk_roots_cancellable(
     minimal.into_iter().map(|(_, root)| root).collect()
 }
 
+/// Files kept by the walk, keyed on the case-folded path and holding the path
+/// as walked and its size: one file is one entry whatever spelling of its
+/// folder reached it.
+type Found = BTreeMap<String, (String, u64)>;
+
 /// Walks the rule patterns and returns, for each retained file, its Windows
 /// path and its size. Unreadable entries, refused roots and reparse points
 /// encountered are counted in `skipped` and never propagated.
@@ -380,12 +385,10 @@ fn collect(
     profile_canon: &Path,
     min_age_hours: u32,
     cancellation: &Cancellation,
-) -> Result<(BTreeMap<String, (String, u64)>, u32), RuleError> {
+) -> Result<(Found, u32), RuleError> {
     let include = build_set(patterns)?;
     let exclude = build_set(excludes)?;
-    // Keyed on the case-folded path, holding the path as walked and its size:
-    // one file is one entry whatever spelling of its folder reached it.
-    let mut found: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut found = Found::new();
     let mut skipped: u32 = 0;
     let now = std::time::SystemTime::now();
 
