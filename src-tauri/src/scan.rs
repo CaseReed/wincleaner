@@ -93,6 +93,21 @@ pub(crate) struct WalkRoot {
     pub depth: Option<usize>,
 }
 
+/// Whether a directory entry's name reopens as itself.
+///
+/// The walk builds each path from the enumerated name, and every later step —
+/// the include and exclude match, `clean::deletable_path`, the delete call —
+/// reopens it through Win32, which strips a trailing dot or space: `keep.`
+/// opens `keep`. An exclusion written for `keep` does not match `keep.\a.txt`,
+/// and deleting that path removes `keep\a.txt`. A name that is not valid
+/// Unicode (an unpaired surrogate) only survives as a lossy `U+FFFD` spelling,
+/// which names another file or none. Such entries are skipped and counted,
+/// never listed.
+pub(crate) fn reopens_as_itself(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| !name.ends_with(['.', ' ']))
+}
+
 /// Walk roots of a pattern.
 ///
 /// `glob_root` alone cuts at the first wildcard: for `User Data/*/Cache/**/*`
@@ -147,8 +162,13 @@ fn pattern_roots(pattern: &str, cancellation: &Cancellation) -> Vec<WalkRoot> {
                 if !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     continue;
                 }
-                let name = e.file_name().to_string_lossy().to_string();
-                if matcher.is_match(&name) {
+                // Never a root under a name Win32 reopens as another folder.
+                let file_name = e.file_name();
+                let Some(name) = file_name.to_str().filter(|_| reopens_as_itself(&file_name))
+                else {
+                    continue;
+                };
+                if matcher.is_match(name) {
                     next.push(format!("{root}/{name}"));
                 }
             }
@@ -377,8 +397,10 @@ pub(crate) fn walk_roots_cancellable(
 type Found = BTreeMap<String, (String, u64)>;
 
 /// Walks the rule patterns and returns, for each retained file, its Windows
-/// path and its size. Unreadable entries, refused roots and reparse points
-/// encountered are counted in `skipped` and never propagated.
+/// path and its size. Unreadable entries, refused roots, reparse points met on
+/// the way (junctions and symbolic links included) and names Win32 would
+/// reopen as another entry (`reopens_as_itself`) are counted in `skipped` and
+/// never propagated. A file is only counted when the rule would have taken it.
 fn collect(
     patterns: &[String],
     excludes: &[String],
@@ -407,9 +429,11 @@ fn collect(
         }
 
         // `follow_links(false)` already stops junctions and symbolic links
-        // under the root; `filter_entry` closes the other reparse points
-        // (cloud placeholders, containers), which Rust does not classify as
-        // links and into which `walkdir` would descend.
+        // under the root (counted here, so the report says they were met);
+        // `filter_entry` closes the other reparse points (cloud placeholders,
+        // containers), which Rust does not classify as links and into which
+        // `walkdir` would descend, and the folders whose name Win32 reopens
+        // as another one.
         let reparse_skipped = std::cell::Cell::new(0u32);
         let mut walk = WalkDir::new(&win_root).follow_links(false);
         // A pattern without `**` cannot match anything deeper than its number
@@ -418,15 +442,17 @@ fn collect(
             walk = walk.max_depth(depth);
         }
         let walk = walk.into_iter().filter_entry(|e| {
-            if e.depth() > 0 && e.file_type().is_dir() {
-                if let Ok(md) = e.metadata() {
-                    if is_reparse_point(&md) {
-                        reparse_skipped.set(reparse_skipped.get() + 1);
-                        return false;
-                    }
-                }
+            if e.depth() == 0 {
+                return true;
             }
-            true
+            let refused = e.file_type().is_symlink()
+                || (e.file_type().is_dir()
+                    && (!reopens_as_itself(e.file_name())
+                        || e.metadata().is_ok_and(|md| is_reparse_point(&md))));
+            if refused {
+                reparse_skipped.set(reparse_skipped.get() + 1);
+            }
+            !refused
         });
 
         for entry in walk {
@@ -453,7 +479,14 @@ fn collect(
             if !include.is_match(&slash) || exclude.is_match(&slash) {
                 continue;
             }
+            if !reopens_as_itself(entry.file_name()) {
+                skipped += 1;
+                continue;
+            }
             match entry.metadata() {
+                // A cloud placeholder or another reparse-point file:
+                // `clean::deletable_path` refuses it, so it is not offered.
+                Ok(md) if is_reparse_point(&md) => skipped += 1,
                 Ok(md) if meets_min_age(min_age_hours, md.modified().ok(), now) => {
                     found
                         .entry(win_path.to_lowercase())
@@ -724,6 +757,57 @@ mod tests {
         assert_eq!(res.file_count, 1, "paths = {:?}", res.paths);
         assert!(res.paths[0].ends_with("a.txt"));
         assert!(res.paths.iter().all(|p| !p.contains("precious")));
+        assert_eq!(res.skipped, 1, "the junction met must be reported");
+    }
+
+    /// Win32 strips a trailing dot or space from every name it opens, and a
+    /// verbatim (`\\?\`) path creates such names anyway. Listed as walked,
+    /// `keep.\a.txt` escaped the exclusion written for `keep` and reopened as
+    /// `keep\a.txt`; `x.txt.` reopened as `x.txt`; a name holding an unpaired
+    /// surrogate was listed under a lossy `U+FFFD` spelling naming no file.
+    #[test]
+    fn a_name_win32_reopens_as_another_is_never_listed() {
+        use std::os::windows::ffi::OsStringExt;
+        let dir = fake_profile();
+        let temp = dir.path().join(r"AppData\Local\Temp");
+        fs::create_dir(temp.join("keep")).unwrap();
+        fs::write(temp.join(r"keep\a.txt"), b"keep").unwrap();
+        let verbatim = fs::canonicalize(&temp).unwrap();
+        let dotted = verbatim.join("keep.");
+        fs::create_dir(&dotted).unwrap();
+        fs::write(dotted.join("b.txt"), b"bb").unwrap();
+        let trailing = verbatim.join("x.txt.");
+        fs::write(&trailing, b"xx").unwrap();
+        let unpaired = temp.join(std::ffi::OsString::from_wide(&[
+            0xD800,
+            b'u' as u16,
+            b'.' as u16,
+            b't' as u16,
+            b'x' as u16,
+            b't' as u16,
+        ]));
+        fs::write(&unpaired, b"uu").unwrap();
+
+        let lookup = lookup_for(dir.path());
+        let rule = temp_rule(vec![r"%TEMP%\**\*"], vec![r"%TEMP%\keep\**"]);
+        let res = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
+        // Removed through their verbatim names before asserting, so a failure
+        // leaves nothing the temp folder's own cleanup cannot name.
+        fs::remove_file(dotted.join("b.txt")).unwrap();
+        fs::remove_dir(&dotted).unwrap();
+        fs::remove_file(&trailing).unwrap();
+        fs::remove_file(&unpaired).unwrap();
+
+        assert_eq!(res.file_count, 3, "paths = {:?}", res.paths);
+        assert!(
+            res.paths
+                .iter()
+                .all(|p| !p.contains(r"keep.\") && !p.contains("x.txt") && !p.contains('\u{FFFD}')),
+            "paths = {:?}",
+            res.paths
+        );
+        assert_eq!(res.skipped, 3, "the refused names must be reported");
+        assert!(temp.join(r"keep\a.txt").exists());
     }
 
     #[test]

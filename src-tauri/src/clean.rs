@@ -4,7 +4,8 @@ use crate::rules::{
 };
 use crate::scan::{
     build_set, confined_root, has_reparse_ancestor, is_reparse_point, query_recycle_bin,
-    scan_rule_cancellable, to_slash, walk_roots_cancellable, Containment, RecycleQuery,
+    reopens_as_itself, scan_rule_cancellable, to_slash, walk_roots_cancellable, Containment,
+    RecycleQuery,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -305,6 +306,18 @@ fn deletable_path(
     profile_canon: &Path,
     min_age_hours: u32,
 ) -> Result<(PathBuf, u64), String> {
+    // Every call below reopens the path through Win32, which strips a
+    // trailing dot or space from each name: `keep.\a.txt` would be checked,
+    // and deleted, as `keep\a.txt` — a file the exclusions spared under its
+    // own name (`scan::reopens_as_itself`).
+    if Path::new(path).components().any(|c| match c {
+        std::path::Component::Normal(name) => !reopens_as_itself(name),
+        _ => false,
+    }) {
+        return Err(
+            "a name in the path ends in a dot or a space, or is not valid Unicode".to_string(),
+        );
+    }
     let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if is_reparse_point(&md) {
         return Err("the path has become a reparse point".to_string());
@@ -859,6 +872,26 @@ mod tests {
         let (_, size) =
             deletable_path(&f.to_string_lossy(), &profile, 0).expect("should be deletable");
         assert_eq!(size, 3);
+    }
+
+    /// Win32 strips a trailing dot or space from each name: `keep.\a.txt`
+    /// passed every check as `keep\a.txt` and deleted it, though the scan only
+    /// spared `keep` by its own name.
+    #[test]
+    fn a_name_win32_reopens_as_another_is_not_deletable() {
+        let dir = TempDir::new().unwrap();
+        let profile = std::fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir(dir.path().join("keep")).unwrap();
+        fs::write(dir.path().join(r"keep\a.txt"), b"keep").unwrap();
+        fs::write(dir.path().join("x.txt"), b"xx").unwrap();
+
+        for alias in [r"keep.\a.txt", r"keep \a.txt", "x.txt.", "x.txt "] {
+            let path = dir.path().join(alias);
+            let err = deletable_path(&path.to_string_lossy(), &profile, 0).unwrap_err();
+            assert!(err.contains("ends in a dot or a space"), "{alias}: {err}");
+        }
+        assert!(dir.path().join(r"keep\a.txt").exists());
+        assert!(dir.path().join("x.txt").exists());
     }
 
     #[test]
