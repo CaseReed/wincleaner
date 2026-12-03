@@ -61,7 +61,7 @@ vi.mock("./RulePaths", async (importOriginal) => {
 });
 
 import { toast } from "sonner";
-import { ANALYSIS_MAX_AGE_MS, CleanPanel } from "./CleanPanel";
+import { ANALYSIS_MAX_AGE_MS, CONFIRM_ARM_MS, CleanPanel } from "./CleanPanel";
 import { clickConfirm } from "@/test/confirm";
 import { I18nProvider, LANGUAGE_KEY, useI18n } from "@/i18n";
 
@@ -2194,7 +2194,7 @@ describe("CleanPanel", () => {
     act(() =>
       emitProgress({ done: 1, total: 4, rule_id: "windows.temp", label: "Temporary files", total_bytes: 1536 })
     );
-    expect(screen.getByTestId("scan-announcement")).toHaveTextContent(/^Analyse : .*, 1,5 Ko jusqu’ici$/);
+    expect(screen.getByTestId("scan-announcement")).toHaveTextContent("Analyse : 1 sur 4 règles, 1,5 Ko jusqu’ici");
   });
 
   it("stops listening for progress when it unmounts", async () => {
@@ -2429,6 +2429,41 @@ describe("CleanPanel", () => {
       expect(screen.getByTestId("scan-progress")).toHaveTextContent("Fichiers temporaires");
 
       release([]);
+    });
+
+    /// French keeps the singular for 0 and 1: "1 ignorés" and "1 fichiers"
+    /// were what the plain strings printed.
+    it("agrees the skipped and processed counts with their nouns", async () => {
+      const user = userEvent.setup();
+      api.scan.mockResolvedValue([
+        { rule_id: "windows.temp", file_count: 3, total_bytes: 3072, paths: [], skipped: 1 },
+      ]);
+      api.clean.mockImplementation(() => new Promise(() => {}));
+      window.localStorage.setItem(LANGUAGE_KEY, "fr");
+      render(
+        <I18nProvider>
+          <CleanPanel />
+        </I18nProvider>,
+      );
+      await screen.findByText("Fichiers temporaires");
+      await user.click(screen.getByRole("button", { name: /Analyser/ }));
+      expect(await screen.findByTestId("result-windows.temp")).toHaveTextContent("1 ignoré");
+      expect(screen.getByTestId("result-windows.temp")).not.toHaveTextContent("1 ignorés");
+
+      await user.click(screen.getByRole("button", { name: /^Nettoyer/ }));
+      const confirm = await screen.findByRole("button", { name: /Confirmer/ });
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + CONFIRM_ARM_MS);
+      try {
+        await user.click(confirm);
+      } finally {
+        now.mockRestore();
+      }
+      await waitFor(() => expect(api.onCleanProgress).toHaveBeenCalled());
+      act(() =>
+        emitClean({ done_rules: 0, total_rules: 1, rule_id: "windows.temp", label: "Temporary files",
+          files_deleted: 1, bytes_freed: 1024 })
+      );
+      expect(screen.getByTestId("clean-progress-files")).toHaveTextContent("1 fichier traité");
     });
   });
 });

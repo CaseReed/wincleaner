@@ -132,6 +132,19 @@ describe("buildReportText", () => {
     expect(text).toContain("Recycle Bin — 40 fichiers mesurés, 128 Mo (2 ignorés)");
   });
 
+  it("agrees each count with its noun, in French too", () => {
+    const one: ScanResult[] = [
+      { rule_id: "windows.temp", file_count: 1, total_bytes: 1024, paths: [], skipped: 1 },
+    ];
+    const data = buildReportData(RULES, one, { ...CLEAN_REPORT, deleted: 1 }, "trash", "0.7.0", GENERATED_AT);
+    const english = buildReportText(data, i18n());
+    expect(english).toContain("Temporary files — 1 file measured, 1 KB (1 skipped)");
+    expect(english).toContain("Total: 1 file processed,");
+    const french = buildReportText(data, frenchI18n());
+    expect(french).toContain("Fichiers temporaires — 1 fichier mesuré, 1 Ko (1 ignoré)");
+    expect(french).toContain("Total : 1 fichier traité,");
+  });
+
   it("renders a readable report with a total and the skipped paths", () => {
     const data = buildReportData(RULES, SCANNED, CLEAN_REPORT, "trash", "0.7.0", GENERATED_AT);
     const text = buildReportText(data, i18n());

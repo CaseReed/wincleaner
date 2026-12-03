@@ -215,7 +215,7 @@ function SandboxSection({
   onEnterSandbox?: () => void;
   onLeaveSandbox?: () => void;
 }) {
-  const { t, tx, formatCount } = useI18n();
+  const { t, tx, txn, formatCount } = useI18n();
   return (
     <>
       <p className="text-muted-foreground">{t("sandboxSection.what")}</p>
@@ -228,15 +228,19 @@ function SandboxSection({
           </p>
           <p className="text-muted-foreground">
             {tx("sandboxSection.counts", {
-              junk: <span className="font-mono tnum">{formatCount(sandbox.junk)}</span>,
-              sentinels: (
-                <span className="font-mono tnum">{formatCount(sandbox.sentinels)}</span>
-              ),
-              rules: (
-                <span className="font-mono tnum">
-                  {formatCount(sandbox.winapp2_rules)}
-                </span>
-              ),
+              junk: txn("sandboxSection.countJunk", sandbox.junk, {
+                count: <span className="font-mono tnum">{formatCount(sandbox.junk)}</span>,
+              }),
+              sentinels: txn("sandboxSection.countSentinels", sandbox.sentinels, {
+                count: <span className="font-mono tnum">{formatCount(sandbox.sentinels)}</span>,
+              }),
+              rules: txn("sandboxSection.countRules", sandbox.winapp2_rules, {
+                count: (
+                  <span className="font-mono tnum">
+                    {formatCount(sandbox.winapp2_rules)}
+                  </span>
+                ),
+              }),
             })}
           </p>
           <div className="mt-1 flex items-center gap-3">

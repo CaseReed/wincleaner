@@ -240,7 +240,7 @@ export function CleanPanel({
   operationDisabled?: boolean;
 } = {}) {
   const i18n = useI18n();
-  const { language, locale, t, tn, tx, formatBytes, formatCount } = i18n;
+  const { language, locale, t, tn, tx, txn, formatBytes, formatCount } = i18n;
   const [rules, setRules] = useState<RuleSummary[]>([]);
   /// The catalogue could not be loaded: the screen has nothing to show but
   /// that. Only `listRules` sets it.
@@ -424,11 +424,10 @@ export function CleanPanel({
       const now = Date.now();
       if (shouldAnnounce(lastScanAnnounce.current, now, step.done, step.total)) {
         lastScanAnnounce.current = now;
-        const { t, formatBytes, formatCount } = i18nRef.current;
+        const { tn, formatBytes, formatCount } = i18nRef.current;
         setAnnouncement(
-          t("announce.scanProgress", {
+          tn("announce.scanProgress", step.total, {
             done: formatCount(step.done),
-            total: formatCount(step.total),
             bytes: formatBytes(step.total_bytes),
           })
         );
@@ -465,11 +464,10 @@ export function CleanPanel({
       const now = Date.now();
       if (shouldAnnounce(lastCleanAnnounce.current, now, step.done_rules, step.total_rules)) {
         lastCleanAnnounce.current = now;
-        const { t, formatBytes, formatCount } = i18nRef.current;
+        const { tn, formatBytes, formatCount } = i18nRef.current;
         setAnnouncement(
-          t("announce.cleanProgress", {
+          tn("announce.cleanProgress", step.total_rules, {
             done: formatCount(step.done_rules),
-            total: formatCount(step.total_rules),
             bytes: formatBytes(step.bytes_freed + (step.bytes_recycled ?? 0)),
           })
         );
@@ -953,9 +951,8 @@ export function CleanPanel({
         results: null,
       });
       setAnnouncement(
-        done.cancelled ? t("operation.cancelledClean") : t("announce.cleanDone", {
+        done.cancelled ? t("operation.cancelledClean") : tn("announce.cleanDone", done.deleted, {
           bytes: formatBytes(done.freed_bytes + (done.recycled_bytes ?? 0)),
-          count: formatCount(done.deleted),
         })
       );
       if (!done.cancelled) toast.success(t("toast.cleaned", { bytes: formatBytes(done.freed_bytes + (done.recycled_bytes ?? 0)) }));
@@ -1179,7 +1176,7 @@ export function CleanPanel({
                     data-testid="clean-progress-files"
                     className="mt-1.5 text-sm text-muted-foreground"
                   >
-                    {tx("clean.filesDeleted", {
+                    {txn("clean.filesDeleted", cleanProgress?.files_deleted ?? 0, {
                       count: (
                         <span className="font-mono tnum">
                           {formatCount(cleanProgress?.files_deleted ?? 0)}
@@ -1389,32 +1386,37 @@ export function CleanPanel({
             )}
           </div>
           <p className="px-1 text-xs text-muted-foreground" role="status">
-            {t("clean.visibleCount", {
+            {tn("clean.visibleCount", rules.length, {
               visible: formatCount(grouped.reduce((sum, [, group]) => sum + group.length, 0)),
-              total: formatCount(rules.length),
             })}
           </p>
           {summary && (
             <p data-testid="rules-summary" className="px-1 text-xs text-muted-foreground">
               {tx("clean.summary", {
-                native: (
-                  <span className="font-mono tnum">{formatCount(summary.native)}</span>
-                ),
-                detected: (
-                  <span className="font-mono tnum">
-                    {formatCount(summary.winapp2_detected)}
-                  </span>
-                ),
-                retained: (
-                  <span className="font-mono tnum">
-                    {formatCount(summary.winapp2_retained)}
-                  </span>
-                ),
-                dropped: (
-                  <span className="font-mono tnum">
-                    {formatCount(summary.winapp2_dropped)}
-                  </span>
-                ),
+                native: txn("clean.summaryNative", summary.native, {
+                  count: <span className="font-mono tnum">{formatCount(summary.native)}</span>,
+                }),
+                detected: txn("clean.summaryDetected", summary.winapp2_detected, {
+                  count: (
+                    <span className="font-mono tnum">
+                      {formatCount(summary.winapp2_detected)}
+                    </span>
+                  ),
+                }),
+                retained: txn("clean.summaryRetained", summary.winapp2_retained, {
+                  count: (
+                    <span className="font-mono tnum">
+                      {formatCount(summary.winapp2_retained)}
+                    </span>
+                  ),
+                }),
+                dropped: txn("clean.summaryDropped", summary.winapp2_dropped, {
+                  count: (
+                    <span className="font-mono tnum">
+                      {formatCount(summary.winapp2_dropped)}
+                    </span>
+                  ),
+                }),
               })}
             </p>
           )}

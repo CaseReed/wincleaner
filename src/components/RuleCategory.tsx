@@ -112,7 +112,7 @@ const RuleRow = memo(function RuleRow({
           >
             {result.skipped > 0 && (
               <span className="font-mono tnum text-xs text-muted-foreground">
-                {t("rules.skipped", { count: formatCount(result.skipped) })}
+                {tn("rules.skipped", result.skipped)}
               </span>
             )}
             {/* The Recycle Bin's figures can come straight from

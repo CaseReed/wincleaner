@@ -188,9 +188,8 @@ export function SpacePanel({
       if (!pending.current) return;
       setProgress(step);
       setAnnouncement(
-        t("announce.spaceProgress", {
+        tn("announce.spaceProgress", step.total, {
           done: formatCount(step.done),
-          total: formatCount(step.total),
           bytes: formatBytes(step.total_bytes),
         }),
       );
@@ -206,7 +205,7 @@ export function SpacePanel({
       gone = true;
       stop?.();
     };
-  }, [t, formatCount, formatBytes]);
+  }, [tn, formatCount, formatBytes]);
 
   const filtered = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase(locale);
@@ -258,9 +257,8 @@ export function SpacePanel({
       if (!target) overviewMeasuredAt.current = now;
       setMeasuredAt(target?.kind === "overview" ? overviewMeasuredAt.current : now);
       setAnnouncement(
-        t("announce.spaceDone", {
+        tn("announce.spaceDone", measured.scope ? 1 : measured.roots.length, {
           bytes: formatBytes(measured.scope?.bytes ?? measured.roots.reduce((sum, r) => sum + r.bytes, 0)),
-          count: formatCount(measured.scope ? 1 : measured.roots.length),
         }),
       );
     } catch (err) {

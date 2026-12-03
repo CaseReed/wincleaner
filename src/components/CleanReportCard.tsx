@@ -9,7 +9,7 @@ export function CleanReportCard({ report, onCopyReport, onCopyReportJson }: {
   report: CleanReport; onCopyReport: () => void; onCopyReportJson: () => void;
 }) {
   const titleId = useId();
-  const { t, tx, formatBytes, formatCount } = useI18n();
+  const { t, txn, formatBytes, formatCount } = useI18n();
   return (
 <section
             data-testid="clean-report"
@@ -45,7 +45,7 @@ export function CleanReportCard({ report, onCopyReport, onCopyReportJson }: {
               </div>
             </div>
             <p className="mt-2 text-sm">
-              {tx("report.summary", {
+              {txn("report.summary", report.deleted, {
                 bytes: (
                   <span className="font-mono tnum">{formatBytes(report.freed_bytes)}</span>
                 ),
@@ -62,7 +62,7 @@ export function CleanReportCard({ report, onCopyReport, onCopyReportJson }: {
             {report.skipped.length > 0 && (
               <>
                 <h3 className="mt-4 text-xs font-medium text-muted-foreground">
-                  {tx("report.skipped", {
+                  {txn("report.skipped", report.skipped.length, {
                     count: (
                       <span className="font-mono tnum">
                         {formatCount(report.skipped.length)}

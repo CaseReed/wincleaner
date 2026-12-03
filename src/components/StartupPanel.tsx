@@ -207,7 +207,9 @@ export function StartupPanel({
 
   return (
     <Screen
-      subtitle={tn("startup.summary", entries.length, { enabled })}
+      subtitle={tn("startup.summary", entries.length, {
+        enabled: tn("startup.summaryEnabled", enabled),
+      })}
     >
       <div className="mb-5 grid grid-cols-3 gap-3">
         {([
@@ -255,7 +257,7 @@ export function StartupPanel({
         )}
       </div>
       <p className="mb-3 text-xs text-muted-foreground" role="status">
-        {t("startup.visibleCount", { visible: formatCount(visible.length), total: formatCount(entries.length) })}
+        {tn("startup.visibleCount", entries.length, { visible: formatCount(visible.length) })}
       </p>
       <div className="overflow-hidden rounded-lg border bg-card">
         <p data-testid="startup-announcement" className="sr-only" role="status" aria-live="polite">

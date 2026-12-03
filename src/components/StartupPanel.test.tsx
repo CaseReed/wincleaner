@@ -19,6 +19,7 @@ vi.mock("@/lib/api", async () => {
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
 import { StartupPanel } from "./StartupPanel";
+import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
 import { toast } from "sonner";
 
 const ENTRIES = [
@@ -47,6 +48,7 @@ const ENTRIES = [
 
 describe("StartupPanel", () => {
   beforeEach(() => {
+    localStorage.clear();
     api.listStartup.mockReset().mockResolvedValue(ENTRIES);
     api.setStartupEnabled.mockReset().mockResolvedValue(undefined);
   });
@@ -67,6 +69,13 @@ describe("StartupPanel", () => {
 
   /// A screen reader names a table before reading a cell of it; without a
   /// caption there was nothing to name.
+  it("agrees the enabled count with its own number", async () => {
+    localStorage.setItem(LANGUAGE_KEY, "fr");
+    api.listStartup.mockResolvedValue(ENTRIES.slice(0, 2));
+    render(<I18nProvider><StartupPanel /></I18nProvider>);
+    expect(await screen.findByText("2 programmes, 1 activé")).toBeInTheDocument();
+  });
+
   it("names the table", async () => {
     render(<StartupPanel />);
     expect(await screen.findByRole("table", { name: "Programs that start with your session" }))
