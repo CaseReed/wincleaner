@@ -465,6 +465,22 @@ describe("SettingsPanel — updates", () => {
       expect(await screen.findByTestId("exclusions-empty")).toBeInTheDocument();
     });
 
+    /// Entering or leaving the sandbox from this screen switches the store:
+    /// the list on screen must be the new profile's, not the one read first.
+    it("reads the store again when the sandbox is entered or left", async () => {
+      mockedExclusions.mockResolvedValueOnce([EXCLUSION]).mockResolvedValueOnce([]);
+      const { rerender } = render(<SettingsPanel />);
+      const section = await screen.findByTestId("exclusions");
+      expect(await within(section).findByText(EXCLUSION.pattern)).toBeInTheDocument();
+
+      rerender(<SettingsPanel sandbox={SANDBOX} />);
+
+      expect(await within(section).findByTestId("exclusions-empty")).toBeInTheDocument();
+      expect(within(section).queryByText(EXCLUSION.pattern)).not.toBeInTheDocument();
+      expect(mockedExclusions).toHaveBeenCalledTimes(2);
+      expect(mockedRules).toHaveBeenCalledTimes(2);
+    });
+
     it("says so when the store cannot be read, instead of showing an empty list", async () => {
       mockedExclusions.mockRejectedValue("exclusions.toml is not a valid exclusions file");
       render(<SettingsPanel />);

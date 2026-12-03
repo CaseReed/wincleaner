@@ -566,7 +566,15 @@ export function SettingsPanel({
           </Section>
 
           <Section title={t("settings.exclusions")} testId="exclusions">
-            <ExclusionsSection disabled={operationDisabled} onChange={onExclusionsChange} onBusyChange={onExclusionBusyChange} />
+            {/* Keyed by the profile: entering or leaving the sandbox from this
+                screen switches the exclusions store and the rule catalogue,
+                so the section reads both again from scratch. */}
+            <ExclusionsSection
+              key={sandbox?.root ?? "real-profile"}
+              disabled={operationDisabled}
+              onChange={onExclusionsChange}
+              onBusyChange={onExclusionBusyChange}
+            />
           </Section>
 
           <Section title={t("settings.notices")} testId="notices">
