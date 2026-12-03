@@ -914,23 +914,25 @@ static LAST_CHECK: Mutex<Option<(Instant, UpdateCheck)>> = Mutex::new(None);
 /// rate-limited, malformed...) is a transient failure, not a cached answer —
 /// caching it would make a click that failed once refuse to retry for ten
 /// seconds. A second click after a failure must reach the network again.
+///
+/// The lock is held across `check`: a second call that arrives while the
+/// first is still on the network waits for it and gets its result, rather
+/// than finding no result yet and opening a second connection.
 fn check_for_updates_with(
     state: &Mutex<Option<(Instant, UpdateCheck)>>,
     cooldown: Duration,
     now: Instant,
     check: impl FnOnce() -> Result<UpdateCheck, String>,
 ) -> Result<UpdateCheck, String> {
-    {
-        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, result)) = guard.as_ref() {
-            if now.saturating_duration_since(*at) < cooldown {
-                return Ok(result.clone());
-            }
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, result)) = guard.as_ref() {
+        if now.saturating_duration_since(*at) < cooldown {
+            return Ok(result.clone());
         }
     }
     let result = check();
     if let Ok(ok) = &result {
-        *state.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, ok.clone()));
+        *guard = Some((now, ok.clone()));
     }
     result
 }
@@ -2786,6 +2788,39 @@ mod tests {
 
         assert_eq!(first, second);
         assert_eq!(calls.get(), 1);
+    }
+
+    /// Two calls at once, the second arriving while the first is still on the
+    /// network, still make one request: the second waits and reuses it.
+    #[test]
+    fn two_overlapping_checks_make_one_request() {
+        let state: Mutex<Option<(Instant, UpdateCheck)>> = Mutex::new(None);
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let start = std::sync::Barrier::new(2);
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (1..=2)
+                .map(|n| {
+                    let (state, calls, start) = (&state, &calls, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        check_for_updates_with(
+                            state,
+                            Duration::from_secs(10),
+                            Instant::now(),
+                            || {
+                                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                std::thread::sleep(Duration::from_millis(100));
+                                fake_check(n)
+                            },
+                        )
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(results[0], results[1]);
     }
 
     /// Once the cooldown has elapsed, the next call runs `check` again.
