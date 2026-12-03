@@ -16,37 +16,74 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/// Follows fenced code blocks line by line, the CommonMark way: a fence opens
+/// on three or more backticks or tildes indented at most three spaces (a
+/// backtick fence's info string holds no backtick), and closes on a line
+/// holding only a run of the same character at least as long. The returned
+/// function says whether the line it is given belongs to a fence, delimiters
+/// included; it must see every line, in order.
+function fenceTracker() {
+  let open = null;
+  return (line) => {
+    const marker = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (open) {
+      if (
+        marker &&
+        marker[1][0] === open[0] &&
+        marker[1].length >= open.length &&
+        marker[2].trim() === ""
+      ) {
+        open = null;
+      }
+      return true;
+    }
+    if (marker && !(marker[1][0] === "`" && marker[2].includes("`"))) {
+      open = marker[1];
+      return true;
+    }
+    return false;
+  };
+}
+
 /// Returns `{ version, date, body }` for `## [<version>] - <date>` in the given
-/// changelog text. `body` is the section without its heading, trimmed, with the
-/// trailing link definitions of the last section removed. Throws with a clear
+/// changelog text, a suffix such as `[YANKED]` after the date allowed. `body`
+/// is the section without its heading, trimmed, with the trailing link
+/// definitions of the last section removed. A `## ` line inside a code fence
+/// is part of the section, not the start of the next one. Throws with a clear
 /// message when the section is missing or empty.
 export function extractSection(changelog, version) {
   // A checkout with `core.autocrlf` on carries \r\n: normalise once, so the
   // generated JSON never depends on how the repository was cloned.
   const text = changelog.replace(/\r\n/g, "\n");
   const heading = new RegExp(
-    String.raw`^## \[${escapeRegExp(version)}\][ \t]*(?:-[ \t]*(\S+))?[ \t]*$`,
-    "m",
+    String.raw`^## \[${escapeRegExp(version)}\][ \t]*(?:-[ \t]*(\S+))?(?:[ \t]+\S.*?)?[ \t]*$`,
   );
-  const match = text.match(heading);
+  const inFence = fenceTracker();
+  let match = null;
+  const lines = [];
+  for (const line of text.split("\n")) {
+    const fenced = inFence(line);
+    if (!match) {
+      if (!fenced) match = line.match(heading);
+      continue;
+    }
+    if (fenced) {
+      lines.push(line);
+      continue;
+    }
+    if (line.startsWith("## ")) break;
+    // The link definitions closing the file belong to no section: without
+    // this they would land in the body of the oldest version.
+    if (/^\[[^\]]+\]:\s/.test(line)) continue;
+    lines.push(line);
+  }
   if (!match) {
     throw new Error(
       `CHANGELOG.md has no "## [${version}]" section. Add one before releasing ${version}.`,
     );
   }
 
-  const start = match.index + match[0].length;
-  const rest = text.slice(start);
-  const next = rest.search(/^## /m);
-  let body = next === -1 ? rest : rest.slice(0, next);
-  // The link definitions closing the file belong to no section: without this
-  // they would land in the body of the oldest version.
-  body = body
-    .split("\n")
-    .filter((line) => !/^\[[^\]]+\]:\s/.test(line))
-    .join("\n")
-    .trim();
-
+  const body = lines.join("\n").trim();
   if (body === "") {
     throw new Error(`The "## [${version}]" section of CHANGELOG.md is empty.`);
   }
@@ -56,14 +93,25 @@ export function extractSection(changelog, version) {
 
 /// Strips inline markdown syntax from a fragment of text: `[text](url)` links
 /// (the URL is dropped — bare URLs are left untouched), inline code
-/// backticks, and `**bold**`/`*italic*` markers. Bold is stripped before
-/// italic so `**x**` never gets mistaken for a leftover `*x*`.
+/// backticks, and `**bold**`/`*italic*` markers. Code spans are set aside
+/// first and come back verbatim, so `*.log` inside one keeps its asterisk.
+/// An asterisk counts as emphasis only when it flanks the text it marks, as
+/// in CommonMark: `*.log and *.tmp` has no closing marker and is left alone.
+/// Bold is stripped before italic so `**x**` never gets mistaken for a
+/// leftover `*x*`.
 function stripInlineMarkdown(text) {
-  return text
+  const spans = [];
+  const masked = text.replace(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g, (_, _ticks, content) => {
+    // CommonMark drops one space on each side, so `` `x` `` can hold a backtick.
+    const inner = /^ .*[^ ].* $/.test(content) ? content.slice(1, -1) : content;
+    spans.push(inner);
+    return `\u0000${spans.length - 1}\u0000`;
+  });
+  return masked
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1");
+    .replace(/\*\*(?=\S)([^*]*?\S)\*\*/g, "$1")
+    .replace(/\*(?=\S)([^*]*?\S)\*/g, "$1")
+    .replace(/\u0000(\d+)\u0000/g, (_, index) => spans[Number(index)]);
 }
 
 /// Renders a CHANGELOG section body as plain text, for display with no
@@ -71,11 +119,17 @@ function stripInlineMarkdown(text) {
 /// upper-case line (blank line before, unless it opens the text), `- `/`* `
 /// list markers become `• ` while keeping a continuation line's own
 /// indentation untouched, inline markdown syntax is stripped per
-/// `stripInlineMarkdown`, and runs of 3+ blank lines collapse to 2. Nothing
-/// else — numbers and punctuation are left exactly as written.
+/// `stripInlineMarkdown`, and runs of 3+ blank lines collapse to 2. Fenced
+/// code blocks are copied verbatim. Nothing else — numbers and punctuation
+/// are left exactly as written.
 export function toPlainText(markdown) {
   const out = [];
+  const inFence = fenceTracker();
   for (const rawLine of markdown.split("\n")) {
+    if (inFence(rawLine)) {
+      out.push(rawLine);
+      continue;
+    }
     const heading = rawLine.match(/^#{3,4}[ \t]+(.*)$/);
     if (heading) {
       if (out.length > 0) out.push("");
