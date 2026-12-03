@@ -37,7 +37,7 @@ toml = "0.8"
 walkdir = "2"
 globset = "0.4"
 trash = "5"
-winreg = "0.52"
+winreg = "0.56"
 # Process listing only (`system`): no disk, network, component or user
 # enumeration, and no rayon pool behind `multithread`.
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
