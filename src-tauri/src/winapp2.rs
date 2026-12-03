@@ -259,9 +259,15 @@ fn map_path_with_reason(raw: &str) -> Result<String, PathDrop> {
     let path = normalize_alias(format!("{mapped}{rest}"));
     if let Some(tail) = path.strip_prefix(r"%USERPROFILE%\") {
         let first = tail.split('\\').next().unwrap_or_default();
-        if USER_DATA_SEGMENTS
-            .iter()
-            .any(|folder| folder.eq_ignore_ascii_case(first))
+        // A wildcard first segment is every folder of the profile at once:
+        // `scan.rs::pattern_roots` expands `%USERPROFILE%\*` into Documents,
+        // Desktop and Downloads as readily as into AppData, so the deny-list
+        // above would be compared with a `*` and never match. Upstream's
+        // `[GnuCash *]` reached the user's own book backups that way.
+        if first.contains('*')
+            || USER_DATA_SEGMENTS
+                .iter()
+                .any(|folder| folder.eq_ignore_ascii_case(first))
         {
             return Err(PathDrop::UserData);
         }
@@ -321,6 +327,12 @@ fn file_key_globs(value: &str) -> Result<Vec<String>, PathDrop> {
     }
     let spec_field = parts.next().unwrap_or("*.*");
     let recurse = parts.any(|flag| flag.trim().eq_ignore_ascii_case("RECURSE"));
+    // The profile root itself is fine for its own top-level files
+    // (`%UserProfile%|_viminfo`), but a recursive walk from it descends into
+    // every user-data folder the segment deny-list protects.
+    if recurse && base.eq_ignore_ascii_case("%USERPROFILE%") {
+        return Err(PathDrop::UserData);
+    }
     let specs = specs(spec_field);
     if specs.is_empty() {
         return Err(PathDrop::Other);
@@ -1067,6 +1079,39 @@ FileKey1=%AppData%\\Cafe|*.*\r
             map_path(r"%UserProfile%\AppData\Local\Foo").as_deref(),
             Some(r"%LOCALAPPDATA%\Foo")
         );
+    }
+
+    /// A wildcard first segment expands into every folder of the profile,
+    /// Documents included, and a recursive walk from the profile root reaches
+    /// them all: both are user data, whatever the spec narrows them to.
+    /// Upstream's `[GnuCash *]` is the real case: its backups live next to the
+    /// user's books, in Documents.
+    #[test]
+    fn a_wildcard_or_recursive_profile_root_is_refused() {
+        assert_eq!(map_path(r"%UserProfile%\*"), None);
+        assert_eq!(map_path(r"%UserProfile%\*\Foo"), None);
+        assert_eq!(map_path(r"%UserProfile%\Doc*\Foo"), None);
+        // A wildcard further down stays allowed: the first segment is literal.
+        assert_eq!(
+            map_path(r"%UserProfile%\.foo\*\cache").as_deref(),
+            Some(r"%USERPROFILE%\.foo\*\cache")
+        );
+
+        let src = "[GnuCash *]\nFileKey1=%UserProfile%\\*|*.gnucash.*.gnucash;translog.*.log|RECURSE\n";
+        let (converted, report) = convert_with(src, &[], &fake_env);
+        assert!(converted.is_empty());
+        assert_eq!(report.dropped_user_data, 1);
+        assert_eq!(report.user_data_keys, 1);
+
+        // The profile's own top-level files are not user data...
+        let src = "[Vim]\nFileKey1=%UserProfile%|_viminfo\n";
+        let (converted, _) = convert_with(src, &[], &fake_env);
+        assert_eq!(converted[0].rule.paths, vec![r"%USERPROFILE%\_viminfo"]);
+        // ...but the same root walked recursively is every folder under it.
+        let src = "[Logs]\nFileKey1=%UserProfile%|*.log|RECURSE\n";
+        let (converted, report) = convert_with(src, &[], &fake_env);
+        assert!(converted.is_empty());
+        assert_eq!(report.dropped_user_data, 1);
     }
 
     /// The whole key goes, and the entry with it when nothing else survives.
