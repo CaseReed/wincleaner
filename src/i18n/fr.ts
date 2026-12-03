@@ -49,6 +49,7 @@ export const fr: Dictionary = {
   "operation.cancelling": "Arrêt après l’opération en cours…",
   "operation.cancelledScan": "Analyse annulée. Relancez l’analyse avant de nettoyer.",
   "operation.cancelledClean": "Nettoyage annulé. Le rapport indique les fichiers déjà traités.",
+  "operation.cancelledSpace": "Mesure annulée. Les résultats précédents, s’il y en a, sont inchangés.",
   "operation.cancelFailed": "L’opération n’a pas pu être annulée.",
   "space.exploreNamed": "Mesurer {name}",
   "space.scope": "Éléments les plus volumineux dans {path}",

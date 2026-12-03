@@ -56,6 +56,7 @@ export const en = {
   "operation.cancelling": "Stopping after the current operation…",
   "operation.cancelledScan": "Analysis cancelled. Analyze again before cleaning.",
   "operation.cancelledClean": "Cleanup cancelled. The report shows the files already processed.",
+  "operation.cancelledSpace": "Measurement cancelled. The previous results, if any, are unchanged.",
   "operation.cancelFailed": "The operation could not be cancelled.",
   "space.exploreNamed": "Measure {name}",
   "space.scope": "Showing the largest items in {path}",

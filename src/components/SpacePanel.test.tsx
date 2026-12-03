@@ -6,6 +6,7 @@ const api = {
   spaceScan: vi.fn(),
   spaceReveal: vi.fn(),
   spaceExplore: vi.fn(),
+  cancelOperation: vi.fn(),
 };
 
 /// Set by the `onSpaceProgress` mock: plays the events Rust would emit.
@@ -15,9 +16,11 @@ vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
     ...actual,
-    spaceScan: () => api.spaceScan(),
+    spaceScan: (operationId?: string) => api.spaceScan(operationId),
     spaceReveal: (kind: string, index: number, scanId: number) => api.spaceReveal(kind, index, scanId),
-    spaceExplore: (scanId: number, kind: string, index: number) => api.spaceExplore(scanId, kind, index),
+    spaceExplore: (scanId: number, kind: string, index: number, operationId?: string) =>
+      api.spaceExplore(scanId, kind, index, operationId),
+    cancelOperation: (operationId: string) => api.cancelOperation(operationId),
     onSpaceProgress: (cb: typeof emitSpace) => {
       emitSpace = cb;
       return Promise.resolve(() => {});
@@ -83,6 +86,7 @@ describe("SpacePanel", () => {
     toastError.mockReset();
     api.spaceScan.mockReset().mockResolvedValue(RESULT);
     api.spaceReveal.mockReset().mockResolvedValue(undefined);
+    api.cancelOperation.mockReset().mockResolvedValue(true);
     api.spaceExplore.mockReset().mockImplementation((_id, kind) => Promise.resolve(kind === "overview"
       ? { ...RESULT, scan_id: 3 }
       : { ...RESULT, scan_id: 2, scope: RESULT.roots[0], files: [RESULT.files[0]] }));
@@ -232,12 +236,12 @@ describe("SpacePanel", () => {
     await measure();
     expect(screen.queryByText(localFile.path)).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Downloads" }));
-    expect(api.spaceExplore).toHaveBeenCalledWith(1, "root", 0);
+    expect(api.spaceExplore).toHaveBeenCalledWith(1, "root", 0, expect.any(String));
     await screen.findByText(localFile.path);
     await userEvent.click(screen.getByRole("button", { name: "Reveal small.txt in Explorer" }));
     expect(api.spaceReveal).toHaveBeenLastCalledWith("file", 0, 2);
     await userEvent.click(screen.getByRole("button", { name: "Measure archive" }));
-    expect(api.spaceExplore).toHaveBeenLastCalledWith(2, "folder", 0);
+    expect(api.spaceExplore).toHaveBeenLastCalledWith(2, "folder", 0, expect.any(String));
     await screen.findByTestId("space-scope");
     expect(screen.getByTestId("space-scope")).toHaveTextContent(RESULT.folders[0].path);
     expect(screen.getByTestId("space-total")).toHaveTextContent("64 B");
@@ -299,6 +303,31 @@ describe("SpacePanel", () => {
     expect(bar).toHaveAttribute("aria-valuemin", "0");
     expect(bar).toHaveAttribute("aria-valuemax", "100");
     expect(bar).toHaveAttribute("aria-valuenow", "33");
+  });
+
+  it("stops a measurement on Cancel and keeps the last result, without an error", async () => {
+    const user = userEvent.setup();
+    render(<SpacePanel />);
+    await measure();
+    let reject!: (reason: unknown) => void;
+    api.spaceScan.mockReturnValue(new Promise((_, no) => { reject = no; }));
+    api.cancelOperation.mockImplementation(async () => {
+      reject("operation-cancelled");
+      return true;
+    });
+    await user.click(screen.getByRole("button", { name: "Measure" }));
+    const operationId = api.spaceScan.mock.lastCall?.[0];
+    expect(operationId).toEqual(expect.any(String));
+
+    await user.click(screen.getByRole("button", { name: "Cancel operation" }));
+    expect(api.cancelOperation).toHaveBeenCalledWith(operationId);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Measure" })).toBeEnabled());
+    expect(screen.queryByRole("button", { name: "Cancel operation" })).toBeNull();
+    // The rows of the last complete measurement are back, and still usable.
+    expect(screen.getByTestId("space-file-0")).toBeInTheDocument();
+    expect(screen.queryByTestId("space-error")).toBeNull();
+    expect(toastError).not.toHaveBeenCalled();
+    expect(screen.getByTestId("space-announcement")).toHaveTextContent("Measurement cancelled.");
   });
 
   it("refuses to start a measurement while another engine operation is active", async () => {

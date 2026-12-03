@@ -17,11 +17,16 @@ export interface SpaceProgress { done: number; total: number; root: string; tota
 export type RevealKind = "file" | "folder";
 export type ExploreKind = "overview" | "root" | "folder";
 
-/** A fresh overview of the six known folders, with bounded rankings. */
-export function spaceScan(): Promise<SpaceResult> { return invoke("space_scan"); }
+/** A fresh overview of the six known folders, with bounded rankings.
+ *  `operationId` registers it with `cancelOperation`, like `scan` and `clean`:
+ *  a cancelled measurement rejects with `operation-cancelled` and leaves the
+ *  last result, and its row handles, valid. */
+export function spaceScan(operationId?: string): Promise<SpaceResult> {
+  return invoke("space_scan", { operationId });
+}
 /** Every result changes the generation: old row indices are refused. */
-export function spaceExplore(scanId: number, kind: ExploreKind, index: number): Promise<SpaceResult> {
-  return invoke("space_explore", { scanId, kind, index });
+export function spaceExplore(scanId: number, kind: ExploreKind, index: number, operationId?: string): Promise<SpaceResult> {
+  return invoke("space_explore", { scanId, kind, index, operationId });
 }
 export function spaceReveal(kind: RevealKind, index: number, scanId: number): Promise<void> {
   return invoke("space_reveal", { kind, index, scanId });

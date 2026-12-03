@@ -16,6 +16,7 @@ import { prefersReducedMotion } from "@/components/ReclaimGauge";
 import { useI18n, type TranslationKey } from "@/i18n";
 import { formatDate } from "@/lib/format";
 import {
+  cancelOperation,
   onSpaceProgress,
   spaceReveal,
   spaceExplore,
@@ -172,6 +173,9 @@ export function SpacePanel({
   /// second Measure: `busy` takes a render to disable the button, and a fast
   /// double click lands inside that gap.
   const pending = useRef(false);
+  /// The id Cancel reaches the running measurement by; null between them.
+  const activeOperation = useRef<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const overviewMeasuredAt = useRef<Date | null>(null);
   const inSandbox = sandbox !== null;
   const selectedRoot = result?.scope ? result.roots.findIndex((root) => root.path === result.scope?.path) : -1;
@@ -243,6 +247,9 @@ export function SpacePanel({
   async function onMeasure(target?: { kind: ExploreKind; index: number }) {
     if (pending.current || operationDisabled) return;
     pending.current = true;
+    const operationId = crypto.randomUUID();
+    activeOperation.current = operationId;
+    setCancelling(false);
     setBusy(true);
     onBusyChange?.(true);
     setError(null);
@@ -250,8 +257,8 @@ export function SpacePanel({
     setAnnouncement(t("announce.measuring"));
     try {
       const measured = target && result
-        ? await spaceExplore(result.scan_id, target.kind, target.index)
-        : await spaceScan();
+        ? await spaceExplore(result.scan_id, target.kind, target.index, operationId)
+        : await spaceScan(operationId);
       setResult(measured);
       const now = new Date();
       if (!target) overviewMeasuredAt.current = now;
@@ -262,12 +269,31 @@ export function SpacePanel({
         }),
       );
     } catch (err) {
-      setError(String(err));
-      setAnnouncement(t("space.error"));
+      if (String(err).includes("operation-cancelled")) {
+        // A stop the user asked for, not a failure: the back end keeps the
+        // last result, so its rows and their Explorer handles stay valid.
+        setAnnouncement(t("operation.cancelledSpace"));
+      } else {
+        setError(String(err));
+        setAnnouncement(t("space.error"));
+      }
     } finally {
+      activeOperation.current = null;
+      setCancelling(false);
       pending.current = false;
       setBusy(false);
       onBusyChange?.(false);
+    }
+  }
+
+  async function requestCancel() {
+    const id = activeOperation.current;
+    if (!id || cancelling) return;
+    setCancelling(true);
+    try {
+      await cancelOperation(id);
+    } catch (err) {
+      if (activeOperation.current === id) { setCancelling(false); toastError(err, t, "operation.cancelFailed"); }
     }
   }
 
@@ -364,6 +390,14 @@ export function SpacePanel({
                   t("space.measuring")
                 )}
               </p>
+              <Button
+                variant="outline"
+                className="self-start"
+                disabled={cancelling}
+                onClick={() => void requestCancel()}
+              >
+                {t(cancelling ? "operation.cancelling" : "operation.cancel")}
+              </Button>
             </div>
           ) : result ? (
             <ul className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
