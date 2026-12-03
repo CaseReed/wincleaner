@@ -15,10 +15,10 @@
 //!    carries no account name. A path under none of the four is refused.
 //!    `%TEMP%` is skipped when it lies under `%LOCALAPPDATA%`: it changes with
 //!    the logon session (`pattern_for`).
-//! 3. **It fails closed.** A stored file that cannot be read or parsed aborts
-//!    the scan and the clean (`load`), it never degrades to "no exclusions" —
-//!    the failure mode of a silently ignored exclusion is deleting the very
-//!    file the user asked to keep.
+//! 3. **It fails closed.** A stored file that cannot be read or parsed, or
+//!    that is empty, aborts the scan and the clean (`load`), it never
+//!    degrades to "no exclusions" — the failure mode of a silently ignored
+//!    exclusion is deleting the very file the user asked to keep.
 
 use crate::rules::{EnvLookup, Rule, ALLOWED_VARS};
 use serde::{Deserialize, Serialize};
@@ -45,10 +45,17 @@ pub struct Exclusion {
     pub added: String,
 }
 
+/// The format `save` writes, as the `version` key at the top of the file.
+const STORE_VERSION: u32 = 1;
+
+/// The file as stored. Both keys are optional to serde so `load` can tell a
+/// legacy store from an empty or truncated one and refuse the latter itself.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ExclusionFile {
-    #[serde(default)]
-    exclusion: Vec<Exclusion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exclusion: Option<Vec<Exclusion>>,
 }
 
 /// Days to `(year, month, day)`, proleptic Gregorian (Howard Hinnant's
@@ -229,6 +236,14 @@ pub fn store_path(sandbox_root: Option<&Path>) -> Result<PathBuf, String> {
 /// Reads the store. A missing file is an empty list — that is the first-run
 /// state, not a failure. Anything else (unreadable, malformed) is an error the
 /// caller must propagate: see the fail-closed note at the top of this module.
+///
+/// A file that exists must also say what it is. It is accepted when it holds
+/// `version = 1`, which `save` writes at the top of every store, or — a store
+/// from before that header — when it holds the `exclusion` key, which every
+/// earlier `save` wrote, as `exclusion = []` for an empty list. A file with
+/// neither key (zero bytes, blanks, comments only) is what an interrupted
+/// write leaves behind, not a list the user emptied, and is refused. So is a
+/// `version` this build does not know.
 pub fn load(path: &Path) -> Result<Vec<Exclusion>, String> {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -237,7 +252,18 @@ pub fn load(path: &Path) -> Result<Vec<Exclusion>, String> {
     };
     let parsed: ExclusionFile = toml::from_str(&raw)
         .map_err(|err| format!("{} is not a valid exclusions file: {err}", path.display()))?;
-    Ok(parsed.exclusion)
+    match (parsed.version, parsed.exclusion) {
+        (Some(STORE_VERSION), list) => Ok(list.unwrap_or_default()),
+        (Some(other), _) => Err(format!(
+            "{} is version {other} of the exclusions file, which this build cannot read",
+            path.display()
+        )),
+        (None, Some(list)) => Ok(list),
+        (None, None) => Err(format!(
+            "{} is empty or truncated: it is not a valid exclusions file",
+            path.display()
+        )),
+    }
 }
 
 /// Writes the store atomically: a full temporary file next to the target, then
@@ -249,7 +275,8 @@ pub fn load(path: &Path) -> Result<Vec<Exclusion>, String> {
 /// Windows, so the destination is replaced rather than the call failing.
 pub fn save(path: &Path, exclusions: &[Exclusion]) -> Result<(), String> {
     let body = toml::to_string_pretty(&ExclusionFile {
-        exclusion: exclusions.to_vec(),
+        version: Some(STORE_VERSION),
+        exclusion: Some(exclusions.to_vec()),
     })
     .map_err(|err| format!("the exclusions cannot be serialised: {err}"))?;
     crate::paths::write_atomically(path, &body)
@@ -465,6 +492,64 @@ mod tests {
         std::fs::write(&path, "this is not = = toml").unwrap();
         let err = load(&path).unwrap_err();
         assert!(err.contains("not a valid exclusions file"), "{err}");
+    }
+
+    /// What an interrupted write leaves behind is not "no exclusions": a store
+    /// that says nothing at all fails closed like a corrupt one.
+    #[test]
+    fn an_empty_or_blank_store_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EXCLUSIONS_FILE);
+        for body in ["", "\r\n  \r\n", "# nothing but a comment\n"] {
+            std::fs::write(&path, body).unwrap();
+            let err = load(&path).unwrap_err();
+            assert!(err.contains("empty or truncated"), "{body:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_store_of_an_unknown_version_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EXCLUSIONS_FILE);
+        std::fs::write(&path, "version = 2\nexclusion = []\n").unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(err.contains("version 2"), "{err}");
+    }
+
+    /// Stores written before the header keep loading: the struct below is
+    /// the one every earlier `save` serialised, empty list included.
+    #[test]
+    fn a_store_written_before_the_version_header_still_loads() {
+        #[derive(Serialize)]
+        struct Legacy {
+            exclusion: Vec<Exclusion>,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EXCLUSIONS_FILE);
+        let list = vec![Exclusion {
+            rule_id: "windows.temp".to_string(),
+            pattern: r"%TEMP%\keep\**".to_string(),
+            added: "2026-09-12".to_string(),
+        }];
+        for legacy in [list.clone(), Vec::new()] {
+            let body = toml::to_string_pretty(&Legacy {
+                exclusion: legacy.clone(),
+            })
+            .unwrap();
+            assert!(!body.contains("version"), "{body}");
+            std::fs::write(&path, &body).unwrap();
+            assert_eq!(load(&path).unwrap(), legacy, "{body}");
+        }
+    }
+
+    #[test]
+    fn save_writes_the_version_header_even_for_an_empty_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(EXCLUSIONS_FILE);
+        save(&path, &[]).unwrap();
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(body.starts_with("version = 1"), "{body}");
+        assert!(load(&path).unwrap().is_empty());
     }
 
     #[test]

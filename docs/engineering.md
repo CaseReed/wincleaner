@@ -70,8 +70,14 @@ repository root.
   named above (or `<sandbox root>\exclusions.toml` while a sandbox is active,
   so a sandbox never reads the user's real list) that is absent is an empty
   list, but one that exists and cannot be read or parsed makes scan and clean
-  **error**, never proceed as if nothing were excluded. Written atomically:
-  temporary file, then rename over the target. `commands::update_exclusions_in`
+  **error**, never proceed as if nothing were excluded. So does one that
+  exists but says nothing: `save` writes `version = 1` at the top of every
+  store, and `load` accepts a file holding that header, or — a store from
+  before the header — the `exclusion` key every earlier `save` wrote
+  (`exclusion = []` for an empty list). Zero bytes, blanks or comments only
+  are what an interrupted write leaves and are refused, as is an unknown
+  `version`. Written atomically: temporary file flushed with `sync_all`, then
+  rename over the target. `commands::update_exclusions_in`
   holds the active-profile mutex through the whole load-modify-save transaction,
   so concurrent edits cannot overwrite each other or change stores mid-write.
 - The Recycle Bin measurement cache (`src-tauri/src/recycle_cache.rs`,
