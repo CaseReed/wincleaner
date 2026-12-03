@@ -233,7 +233,7 @@ ecycle-bin` instead
   `*.nupkg`). One table, one reason per line — never a heuristic on directory
   names. Refused keys are counted by `app_content_keys` (outside `dropped()`),
   entries left with no `FileKey` by `dropped_app_content`.
-- The nine curated native rules take precedence: a converted Winapp2 rule
+- The ten curated native rules take precedence: a converted Winapp2 rule
   whose paths overlap a native rule is dropped at conversion time
   (`dropped_overlap`), never counted or deleted twice.
 - A Winapp2 rule is shown only when its `Detect`/`DetectFile` key matches on

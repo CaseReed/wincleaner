@@ -62,7 +62,7 @@ message):
   glob (a `[` in an account name previously escaped the profile);
 - `id` unique, `risk` within the enumeration.
 
-The nine current rules, all within the user profile:
+The ten current rules, all within the user profile:
 
 | Category | Rule id | Label | Default | Risk |
 | --- | --- | --- | --- | --- |
@@ -75,6 +75,7 @@ The nine current rules, all within the user profile:
 | Browsers | `edge.cache` | Microsoft Edge cache | Checked | Low |
 | Browsers | `chrome.cache` | Google Chrome cache | Checked | Low |
 | Browsers | `firefox.cache` | Mozilla Firefox cache (multiple profiles via the `Profiles\*\cache2` glob) | Checked | Low |
+| Applications | `npm.cache` | npm cache (`%LOCALAPPDATA%\npm-cache`) | Checked | Low |
 
 `windows.crash-dumps` replaced an earlier `windows.user-logs` rule that also
 listed `%LOCALAPPDATA%\Temp\*.log` — a strict subset of `windows.temp` on a

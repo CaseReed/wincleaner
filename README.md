@@ -11,7 +11,7 @@ click Check for updates or enable automatic checks (off by default).
 
 ## Features
 
-- **Nine audited built-in rules**, all declared in a single readable file
+- **Ten audited built-in rules**, all declared in a single readable file
   (`src-tauri/rules.toml`) — nothing is hidden in the code.
 - **Measure before you delete.** Analyze reports the reclaimable size per rule,
   with the exact list of files it would touch.
@@ -39,7 +39,7 @@ click Check for updates or enable automatic checks (off by default).
 
 ## What it cleans
 
-Nine built-in rules across three categories, plus community rules converted
+Ten built-in rules across three categories, plus community rules converted
 from [Winapp2](https://github.com/MoscaDotTo/Winapp2): each one is shown only
 when the application it targets is detected on the machine, always carries the
 **medium risk** badge, and is **never checked by default**. When a converted
