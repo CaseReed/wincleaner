@@ -464,7 +464,6 @@ describe("CleanPanel", () => {
 
       await waitFor(() => expect(api.addExclusion).toHaveBeenCalled());
       expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeInTheDocument();
-      expect(screen.queryByTestId("stale-windows.temp")).toBeNull();
     });
 
     /// Excluding a rule's own root would empty the rule while its checkbox

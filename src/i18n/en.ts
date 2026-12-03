@@ -50,7 +50,6 @@ export const en = {
   "operation.cancelling": "Stopping after the current operation…",
   "operation.cancelledScan": "Analysis cancelled. Analyze again before cleaning.",
   "operation.cancelledClean": "Cleanup cancelled. The report shows the files already processed.",
-  "space.explore": "Explore folder",
   "space.exploreNamed": "Measure {name}",
   "space.scope": "Showing the largest items in {path}",
   "analysis.stale": "The preview has changed. Analyze again before cleaning.",
@@ -98,10 +97,6 @@ export const en = {
   "clean.reclaimable": "Reclaimable",
   "clean.filesDeleted": "{count} files processed",
   "clean.moreUnchecked": "{bytes} more in unchecked rules",
-  "clean.moreUncheckedUpTo": "Up to {bytes} more in unchecked rules",
-  "clean.upTo": "up to {bytes}",
-  "clean.upToNote":
-    "Still counts files excluded since the last Analyze: analyze again for the exact figure.",
   "clean.sortBySize": "Sort by size",
   "clean.analyze": "Analyze",
   "clean.analyzing": "Analyzing…",
@@ -122,7 +117,6 @@ export const en = {
   "clean.scanFailed": "The analysis could not be completed.",
   "clean.scanBusy":
     "The analysis did not start: another operation is still running. Wait for it to finish, then try again.",
-  "clean.scanPrevious": "The figures shown are still those of the previous analysis.",
   "clean.cleanFailed":
     "The cleanup did not complete. Some files may already have been removed: analyze again before cleaning.",
   "clean.cleanBusy":
@@ -185,7 +179,6 @@ export const en = {
 
   // Confirmation
   "confirm.title": "Clean {bytes} in {mode} mode?",
-  "confirm.titleUpTo": "Clean up to {bytes} in {mode} mode?",
   "confirm.irreversible": "No way back: {rules}.",
   "confirm.reversible": "Everything goes to the recycle bin and stays recoverable.",
   "confirm.confirm": "Confirm cleanup",
@@ -235,12 +228,8 @@ export const en = {
   "rules.showPathsOf": "Show the paths of {label}",
   "rules.hidePathsOf": "Hide the paths of {label}",
   "rules.pathsOf": "Paths of {label}",
-  "rules.excludeFile": "Exclude this file",
-  "rules.excludeFolder": "Exclude its folder",
   "rules.excludeFileOf": "Exclude {path} from {label}",
   "rules.excludeFolderOf": "Exclude the folder holding {path} from {label}",
-  "rules.excluded": "Excluded — it will no longer be cleaned",
-  "rules.staleCounts": "Still counts the excluded files: analyze again for the exact size.",
   "rules.winapp2Attribution":
     "Some of the rules in this category are community rules from Winapp2 (CC-BY-SA 4.0) — {url}",
 

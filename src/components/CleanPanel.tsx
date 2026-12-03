@@ -86,10 +86,6 @@ export interface CleanSession {
   /// `null` until `listRules` has answered and the defaults have been applied.
   /// Once set it is the user's, and a remount must not overwrite it.
   selected: Set<string> | null;
-  /// Rows hidden since the last Analyze, by index, per rule. Travels with
-  /// `results`: the index is the handle the back end resolves to a path, so
-  /// the two are only meaningful together.
-  excluded: Map<string, Set<number>>;
 }
 
 export const emptyCleanSession: CleanSession = {
@@ -100,7 +96,6 @@ export const emptyCleanSession: CleanSession = {
   reportGeneratedAt: null,
   reportMode: null,
   selected: null,
-  excluded: new Map(),
 };
 
 /// One shared empty set, so "nothing ticked yet" keeps a stable identity
@@ -259,7 +254,7 @@ export function CleanPanel({
   const ownState = useState<CleanSession>(emptyCleanSession);
   const [session, setSession] =
     ownedSession && onSessionChange ? [ownedSession, onSessionChange] : ownState;
-  const { results, report, reportRules, reportGeneratedAt, reportMode, excluded } = session;
+  const { results, report, reportRules, reportGeneratedAt, reportMode } = session;
   const selected = session.selected ?? NOTHING_SELECTED;
   /// Every write to the session goes through this or through `setSession`, so
   /// the panel never keeps a second copy of what the parent owns.
@@ -737,7 +732,7 @@ export function CleanPanel({
     setAnnouncement(t("clean.excluding"));
     try {
       const added = await addExclusion(ruleId, index, scope, resultById.get(ruleId)?.scan_id, global);
-      patch({ results: null, analyzedAt: null, excluded: new Map() });
+      patch({ results: null, analyzedAt: null });
       setOpenPaths(new Set());
       toast.success(t("exclusions.added", { pattern: added.pattern }));
     } catch (err) {
@@ -837,7 +832,7 @@ export function CleanPanel({
     activeOperation.current = operationId;
     setCancelling(false);
     onBusyChange?.(true);
-    patch({ report: null, results: null, analyzedAt: null, excluded: new Map() });
+    patch({ report: null, results: null, analyzedAt: null });
     setOperationError(null);
     setVerdict(null);
     setVerdictError(null);
@@ -857,10 +852,7 @@ export function CleanPanel({
       .catch(() => setBrowsers([]));
     try {
       const measured = await scan(availableRules.map((r) => r.id), operationId);
-      // A fresh analysis already has the exclusions applied, so nothing is
-      // left to hide — and the old indices point into a list that no longer
-      // exists.
-      patch({ results: measured, analyzedAt: new Date(), excluded: new Map() });
+      patch({ results: measured, analyzedAt: new Date() });
       const checked = measured.filter((r) => selected.has(r.rule_id));
       const summary = measured.length ? await scanSelection(measured[0].scan_id, checked.map((r) => r.rule_id)) : { total_bytes: 0 };
       setAnnouncement(
@@ -1438,7 +1430,6 @@ export function CleanPanel({
               onToggleCategory={() => toggleCategory(category, open)}
               onToggleRule={toggleRule}
               onTogglePaths={togglePaths}
-              excluded={excluded}
               onExclude={excludePath}
               disabled={busy}
               onSelectCategory={() => selectCategory(catRules)}

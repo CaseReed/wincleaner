@@ -33,7 +33,6 @@ export function RuleCategory({
   open,
   selected,
   openPaths,
-  excluded,
   onToggleCategory,
   onToggleRule,
   onTogglePaths,
@@ -49,11 +48,6 @@ export function RuleCategory({
   open: boolean;
   selected: Set<string>;
   openPaths: Set<string>;
-  /// Indices, per rule id, that the user has excluded since the last analysis.
-  /// Rows are hidden rather than spliced out: the index IS the handle the back
-  /// end resolves to a path, so removing an entry from `result.paths` would
-  /// shift every later index onto the wrong file.
-  excluded: Map<string, Set<number>>;
   onToggleCategory: () => void;
   onToggleRule: (id: string) => void;
   onTogglePaths: (id: string) => void;
@@ -128,11 +122,6 @@ export function RuleCategory({
         {open && catRules.map((rule, index) => {
               const result = resultById.get(rule.id);
               const unavailable = rule.unavailable_reason;
-              // The file count drops by what was just excluded; the byte total
-              // does NOT. A scan result carries no per-file size, so there is
-              // nothing to subtract — inventing one would be worse than saying
-              // the figure is stale, which is what the hint below does.
-              const justExcluded = excluded.get(rule.id)?.size ?? 0;
               const label = ruleLabel(rule, language);
               const description = ruleDescription(rule, language);
               return (
@@ -197,21 +186,13 @@ export function RuleCategory({
                             {t("rules.cached")}
                           </span>
                         )}
-                        <span
-                          className={cn(
-                            "w-24 text-right font-mono tnum text-sm",
-                            justExcluded > 0 && "text-muted-foreground",
-                          )}
-                        >
+                        <span className="w-24 text-right font-mono tnum text-sm">
                           {formatBytes(result.total_bytes)}
                         </span>
                         <span className="w-20 text-right font-mono tnum text-sm text-muted-foreground">
-                          {/* One index per excluded row, and `file_count` is
-                              that same list's length, so this cannot go
-                              negative. */}
-                          {formatCount(result.file_count - justExcluded)}
+                          {formatCount(result.file_count)}
                           <span className="sr-only">
-                            {tn("rules.filesSr", result.file_count - justExcluded)}
+                            {tn("rules.filesSr", result.file_count)}
                           </span>
                         </span>
                       </div>
@@ -223,14 +204,6 @@ export function RuleCategory({
                       className="px-4 pb-3 pl-11 text-xs text-muted-foreground"
                     >
                       {t("rules.unavailable", { reason: unavailable })}
-                    </p>
-                  )}
-                  {justExcluded > 0 && (
-                    <p
-                      data-testid={`stale-${rule.id}`}
-                      className="px-4 pb-3 pl-11 text-xs text-muted-foreground"
-                    >
-                      {t("rules.staleCounts")}
                     </p>
                   )}
                   {rule.kind === "recycle-bin" && (

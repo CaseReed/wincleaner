@@ -258,7 +258,6 @@ function AppBody() {
             ...previous,
             results: null,
             analyzedAt: null,
-            excluded: new Map(),
           }))}
         />
       )}
