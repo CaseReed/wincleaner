@@ -135,11 +135,12 @@ repository root.
   root that reached them, deepest first. A candidate must match the rule's
   include globs and no exclusion, tested against the folder itself as well
   (`dir/`, so a Folder exclusion `dir\**` keeps `dir`), be a real directory
-  with no reparse point on it or above it, and pass the rule's age guard on
-  its own current timestamp; `remove_dir` then fails on anything non-empty.
-  An empty folder this run did not empty is never touched. Deleting a file
-  restamps its folder, so an age-gated rule (`windows.temp`) keeps the
-  folders it empties, and no later run removes them.
+  with no reparse point on it or above it, and pass the rule's age guard;
+  `remove_dir` then fails on anything non-empty. An empty folder this run did
+  not empty is never touched. Deleting a file restamps its folder, so the age
+  guard reads each candidate's timestamp before the run deletes anything
+  (`clean.rs::folders_old_enough`): under `windows.temp` a folder nothing had
+  touched for 24 hours goes once this run empties it, and a fresher one stays.
 - A native rule may set `label_fr`, `description_fr` and `category_fr`
   (`Option<String>`, serde default): the French name, warning and category
   shown when the interface is French. `src/lib/rule-i18n.ts` is the one place

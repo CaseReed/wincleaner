@@ -7,6 +7,7 @@ use crate::scan::{
     scan_rule_cancellable, to_slash, walk_roots_cancellable, RecycleQuery,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,54 +348,21 @@ fn deletable_path(
     Ok((real, md.len()))
 }
 
-/// Removes the directories this run has just emptied.
-///
-/// Only the folders that held a file deleted by this run are tried
-/// (`deleted`, scanned paths): each parent of such a file, up to but never
-/// including the walk root that reached it, deepest first so that a folder
-/// emptied by the removal of its last subfolder comes after it. No tree is
-/// walked: an empty folder this run did not empty — one an application has
-/// just created in `%TEMP%`, say — is never a candidate, and neither is
-/// anything inside a reparse point the scan did not enter.
-///
-/// A candidate must still match the rule patterns (the sweep has the scope of
-/// the rule, never wider) and no exclusion: an exclusion is tested against the
-/// folder itself as well as against its contents, so a Folder exclusion
-/// `dir\**` keeps `dir`. It must be a real directory with no reparse point on
-/// it or above it — `remove_dir` on a junction erases the link — and pass the
-/// rule's age guard on its own modification time. `remove_dir`, rather than
-/// `remove_dir_all`, makes the operation safe by construction: a non-empty
-/// directory fails the call, which is ignored. An empty directory holds no
-/// data, so the pass runs in both deletion modes.
-///
-/// The age guard reads the time as it stands after the deletions, which
-/// restamp the folder they emptied: under an age-gated rule (`windows.temp`)
-/// that folder is kept, and no later run removes it either, since none will
-/// delete a file in it again.
-fn remove_emptied_directories(
-    deleted: &[String],
-    patterns: &[String],
-    excludes: &[String],
-    profile_canon: &Path,
-    min_age_hours: u32,
-    cancellation: &Cancellation,
-) -> Result<(), RuleError> {
-    if deleted.is_empty() {
-        return Ok(());
-    }
-    let include = build_set(patterns)?;
-    let exclude = build_set(excludes)?;
-    // Each root as a case-folded `root/` prefix: a candidate lies strictly
-    // below it.
-    let roots: Vec<String> = walk_roots_cancellable(patterns, cancellation)
+/// The walk roots of a rule as case-folded `root/` prefixes: a folder the
+/// sweep may try lies strictly below one.
+fn sweep_roots(patterns: &[String], cancellation: &Cancellation) -> Vec<String> {
+    walk_roots_cancellable(patterns, cancellation)
         .into_iter()
         .map(|root| format!("{}/", root.path.to_lowercase()))
-        .collect();
-    // Case-folded slash form -> the folder as walked. One spelling per folder,
-    // whatever spelling of it each file was reached under.
-    let mut candidates: std::collections::HashMap<String, PathBuf> =
-        std::collections::HashMap::new();
-    for path in deleted {
+        .collect()
+}
+
+/// The parents of `paths` strictly below the walk root that reached each,
+/// keyed on their case-folded slash form and holding the folder as walked:
+/// one spelling per folder, whatever spelling each file was reached under.
+fn parent_folders(paths: &[String], roots: &[String]) -> HashMap<String, PathBuf> {
+    let mut folders: HashMap<String, PathBuf> = HashMap::new();
+    for path in paths {
         let folded = to_slash(path).to_lowercase();
         let Some(root) = roots.iter().find(|root| folded.starts_with(root.as_str())) else {
             continue;
@@ -404,20 +372,90 @@ fn remove_emptied_directories(
             let key = to_slash(&current.to_string_lossy()).to_lowercase();
             // At the root, or already reached from another file with all its
             // ancestors.
-            if !key.starts_with(root.as_str()) || candidates.contains_key(&key) {
+            if !key.starts_with(root.as_str()) || folders.contains_key(&key) {
                 break;
             }
-            candidates.insert(key, current.to_path_buf());
+            folders.insert(key, current.to_path_buf());
             dir = current.parent();
         }
     }
-    let mut candidates: Vec<(String, PathBuf)> = candidates.into_iter().collect();
+    folders
+}
+
+/// The folders the rule's age guard lets the sweep remove, read before the run
+/// deletes anything: deleting a file restamps its folder, so read afterwards
+/// every folder the run emptied would look new. Among the parents of the
+/// listed files, those whose own modification time was old enough (keys of
+/// `parent_folders`); `None` when the rule has no age guard.
+fn folders_old_enough(
+    paths: &[String],
+    roots: &[String],
+    min_age_hours: u32,
+) -> Option<HashSet<String>> {
+    if min_age_hours == 0 {
+        return None;
+    }
+    let now = std::time::SystemTime::now();
+    Some(
+        parent_folders(paths, roots)
+            .into_iter()
+            .filter(|(_, dir)| {
+                let modified = std::fs::symlink_metadata(dir)
+                    .ok()
+                    .and_then(|md| md.modified().ok());
+                meets_min_age(min_age_hours, modified, now)
+            })
+            .map(|(key, _)| key)
+            .collect(),
+    )
+}
+
+/// Removes the directories this run has just emptied.
+///
+/// Only the folders that held a file deleted by this run are tried
+/// (`deleted`, scanned paths): each parent of such a file, up to but never
+/// including the walk root that reached it (`roots`, from `sweep_roots`),
+/// deepest first so that a folder emptied by the removal of its last
+/// subfolder comes after it. No tree is walked: an empty folder this run did
+/// not empty — one an application has just created in `%TEMP%`, say — is
+/// never a candidate, and neither is anything inside a reparse point the scan
+/// did not enter.
+///
+/// A candidate must still match the rule patterns (the sweep has the scope of
+/// the rule, never wider) and no exclusion: an exclusion is tested against the
+/// folder itself as well as against its contents, so a Folder exclusion
+/// `dir\**` keeps `dir`. Under an age-gated rule it must be in `old_enough`
+/// (`folders_old_enough`, read before the deletions): a folder nothing had
+/// touched for the rule's age goes once this run empties it, a fresh one
+/// stays. It must be a real directory with no reparse point on it or above
+/// it — `remove_dir` on a junction erases the link. `remove_dir`, rather than
+/// `remove_dir_all`, makes the operation safe by construction: a non-empty
+/// directory fails the call, which is ignored. An empty directory holds no
+/// data, so the pass runs in both deletion modes.
+fn remove_emptied_directories(
+    deleted: &[String],
+    roots: &[String],
+    patterns: &[String],
+    excludes: &[String],
+    profile_canon: &Path,
+    old_enough: Option<&HashSet<String>>,
+    cancellation: &Cancellation,
+) -> Result<(), RuleError> {
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    let include = build_set(patterns)?;
+    let exclude = build_set(excludes)?;
+    let mut candidates: Vec<(String, PathBuf)> =
+        parent_folders(deleted, roots).into_iter().collect();
     candidates.sort_by_key(|(key, _)| std::cmp::Reverse(key.matches('/').count()));
 
-    let now = std::time::SystemTime::now();
-    for (_, dir) in candidates {
+    for (key, dir) in candidates {
         if cancellation.is_cancelled() {
             break;
+        }
+        if old_enough.is_some_and(|old| !old.contains(&key)) {
+            continue;
         }
         let slash = to_slash(&dir.to_string_lossy());
         if !include.is_match(&slash)
@@ -429,11 +467,7 @@ fn remove_emptied_directories(
         let Ok(md) = std::fs::symlink_metadata(&dir) else {
             continue;
         };
-        if !md.is_dir()
-            || is_reparse_point(&md)
-            || !meets_min_age(min_age_hours, md.modified().ok(), now)
-            || has_reparse_ancestor(&dir, profile_canon)
-        {
+        if !md.is_dir() || is_reparse_point(&md) || has_reparse_ancestor(&dir, profile_canon) {
             continue;
         }
         let _ = std::fs::remove_dir(&dir);
@@ -561,8 +595,10 @@ pub fn clean_rule_with_trash_cancellable(
     let mut report = CleanReport::default();
     let mut pending: Vec<Approved> = Vec::new();
     // Scanned paths of the files this run removed: the sweep tries only the
-    // folders they leave.
+    // folders they leave, and judges their age as it was before this point.
     let mut deleted_paths: Vec<String> = Vec::new();
+    let roots = sweep_roots(&patterns, cancellation);
+    let old_enough = folders_old_enough(&scan.paths, &roots, rule.min_age_hours);
 
     for path in &scan.paths {
         if cancellation.is_cancelled() {
@@ -630,10 +666,11 @@ pub fn clean_rule_with_trash_cancellable(
     if !report.cancelled {
         remove_emptied_directories(
             &deleted_paths,
+            &roots,
             &patterns,
             &excludes,
             &profile_canon,
-            rule.min_age_hours,
+            old_enough.as_ref(),
             cancellation,
         )?;
     }
@@ -1645,10 +1682,11 @@ mod tests {
 
         remove_emptied_directories(
             &[gone],
+            &sweep_roots(&patterns, &Cancellation::default()),
             &patterns,
             &excludes,
             &profile,
-            0,
+            None,
             &Cancellation::default(),
         )
         .unwrap();
@@ -1677,10 +1715,11 @@ mod tests {
 
         remove_emptied_directories(
             &[gone],
+            &sweep_roots(&patterns, &Cancellation::default()),
             &patterns,
             &[],
             &profile,
-            0,
+            None,
             &Cancellation::default(),
         )
         .unwrap();
@@ -1695,22 +1734,40 @@ mod tests {
         );
     }
 
-    /// Deleting a file restamps its folder, and the age guard reads that
-    /// stamp: an age-gated rule keeps the folder it has just emptied.
-    #[test]
-    fn an_age_gated_rule_keeps_the_folder_it_emptied() {
-        let dir = TempDir::new().unwrap();
-        let temp = dir.path().join(r"AppData\Local\Temp");
-        fs::create_dir_all(temp.join("old")).unwrap();
-        let file = temp.join(r"old\f.txt");
-        fs::write(&file, b"junk").unwrap();
+    /// Sets a file's or a folder's modification time two days back.
+    /// `FILE_FLAG_BACKUP_SEMANTICS` is what opens a directory, and
+    /// `FILE_WRITE_ATTRIBUTES` all `set_modified` needs.
+    fn age_two_days(path: &Path) {
+        use std::os::windows::fs::OpenOptionsExt;
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
-        fs::File::options()
-            .write(true)
-            .open(&file)
+        fs::OpenOptions::new()
+            .access_mode(0x100)
+            .custom_flags(0x0200_0000)
+            .open(path)
             .unwrap()
             .set_modified(old)
             .unwrap();
+    }
+
+    /// Deleting a file restamps its folder, so the age guard reads each
+    /// folder's time from before the run deleted anything. A folder nothing
+    /// had touched for the rule's age goes once the run empties it, nested
+    /// ones included; a folder touched recently stays even though its old
+    /// file went. Read after the deletions, the guard kept both.
+    #[test]
+    fn an_age_gated_rule_removes_an_old_folder_it_emptied_and_keeps_a_fresh_one() {
+        let dir = TempDir::new().unwrap();
+        let temp = dir.path().join(r"AppData\Local\Temp");
+        fs::create_dir_all(temp.join(r"old\inner")).unwrap();
+        fs::create_dir_all(temp.join("fresh")).unwrap();
+        let in_old = temp.join(r"old\inner\f.txt");
+        let in_fresh = temp.join(r"fresh\f.txt");
+        fs::write(&in_old, b"junk").unwrap();
+        fs::write(&in_fresh, b"junk").unwrap();
+        age_two_days(&in_old);
+        age_two_days(&in_fresh);
+        age_two_days(&temp.join(r"old\inner"));
+        age_two_days(&temp.join("old"));
         let lookup = lookup_for(dir.path());
         let mut rule = temp_rule(Risk::Low);
         rule.min_age_hours = 24;
@@ -1725,9 +1782,16 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(report.deleted, 1);
-        assert!(!file.exists());
-        assert!(temp.join("old").exists());
+        assert_eq!(report.deleted, 2);
+        assert!(!in_old.exists() && !in_fresh.exists());
+        assert!(
+            !temp.join("old").exists(),
+            "old, untouched for two days, must go with inner once emptied"
+        );
+        assert!(
+            temp.join("fresh").exists(),
+            "fresh was touched within the rule's age: it stays"
+        );
     }
 
     #[test]
