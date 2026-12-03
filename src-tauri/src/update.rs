@@ -94,6 +94,39 @@ pub struct ReleaseInfo {
 /// `wincleaner` one byte at a time, no Unicode confusable table needed.
 const RELEASE_URL_PREFIX: &str = "https://github.com/CaseReed/wincleaner/";
 
+/// What may follow `RELEASE_URL_PREFIX`: a release page, and nothing that a
+/// browser would resolve elsewhere. The prefix alone let `releases/tag/../..`,
+/// a `%2e%2e`, a backslash, a query or a fragment through, any of which can
+/// land on another page of github.com once pasted.
+fn is_release_page(url: &str) -> bool {
+    let Some(tag) = url
+        .strip_prefix(RELEASE_URL_PREFIX)
+        .and_then(|rest| rest.strip_prefix("releases/tag/"))
+    else {
+        return false;
+    };
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        && tag.bytes().any(|b| b != b'.')
+}
+
+/// The longest `tag_name` read. A semver pre-release has no length limit, and
+/// the tag is shown as the latest version: anything longer is not a release
+/// this project would cut.
+const TAG_MAX_BYTES: usize = 64;
+
+/// `published_at` is shown as a date. GitHub sends ISO 8601
+/// (`2026-09-10T12:00:00Z`); anything longer or made of other characters is
+/// dropped rather than displayed.
+fn is_timestamp(value: &str) -> bool {
+    value.len() <= 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'T' | b'Z' | b':' | b'.' | b'+' | b'-'))
+}
+
 /// Release notes are shown verbatim (as plain text — see `lib/updates.ts`),
 /// so an unbounded body is still a nuisance, not an injection: this only
 /// keeps one malicious or broken release from making the Settings screen
@@ -125,6 +158,17 @@ struct RawRelease {
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+}
+
+/// Why the transport handed back no `HttpResponse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchError {
+    /// No answer at all: DNS, connection, TLS, timeout. Reads as `offline`.
+    Unreachable(String),
+    /// An answer this application refuses to read: larger than
+    /// `MAX_BODY_BYTES`, or not UTF-8. Reads as `malformed`: GitHub did
+    /// answer, and "check your connection" would send the user the wrong way.
+    Unreadable(String),
 }
 
 /// Drops a leading `v`: git tags carry it, semver does not.
@@ -159,6 +203,11 @@ pub fn parse_release(json: &str) -> Result<ReleaseInfo, UpdateError> {
         .tag_name
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| UpdateError::Malformed("release has no tag_name".into()))?;
+    if tag_name.len() > TAG_MAX_BYTES {
+        return Err(UpdateError::Malformed(format!(
+            "tag_name is longer than {TAG_MAX_BYTES} bytes"
+        )));
+    }
     // A tag GitHub cannot be trusted to have kept as semver (a hand-pushed
     // tag, a typo) must not reach `compare_versions`, which reads anything
     // unparseable as "not newer" — silently hiding a real update is worse
@@ -168,7 +217,7 @@ pub fn parse_release(json: &str) -> Result<ReleaseInfo, UpdateError> {
     let html_url = raw
         .html_url
         .filter(|u| !u.trim().is_empty())
-        .filter(|u| u.starts_with(RELEASE_URL_PREFIX));
+        .filter(|u| is_release_page(u));
     Ok(ReleaseInfo {
         tag_name,
         latest: version.to_string(),
@@ -177,19 +226,24 @@ pub fn parse_release(json: &str) -> Result<ReleaseInfo, UpdateError> {
             .filter(|b| !b.trim().is_empty())
             .map(|b| truncate_chars(b, NOTES_MAX_CHARS)),
         html_url,
-        published_at: raw.published_at.filter(|p| !p.trim().is_empty()),
+        published_at: raw
+            .published_at
+            .filter(|p| !p.trim().is_empty() && is_timestamp(p)),
     })
 }
 
 /// Turns one HTTP answer into either the raw JSON body or the reason the user
 /// is shown. `fetch` is injected so this mapping is tested without a network.
 pub fn fetch_latest_release(
-    fetch: impl FnOnce(&str) -> Result<HttpResponse, String>,
+    fetch: impl FnOnce(&str) -> Result<HttpResponse, FetchError>,
     url: &str,
 ) -> Result<String, UpdateError> {
     // A transport failure is indistinguishable from being offline from here,
     // and saying "check your connection" is the useful half of the truth.
-    let response = fetch(url).map_err(|_| UpdateError::Offline)?;
+    let response = fetch(url).map_err(|e| match e {
+        FetchError::Unreachable(_) => UpdateError::Offline,
+        FetchError::Unreadable(why) => UpdateError::Malformed(why),
+    })?;
     match response.status {
         200 => Ok(response.body),
         // Private repository, or no release published yet: GitHub answers 404
@@ -215,7 +269,7 @@ pub fn fetch_latest_release(
 /// The whole check, transport apart.
 pub fn check_with(
     current: &str,
-    fetch: impl FnOnce(&str) -> Result<HttpResponse, String>,
+    fetch: impl FnOnce(&str) -> Result<HttpResponse, FetchError>,
     url: &str,
 ) -> Result<UpdateCheck, UpdateError> {
     let body = fetch_latest_release(fetch, url)?;
@@ -269,28 +323,46 @@ fn agent_config() -> ureq::config::Config {
 /// that selects the documented media type. No authorization, no cookie, no
 /// query string, no redirect, no proxy (see `agent_config`). The body is
 /// capped at `MAX_BODY_BYTES`.
-pub fn http_get(url: &str) -> Result<HttpResponse, String> {
+pub fn http_get(url: &str) -> Result<HttpResponse, FetchError> {
     let agent = agent_config().new_agent();
     let mut response = agent
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| FetchError::Unreachable(e.to_string()))?;
     let status = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY_BYTES)
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
+    let body = body_text(
+        response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
+            .read_to_vec(),
+    )?;
     Ok(HttpResponse { status, body })
+}
+
+/// Sorts a body read into text or the reason it is refused. Bytes rather
+/// than `read_to_string`, so a body that is not UTF-8 is told apart from a
+/// connection that dropped mid-read.
+fn body_text(read: Result<Vec<u8>, ureq::Error>) -> Result<String, FetchError> {
+    match read {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map_err(|_| FetchError::Unreadable("response body is not UTF-8".into())),
+        Err(ureq::Error::BodyExceedsLimit(limit)) => Err(FetchError::Unreadable(format!(
+            "response body is larger than {limit} bytes"
+        ))),
+        Err(other) => Err(FetchError::Unreachable(other.to_string())),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn answer(status: u16, body: &str) -> impl FnOnce(&str) -> Result<HttpResponse, String> + '_ {
+    fn answer(
+        status: u16,
+        body: &str,
+    ) -> impl FnOnce(&str) -> Result<HttpResponse, FetchError> + '_ {
         move |_| {
             Ok(HttpResponse {
                 status,
@@ -436,6 +508,75 @@ mod tests {
         );
     }
 
+    /// After the project prefix, only `releases/tag/<tag>` with a plain tag
+    /// is kept: every other shape can resolve to another page once pasted.
+    #[test]
+    fn only_a_plain_release_page_url_is_kept() {
+        let page = |rest: &str| format!("{RELEASE_URL_PREFIX}{rest}");
+        for kept in ["releases/tag/v0.3.0", "releases/tag/v1.0.0-rc.1+build_5"] {
+            assert!(is_release_page(&page(kept)), "{kept}");
+        }
+        for refused in [
+            "releases/tag/../../../evil/repo",
+            "releases/tag/v0.3.0/../../../../evil",
+            "releases/tag/%2e%2e",
+            "releases/tag/..",
+            "releases/tag/.",
+            r"releases/tag/v0.3.0\..\..\evil",
+            "releases/tag/v0.3.0?redirect=https://example.com",
+            "releases/tag/v0.3.0#fragment",
+            "releases/tag/",
+            "issues/1",
+            "",
+        ] {
+            assert!(!is_release_page(&page(refused)), "{refused}");
+        }
+        let json = RELEASE.replace("releases/tag/v0.3.0", "releases/tag/../../../evil");
+        assert_eq!(parse_release(&json).unwrap().html_url, None);
+    }
+
+    #[test]
+    fn a_tag_longer_than_sixty_four_bytes_is_malformed() {
+        let long = format!("v1.0.0-{}", "a".repeat(TAG_MAX_BYTES));
+        let json = RELEASE.replace("\"v0.3.0\"", &format!("\"{long}\""));
+        assert!(matches!(
+            parse_release(&json),
+            Err(UpdateError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_publication_date_that_is_not_a_timestamp_is_dropped() {
+        for odd in ["2026-09-10 <b>noon</b>", &"9".repeat(40)] {
+            let json = RELEASE.replace("2026-09-10T12:00:00Z", odd);
+            assert_eq!(parse_release(&json).unwrap().published_at, None, "{odd}");
+        }
+    }
+
+    /// A body over the cap, or not UTF-8, is an answer this application will
+    /// not read: `malformed`. Only a failure to reach GitHub is `offline`.
+    #[test]
+    fn an_oversized_or_non_utf8_body_reads_as_malformed() {
+        assert!(matches!(
+            body_text(Err(ureq::Error::BodyExceedsLimit(MAX_BODY_BYTES))),
+            Err(FetchError::Unreadable(_))
+        ));
+        assert!(matches!(
+            body_text(Ok(vec![0xff, 0xfe, 0x00])),
+            Err(FetchError::Unreadable(_))
+        ));
+        assert!(matches!(
+            body_text(Err(ureq::Error::HostNotFound)),
+            Err(FetchError::Unreachable(_))
+        ));
+        assert_eq!(body_text(Ok(b"{}".to_vec())), Ok("{}".to_string()));
+        let unreadable = |_: &str| Err(FetchError::Unreadable("too large".into()));
+        assert_eq!(
+            fetch_latest_release(unreadable, LATEST_RELEASE_URL),
+            Err(UpdateError::Malformed("too large".into()))
+        );
+    }
+
     #[test]
     fn a_non_semver_tag_is_malformed() {
         let json = RELEASE.replace("\"v0.3.0\"", "\"latest-nightly\"");
@@ -457,7 +598,7 @@ mod tests {
 
     #[test]
     fn a_transport_failure_reads_as_offline() {
-        let fetch = |_: &str| Err("dns error".to_string());
+        let fetch = |_: &str| Err(FetchError::Unreachable("dns error".to_string()));
         assert_eq!(
             fetch_latest_release(fetch, LATEST_RELEASE_URL),
             Err(UpdateError::Offline)

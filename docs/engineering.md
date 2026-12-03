@@ -278,12 +278,15 @@ repository root.
   open a socket.
 - A GitHub release answer is validated, not trusted verbatim
   (`update.rs::parse_release`): `tag_name` must re-parse as `semver::Version`
-  (a non-semver tag is `Malformed`, not silently accepted), and `html_url` is
-  kept only when it starts with
-  `https://github.com/CaseReed/wincleaner/` byte-for-byte — a homoglyph host
-  or a `javascript:` URL becomes `None` instead of reaching the Copy-link
-  button. The response body is capped at 256 KiB and `notes` truncated to
-  20,000 characters before they ever reach the front end.
+  (a non-semver tag is `Malformed`, not silently accepted) and stay within 64
+  bytes, and `html_url` is kept only when it is
+  `https://github.com/CaseReed/wincleaner/releases/tag/<tag>` byte-for-byte,
+  the tag made of `[A-Za-z0-9._+-]` and not dots alone — a homoglyph host, a
+  `javascript:` URL, `..`, `%`, `\`, `?` or `#` becomes `None` instead of
+  reaching the Copy-link button. `published_at` is kept only as a short ISO
+  8601 string. The response body is capped at 256 KiB and `notes` truncated
+  to 20,000 characters before they ever reach the front end; a body over the
+  cap, or not UTF-8, reads as `malformed`, not `offline`.
 - Network-free CSP: `default-src 'self'; connect-src 'self' ipc:
   http://ipc.localhost; style-src 'self'; style-src-attr 'unsafe-inline';
   object-src/base-uri/frame-ancestors/form-action 'none'`. A distinct `devCsp`
