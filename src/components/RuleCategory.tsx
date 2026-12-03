@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { memo, useId } from "react";
 import { ChevronRight } from "lucide-react";
 import { RulePaths } from "./RulePaths";
 import { cn } from "@/lib/utils";
@@ -21,6 +21,197 @@ function hasWinapp2Rule(rules: RuleSummary[]): boolean {
 }
 
 const WINAPP2_URL = "https://github.com/MoscaDotTo/Winapp2";
+
+/// One rule's row. Memoised: a progress event repaints the panel several
+/// times a second, and without it every row would repaint too, along with the
+/// up to 100 paths of each open path list, for a row whose props have not
+/// changed. The Cleanup panel hands it callbacks that keep their identity.
+const RuleRow = memo(function RuleRow({
+  rule,
+  index,
+  listId,
+  result,
+  checked,
+  pathsOpen,
+  disabled,
+  onToggleRule,
+  onTogglePaths,
+  onExclude,
+}: {
+  rule: RuleSummary;
+  index: number;
+  listId: string;
+  result: ScanResult | undefined;
+  checked: boolean;
+  pathsOpen: boolean;
+  disabled: boolean;
+  onToggleRule: (id: string) => void;
+  onTogglePaths: (id: string) => void;
+  onExclude: (ruleId: string, index: number, scope: ExclusionScope, global: boolean) => void;
+}) {
+  const { language, t, tn, formatBytes, formatCount } = useI18n();
+  const unavailable = rule.unavailable_reason;
+  const label = ruleLabel(rule, language);
+  const description = ruleDescription(rule, language);
+  /// What the row says about the rule besides its name — risk,
+  /// reach, why it is unavailable, what to watch for — read with
+  /// the checkbox rather than left for the eye alone.
+  const noteId = (part: string) => `${listId}-${index}-${part}`;
+  const notes = [
+    rule.risk === "medium" && "risk",
+    rule.kind === "recycle-bin" && "volumes",
+    unavailable && "unavailable",
+    rule.kind === "recycle-bin" && "bin",
+    rule.id === "windows.temp" && "temp",
+    description && "warning",
+  ].filter((part): part is string => !!part);
+  return (
+    <li className={index > 0 ? "border-t" : undefined}>
+      <div className="flex h-11 items-center gap-3 px-4">
+        <Checkbox
+          id={rule.id}
+          aria-label={label}
+          aria-describedby={notes.length ? notes.map(noteId).join(" ") : undefined}
+          checked={checked}
+          disabled={disabled || !!unavailable}
+          onCheckedChange={() => onToggleRule(rule.id)}
+        />
+        <span
+          className={
+            unavailable
+              ? "min-w-0 flex-1 truncate text-sm text-muted-foreground"
+              : "min-w-0 flex-1 cursor-pointer truncate text-sm select-none"
+          }
+          onClick={() => !disabled && !unavailable && onToggleRule(rule.id)}
+        >
+          {label}
+        </span>
+        {rule.risk === "medium" && (
+          <Badge
+            id={noteId("risk")}
+            variant="outline"
+            className="border-warning/40 bg-warning/12 text-warning-foreground"
+          >
+            {t("rules.mediumRisk")}
+          </Badge>
+        )}
+        {rule.kind === "recycle-bin" && (
+          <Badge
+            id={noteId("volumes")}
+            data-testid={`note-${rule.id}`}
+            variant="outline"
+            className="border-destructive/40 text-destructive"
+          >
+            {t("rules.allVolumes")}
+          </Badge>
+        )}
+        {result && (
+          <div
+            data-testid={`result-${rule.id}`}
+            className="flex shrink-0 items-baseline gap-3"
+          >
+            {result.skipped > 0 && (
+              <span className="font-mono tnum text-xs text-muted-foreground">
+                {t("rules.skipped", { count: formatCount(result.skipped) })}
+              </span>
+            )}
+            {/* The Recycle Bin's figures can come straight from
+                the cache: measuring a full bin takes minutes, so
+                the row says when it did not have to. */}
+            {result.cached && (
+              <span
+                data-testid={`cached-${rule.id}`}
+                title={t("rules.cachedTitle")}
+                className="text-xs text-muted-foreground"
+              >
+                {t("rules.cached")}
+              </span>
+            )}
+            <span className="w-24 text-right font-mono tnum text-sm">
+              {formatBytes(result.total_bytes)}
+            </span>
+            <span className="w-20 text-right font-mono tnum text-sm text-muted-foreground">
+              {formatCount(result.file_count)}
+              <span className="sr-only">
+                {tn("rules.filesSr", result.file_count)}
+              </span>
+            </span>
+          </div>
+        )}
+      </div>
+      {unavailable && (
+        <p
+          id={noteId("unavailable")}
+          data-testid={`unavailable-${rule.id}`}
+          className="px-4 pb-3 pl-11 text-xs text-muted-foreground"
+        >
+          {t("rules.unavailable", { reason: unavailable })}
+        </p>
+      )}
+      {rule.kind === "recycle-bin" && (
+        <p id={noteId("bin")} className="px-4 pb-3 pl-11 text-xs text-muted-foreground">
+          {t("rules.recycleBinNote")}
+        </p>
+      )}
+      {rule.id === "windows.temp" && (
+        <p id={noteId("temp")} className="px-4 pb-3 pl-11 text-xs text-muted-foreground">
+          {t("rules.tempNote")}
+        </p>
+      )}
+      {description && (
+        <p
+          id={noteId("warning")}
+          data-testid={`warning-${rule.id}`}
+          className="px-4 pb-3 pl-11 text-xs text-warning-foreground"
+        >
+          {description}
+        </p>
+      )}
+      {result && (result.path_count ?? result.paths.length) > 0 && (
+        <Collapsible
+          open={pathsOpen}
+          onOpenChange={() => onTogglePaths(rule.id)}
+          disabled={disabled}
+        >
+          <CollapsibleTrigger
+            data-testid={`toggle-paths-${rule.id}`}
+            /* The trigger says "the paths"; which rule's paths is
+               only obvious from the row it sits under. The visible
+               words stay in the name, so speaking them still
+               works. */
+            aria-label={t(
+              pathsOpen
+                ? "rules.hidePathsOf"
+                : "rules.showPathsOf",
+              { label },
+            )}
+            className="mb-3 ml-[38px] inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring"
+          >
+            <ChevronRight
+              aria-hidden="true"
+              className={cn(
+                "size-3 shrink-0 transition-transform duration-200 motion-reduce:transition-none",
+                pathsOpen && "rotate-90"
+              )}
+            />
+            <span className="underline underline-offset-2">
+              {t(pathsOpen ? "rules.hidePaths" : "rules.showPaths")}
+            </span>
+          </CollapsibleTrigger>
+          {/* A landmark of its own: the list is long, and a screen
+              reader user needs a way out of it that is not
+              arrowing to the end. */}
+          <CollapsibleContent
+            role="region"
+            aria-label={t("rules.pathsOf", { label })}
+          >
+            {pathsOpen && <RulePaths key={result.scan_id} result={result} label={label} disabled={disabled} onExclude={onExclude} />}
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+    </li>
+  );
+});
 
 /// One category: its header — a real toggle, chevron included — and, when it is
 /// open, the rows of the rules it holds.
@@ -59,7 +250,7 @@ export function RuleCategory({
   disabled: boolean;
   onSelectCategory?: () => void;
 }) {
-  const { language, t, tn, tx, formatBytes, formatCount } = useI18n();
+  const { language, t, tn, tx, formatBytes } = useI18n();
   const headingId = useId();
   const listId = useId();
   /// `category` is the grouping key rules.toml order relies on; the French
@@ -119,173 +310,21 @@ export function RuleCategory({
           themselves render only while open: rendering all of them just to
           hide them would be up to 80 nodes of dead weight per category. */}
       <ul id={listId} hidden={!open} className="overflow-hidden rounded-lg border bg-card">
-        {open && catRules.map((rule, index) => {
-              const result = resultById.get(rule.id);
-              const unavailable = rule.unavailable_reason;
-              const label = ruleLabel(rule, language);
-              const description = ruleDescription(rule, language);
-              /// What the row says about the rule besides its name — risk,
-              /// reach, why it is unavailable, what to watch for — read with
-              /// the checkbox rather than left for the eye alone.
-              const noteId = (part: string) => `${listId}-${index}-${part}`;
-              const notes = [
-                rule.risk === "medium" && "risk",
-                rule.kind === "recycle-bin" && "volumes",
-                unavailable && "unavailable",
-                rule.kind === "recycle-bin" && "bin",
-                rule.id === "windows.temp" && "temp",
-                description && "warning",
-              ].filter((part): part is string => !!part);
-              return (
-                <li
-                  key={rule.id}
-                  className={index > 0 ? "border-t" : undefined}
-                >
-                  <div className="flex h-11 items-center gap-3 px-4">
-                    <Checkbox
-                      id={rule.id}
-                      aria-label={label}
-                      aria-describedby={notes.length ? notes.map(noteId).join(" ") : undefined}
-                      checked={selected.has(rule.id)}
-                      disabled={disabled || !!unavailable}
-                      onCheckedChange={() => onToggleRule(rule.id)}
-                    />
-                    <span
-                      className={
-                        unavailable
-                          ? "min-w-0 flex-1 truncate text-sm text-muted-foreground"
-                          : "min-w-0 flex-1 cursor-pointer truncate text-sm select-none"
-                      }
-                      onClick={() => !disabled && !unavailable && onToggleRule(rule.id)}
-                    >
-                      {label}
-                    </span>
-                    {rule.risk === "medium" && (
-                      <Badge
-                        id={noteId("risk")}
-                        variant="outline"
-                        className="border-warning/40 bg-warning/12 text-warning-foreground"
-                      >
-                        {t("rules.mediumRisk")}
-                      </Badge>
-                    )}
-                    {rule.kind === "recycle-bin" && (
-                      <Badge
-                        id={noteId("volumes")}
-                        data-testid={`note-${rule.id}`}
-                        variant="outline"
-                        className="border-destructive/40 text-destructive"
-                      >
-                        {t("rules.allVolumes")}
-                      </Badge>
-                    )}
-                    {result && (
-                      <div
-                        data-testid={`result-${rule.id}`}
-                        className="flex shrink-0 items-baseline gap-3"
-                      >
-                        {result.skipped > 0 && (
-                          <span className="font-mono tnum text-xs text-muted-foreground">
-                            {t("rules.skipped", { count: formatCount(result.skipped) })}
-                          </span>
-                        )}
-                        {/* The Recycle Bin's figures can come straight from
-                            the cache: measuring a full bin takes minutes, so
-                            the row says when it did not have to. */}
-                        {result.cached && (
-                          <span
-                            data-testid={`cached-${rule.id}`}
-                            title={t("rules.cachedTitle")}
-                            className="text-xs text-muted-foreground"
-                          >
-                            {t("rules.cached")}
-                          </span>
-                        )}
-                        <span className="w-24 text-right font-mono tnum text-sm">
-                          {formatBytes(result.total_bytes)}
-                        </span>
-                        <span className="w-20 text-right font-mono tnum text-sm text-muted-foreground">
-                          {formatCount(result.file_count)}
-                          <span className="sr-only">
-                            {tn("rules.filesSr", result.file_count)}
-                          </span>
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                  {unavailable && (
-                    <p
-                      id={noteId("unavailable")}
-                      data-testid={`unavailable-${rule.id}`}
-                      className="px-4 pb-3 pl-11 text-xs text-muted-foreground"
-                    >
-                      {t("rules.unavailable", { reason: unavailable })}
-                    </p>
-                  )}
-                  {rule.kind === "recycle-bin" && (
-                    <p id={noteId("bin")} className="px-4 pb-3 pl-11 text-xs text-muted-foreground">
-                      {t("rules.recycleBinNote")}
-                    </p>
-                  )}
-                  {rule.id === "windows.temp" && (
-                    <p id={noteId("temp")} className="px-4 pb-3 pl-11 text-xs text-muted-foreground">
-                      {t("rules.tempNote")}
-                    </p>
-                  )}
-                  {description && (
-                    <p
-                      id={noteId("warning")}
-                      data-testid={`warning-${rule.id}`}
-                      className="px-4 pb-3 pl-11 text-xs text-warning-foreground"
-                    >
-                      {description}
-                    </p>
-                  )}
-                  {result && (result.path_count ?? result.paths.length) > 0 && (
-                    <Collapsible
-                      open={openPaths.has(rule.id)}
-                      onOpenChange={() => onTogglePaths(rule.id)}
-                      disabled={disabled}
-                    >
-                      <CollapsibleTrigger
-                        data-testid={`toggle-paths-${rule.id}`}
-                        /* The trigger says "the paths"; which rule's paths is
-                           only obvious from the row it sits under. The visible
-                           words stay in the name, so speaking them still
-                           works. */
-                        aria-label={t(
-                          openPaths.has(rule.id)
-                            ? "rules.hidePathsOf"
-                            : "rules.showPathsOf",
-                          { label },
-                        )}
-                        className="mb-3 ml-[38px] inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring"
-                      >
-                        <ChevronRight
-                          aria-hidden="true"
-                          className={cn(
-                            "size-3 shrink-0 transition-transform duration-200 motion-reduce:transition-none",
-                            openPaths.has(rule.id) && "rotate-90"
-                          )}
-                        />
-                        <span className="underline underline-offset-2">
-                          {t(openPaths.has(rule.id) ? "rules.hidePaths" : "rules.showPaths")}
-                        </span>
-                      </CollapsibleTrigger>
-                      {/* A landmark of its own: the list is long, and a screen
-                          reader user needs a way out of it that is not
-                          arrowing to the end. */}
-                      <CollapsibleContent
-                        role="region"
-                        aria-label={t("rules.pathsOf", { label })}
-                      >
-                        {openPaths.has(rule.id) && <RulePaths key={result.scan_id} result={result} label={label} disabled={disabled} onExclude={onExclude} />}
-                      </CollapsibleContent>
-                    </Collapsible>
-                  )}
-                </li>
-              );
-            })}
+        {open && catRules.map((rule, index) => (
+          <RuleRow
+            key={rule.id}
+            rule={rule}
+            index={index}
+            listId={listId}
+            result={resultById.get(rule.id)}
+            checked={selected.has(rule.id)}
+            pathsOpen={openPaths.has(rule.id)}
+            disabled={disabled}
+            onToggleRule={onToggleRule}
+            onTogglePaths={onTogglePaths}
+            onExclude={onExclude}
+          />
+        ))}
       </ul>
       {open && hasWinapp2Rule(catRules) && (
         <p

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Info, Loader2, Search, ShieldCheck, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import whatsNew from "@/generated/whats-new.json";
@@ -799,6 +799,21 @@ export function CleanPanel({
     });
   }
 
+  /// The rule rows are memoised (`RuleCategory`), so a progress event does not
+  /// repaint every row and its open path list. They get callbacks that keep
+  /// their identity across renders and run the handler of the latest one.
+  const rowHandlers = useRef({ toggleRule, togglePaths, excludePath });
+  useEffect(() => {
+    rowHandlers.current = { toggleRule, togglePaths, excludePath };
+  });
+  const onToggleRule = useCallback((id: string) => rowHandlers.current.toggleRule(id), []);
+  const onTogglePaths = useCallback((id: string) => rowHandlers.current.togglePaths(id), []);
+  const onExclude = useCallback(
+    (ruleId: string, index: number, scope: ExclusionScope, global: boolean) =>
+      void rowHandlers.current.excludePath(ruleId, index, scope, global),
+    [],
+  );
+
   /// A search reaches into a folded category: a match the user cannot see
   /// would make the search field lie. Once a scan has run, the categories that
   /// hold reclaimable bytes open themselves and the empty ones step aside —
@@ -1442,9 +1457,9 @@ export function CleanPanel({
               selected={selected}
               openPaths={openPaths}
               onToggleCategory={() => toggleCategory(category, open)}
-              onToggleRule={toggleRule}
-              onTogglePaths={togglePaths}
-              onExclude={excludePath}
+              onToggleRule={onToggleRule}
+              onTogglePaths={onTogglePaths}
+              onExclude={onExclude}
               disabled={busy}
               onSelectCategory={() => selectCategory(catRules)}
             />

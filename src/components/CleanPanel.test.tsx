@@ -47,6 +47,19 @@ vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
 
+/// Counts the renders of each open path list, by rule; the list itself is the
+/// real one.
+const pathListRenders = vi.hoisted(() => vi.fn<(ruleId: string) => void>());
+vi.mock("./RulePaths", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./RulePaths")>();
+  return {
+    RulePaths: (props: Parameters<typeof actual.RulePaths>[0]) => {
+      pathListRenders(props.result.rule_id);
+      return <actual.RulePaths {...props} />;
+    },
+  };
+});
+
 import { toast } from "sonner";
 import { ANALYSIS_MAX_AGE_MS, CleanPanel } from "./CleanPanel";
 import { clickConfirm } from "@/test/confirm";
@@ -1978,6 +1991,36 @@ describe("CleanPanel", () => {
     expect(screen.getByTestId("clean-progress-files")).toHaveTextContent("500 files processed");
     expect(screen.getByRole("button", { name: /Cleaning/ })).toBeDisabled();
     expect(screen.queryByTestId("clean-report")).toBeNull();
+  });
+
+  /// A progress event repaints the panel several times a second; the rule
+  /// rows, and the up to 100 paths of an open list, have nothing new to show.
+  it("does not repaint an open path list on every progress event", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024,
+      paths: ["C:\\sandbox\\one.tmp"], skipped: 0 }]);
+    api.clean.mockImplementation(() => new Promise(() => {}));
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await user.click(await screen.findByTestId("toggle-paths-windows.temp"));
+    await screen.findByTestId("exclude-file-windows.temp-0");
+    await user.click(screen.getByRole("button", { name: /^Clean/ }));
+    await clickConfirm(user);
+    await waitFor(() => expect(api.onCleanProgress).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeDisabled());
+
+    pathListRenders.mockClear();
+    for (const done of [1, 2, 3]) {
+      act(() =>
+        emitClean({ done_rules: done, total_rules: 4, rule_id: "edge.cache", label: "Microsoft Edge cache",
+          files_deleted: done * 100, bytes_freed: done * 1024 })
+      );
+    }
+
+    expect(screen.getByTestId("clean-progress")).toHaveTextContent("Cleaning 3 / 4");
+    expect(screen.getByTestId("exclude-file-windows.temp-0")).toBeInTheDocument();
+    expect(pathListRenders).not.toHaveBeenCalled();
   });
 
   /// `done_rules % 10` never fires below ten rules, and a rule reporting every
