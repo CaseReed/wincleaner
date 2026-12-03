@@ -212,12 +212,16 @@ fn same_windows_path(left: &Path, right: &Path) -> bool {
         path.trim_end_matches('\\').to_string()
     }
 
-    without_long_prefix(left).eq_ignore_ascii_case(&without_long_prefix(right))
+    // Unicode, not ASCII, case folding: `USERPROFILE` can spell a non-ASCII
+    // account name with another case than the directory on disk, and an ASCII
+    // comparison would never meet the profile root on the way up.
+    without_long_prefix(left).to_lowercase() == without_long_prefix(right).to_lowercase()
 }
 
 /// Checks the real ancestors of a path without resolving each one. The caller
 /// has already checked `path` itself; this checks parents through the physical
-/// profile root. Any reparse point before that lexical boundary is refused.
+/// profile root. Any reparse point before that boundary is refused, unless it
+/// sits above the profile (`reparse_is_above_profile`).
 pub(crate) fn has_reparse_ancestor(path: &Path, profile_canon: &Path) -> bool {
     let path = std::path::PathBuf::from(long_path(&path.to_string_lossy()));
     if same_windows_path(&path, profile_canon) {
@@ -230,7 +234,7 @@ pub(crate) fn has_reparse_ancestor(path: &Path, profile_canon: &Path) -> bool {
             Err(_) => return true,
         };
         if is_reparse_point(&md) {
-            return true;
+            return !reparse_is_above_profile(current, profile_canon);
         }
         if same_windows_path(current, profile_canon) {
             return false;
@@ -238,6 +242,33 @@ pub(crate) fn has_reparse_ancestor(path: &Path, profile_canon: &Path) -> bool {
         ancestor = current.parent();
     }
     true
+}
+
+/// Whether a reparse point met on the way up is the machine's own layout
+/// rather than a redirection inside the profile: `C:\Users` moved to
+/// `D:\Users` by a junction, or the profile folder itself being a link. The
+/// walk compares lexical ancestors with the *canonical* profile, so on such a
+/// machine it never meets the profile root and reaches the junction first.
+///
+/// Two conditions, both resolved on disk, and only on this rare path (an
+/// ordinary profile stops at its root before meeting any reparse point):
+/// - the reparse point resolves to the profile or to one of its ancestors, so
+///   the profile is at or below it;
+/// - no ancestor *above* it is the profile. A junction planted inside the
+///   profile and pointing back at the profile, or at `D:\Users`, satisfies the
+///   first condition too, but the real profile root is then still further up
+///   its lexical path, and it stays refused.
+fn reparse_is_above_profile(reparse: &Path, profile_canon: &Path) -> bool {
+    let resolves_over_profile = std::fs::canonicalize(reparse)
+        .map(|real| profile_canon.starts_with(&real))
+        .unwrap_or(false);
+    if !resolves_over_profile {
+        return false;
+    }
+    !reparse.ancestors().skip(1).any(|above| {
+        same_windows_path(above, profile_canon)
+            || std::fs::canonicalize(above).is_ok_and(|real| real == profile_canon)
+    })
 }
 
 /// Verdict of the containment check on a walk root.
@@ -623,6 +654,58 @@ mod tests {
         assert_eq!(res.file_count, 0, "paths = {:?}", res.paths);
         assert_eq!(res.skipped, 1, "the refused root must be reported");
         assert!(elsewhere.join("Temp").join("a.txt").exists());
+    }
+
+    /// `<base>\real\Users\Bob` reached as `<base>\Users\Bob`, `<base>\Users`
+    /// being a junction: the layout of a machine whose `C:\Users` was moved to
+    /// another drive. Returns the lexical profile.
+    fn moved_users_folder(base: &Path) -> std::path::PathBuf {
+        let real_users = base.join("real").join("Users");
+        fs::create_dir_all(real_users.join("Bob").join("AppData").join("Local").join("Temp"))
+            .unwrap();
+        junction(&base.join("Users"), &real_users);
+        base.join("Users").join("Bob")
+    }
+
+    /// The walk compares lexical ancestors with the canonical profile: on a
+    /// moved `Users` folder it never met the profile root, reached the junction
+    /// above it, and refused every root of every rule.
+    #[test]
+    fn a_profile_behind_a_moved_users_folder_is_still_walked() {
+        let base = TempDir::new().unwrap();
+        let profile = moved_users_folder(base.path());
+        let temp = profile.join("AppData").join("Local").join("Temp");
+        fs::write(temp.join("a.txt"), b"aaa").unwrap();
+
+        let lookup = lookup_for(&profile);
+        let rule = temp_rule(vec![r"%TEMP%\**\*"], vec![]);
+        let res = scan_rule_with_api(&rule, &lookup, &no_recycle).unwrap();
+
+        assert_eq!(res.file_count, 1, "paths = {:?}", res.paths);
+        assert_eq!(res.skipped, 0);
+    }
+
+    /// The same machine, with a junction planted inside the profile that points
+    /// back at the moved `Users` folder: it resolves over the profile like the
+    /// legitimate one, but the profile root is still above it, so it stays
+    /// refused.
+    #[test]
+    fn a_junction_inside_a_moved_profile_is_still_refused() {
+        let base = TempDir::new().unwrap();
+        let profile = moved_users_folder(base.path());
+        fs::create_dir_all(profile.join("AppData").join("Roaming")).unwrap();
+        junction(
+            &profile.join("AppData").join("Roaming").join("Loop"),
+            &base.path().join("real").join("Users"),
+        );
+        let canon = std::fs::canonicalize(&profile).unwrap();
+        let through_loop = profile.join(r"AppData\Roaming\Loop\Bob\AppData\Local\Temp");
+
+        assert!(has_reparse_ancestor(&through_loop, &canon));
+        assert!(!has_reparse_ancestor(
+            &profile.join(r"AppData\Local\Temp\a.txt"),
+            &canon
+        ));
     }
 
     #[test]
