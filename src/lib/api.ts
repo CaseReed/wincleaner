@@ -230,6 +230,14 @@ export function onCleanProgress(
   return listen<CleanProgress>("clean-progress", (event) => cb(event.payload));
 }
 
+/// The window refused to close because a Clean is deleting
+/// (`src-tauri/src/lib.rs::CLOSE_BLOCKED_EVENT`, no payload). Without a
+/// listener the close button would seem dead. Same contract as
+/// `onScanProgress`: resolves with the function that stops listening.
+export function onCloseBlocked(cb: () => void): Promise<() => void> {
+  return listen("close-blocked", () => cb());
+}
+
 /// Mirrors `src-tauri/src/commands.rs::RunningBrowser`. `processes` is how
 /// many instances of that browser's process are running; `has_window` says
 /// whether any of them still owns a visible window — Chrome (and Edge) keep

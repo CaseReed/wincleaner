@@ -11,6 +11,7 @@ import whatsNew from "@/generated/whats-new.json";
 import { I18nProvider, useI18n } from "@/i18n";
 import {
   checkForUpdates,
+  onCloseBlocked,
   sandboxEnter,
   sandboxLeave,
   sandboxStatus,
@@ -179,6 +180,30 @@ function AppBody() {
       })
       .catch(() => {});
   }, []);
+
+  /// One toast however many times the close button is pressed, leading to the
+  /// Cleanup screen, where Cancel is.
+  useEffect(() => {
+    let stop: (() => void) | null = null;
+    let gone = false;
+    onCloseBlocked(() => {
+      toast.info(t("clean.closeBlocked"), {
+        id: "close-blocked",
+        action: { label: t("common.view"), onClick: () => setScreen("clean") },
+      });
+    })
+      .then((unlisten) => {
+        if (gone) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {
+        // Outside Tauri: no window to close.
+      });
+    return () => {
+      gone = true;
+      stop?.();
+    };
+  }, [t]);
 
   return (
     <AppShell

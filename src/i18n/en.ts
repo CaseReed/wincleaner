@@ -187,6 +187,8 @@ export const en = {
   "announce.cleanDone.other": "Cleanup complete: {bytes} processed, {count} files processed",
   "toast.cleaned": "Cleaned: {bytes} processed",
   "toast.nothingCleaned": "Cleanup complete: no file needed processing.",
+  "clean.closeBlocked":
+    "WinCleaner can’t close while the cleanup is deleting files. Close it again once the cleanup has finished, or cancel the operation to stop at the next file.",
 
   // Deletion modes
   "mode.label": "Deletion mode",

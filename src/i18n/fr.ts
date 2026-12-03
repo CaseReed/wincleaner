@@ -183,6 +183,8 @@ export const fr: Dictionary = {
   "announce.cleanDone.other": "Nettoyage terminé : {bytes} traités, {count} fichiers traités",
   "toast.cleaned": "Nettoyage effectué : {bytes} traités",
   "toast.nothingCleaned": "Nettoyage terminé : aucun fichier n’était à traiter.",
+  "clean.closeBlocked":
+    "WinCleaner ne peut pas se fermer pendant que le nettoyage supprime des fichiers. Fermez-le de nouveau une fois le nettoyage terminé, ou annulez l’opération pour l’arrêter au fichier suivant.",
 
   // Modes de suppression
   "mode.label": "Mode de suppression",
