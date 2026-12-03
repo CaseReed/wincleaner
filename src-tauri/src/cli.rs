@@ -119,7 +119,14 @@ pub fn select_ids(rules: &[Rule], requested: Option<&[String]>) -> Result<Vec<St
     if !unknown.is_empty() {
         return Err(format!("unknown rule id: {}", unknown.join(", ")));
     }
-    Ok(requested.to_vec())
+    // Once each, in the order asked: the scan keeps a repeated id once, and
+    // the report pairs each id with its result by position.
+    let mut seen = std::collections::HashSet::new();
+    Ok(requested
+        .iter()
+        .filter(|id| seen.insert(id.as_str()))
+        .cloned()
+        .collect())
 }
 
 /// One rule of the report. Deliberately the same fields the window shows, and
@@ -528,6 +535,16 @@ mod tests {
         assert_eq!(
             select_ids(&catalogue, Some(&asked)).unwrap_err(),
             "unknown rule id: typo"
+        );
+    }
+
+    #[test]
+    fn a_rule_asked_twice_is_measured_once() {
+        let catalogue = [rule("temp"), rule("cache")];
+        let asked = ["cache", "temp", "cache"].map(str::to_string);
+        assert_eq!(
+            select_ids(&catalogue, Some(&asked)).unwrap(),
+            vec!["cache".to_string(), "temp".to_string()]
         );
     }
 

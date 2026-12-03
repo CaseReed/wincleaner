@@ -183,10 +183,16 @@ pub fn catalogue() -> Result<&'static Catalogue, String> {
 /// The catalogue holds thousands of Winapp2 rules: a linear scan per requested
 /// id turns "clean everything selected" into thousands of scans of thousands of
 /// rules. The index is built once per call and dropped with it.
+///
+/// A repeated id is kept once, at its first place: the same rule scanned twice
+/// would count its files twice, and cleaned twice would report as failures the
+/// files its first pass already removed.
 fn pick_rules(catalogue: &Catalogue, rule_ids: &[String]) -> Result<Vec<Rule>, String> {
     let by_id: HashMap<&str, &Rule> = catalogue.rules.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut seen = std::collections::HashSet::new();
     rule_ids
         .iter()
+        .filter(|id| seen.insert(id.as_str()))
         .map(|id| {
             by_id
                 .get(id.as_str())
@@ -3071,6 +3077,27 @@ mod tests {
         let results = scan_rules_in(state, ids, &mut |_| {})?;
         last.record(results.clone(), state.revision());
         Ok(results)
+    }
+
+    #[test]
+    fn a_repeated_rule_id_is_scanned_once() {
+        let state = SandboxState::default();
+        enter_sandbox(&state).unwrap();
+        let temp = "windows.temp".to_string();
+        let thumbnails = "windows.thumbnails".to_string();
+        let once = scan_rules_in(&state, &[temp.clone(), thumbnails.clone()], &mut |_| {});
+        let twice = scan_rules_in(
+            &state,
+            &[temp.clone(), thumbnails.clone(), temp.clone()],
+            &mut |_| {},
+        );
+        leave_sandbox(&state).unwrap();
+
+        let ids = |results: Vec<ScanResult>| -> Vec<String> {
+            results.into_iter().map(|r| r.rule_id).collect()
+        };
+        assert_eq!(ids(twice.unwrap()), vec![temp.clone(), thumbnails.clone()]);
+        assert_eq!(ids(once.unwrap()), vec![temp, thumbnails]);
     }
 
     /// Scans every rule of the active sandbox, discarding the progress events.
