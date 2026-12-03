@@ -189,6 +189,12 @@ repository root.
   could empty files the previous clean just moved into the bin. The Cleanup
   panel stays mounted across navigation so its pending state survives; a
   report stores the mode used by its clean rather than reading the picker.
+- The application's permit also holds `<config_dir>\operation.lock` open
+  without sharing (`SandboxState::with_user_lock`), so a copy in another
+  session, or another build sharing the config directory, gets
+  `operation-in-progress` too. A lock file that cannot be opened for any
+  other reason leaves the in-process permit alone in charge. The command
+  line keeps an in-process permit: it only analyses.
 - That permit also covers Space measurements, startup reads and writes, and
   exclusion additions/removals. Keep it until the operation finishes, including
   the sandbox check and LastSpace recording. Space stays mounted across

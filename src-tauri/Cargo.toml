@@ -42,9 +42,9 @@ sysinfo = "0.33"
 # rustls only: no OpenSSL to build, and no system-proxy lookup.
 ureq = { version = "3.4.1", default-features = false, features = ["rustls"] }
 semver = "1.0.28"
-# One window per user session: the operation permit and the exclusions
-# transaction are per-process locks (src/commands.rs), so a second process
-# would run beside them unguarded. A named mutex and a window message, no
+# One window per user session: a second launch focuses the first instead of
+# opening beside it. Copies in other sessions are refused by the operation
+# permit's lock file (src/commands.rs). A named mutex and a window message, no
 # network, no JavaScript API.
 tauri-plugin-single-instance = "2.5"
 

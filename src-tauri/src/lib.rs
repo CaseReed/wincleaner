@@ -161,11 +161,12 @@ pub fn run() {
     });
 
     tauri::Builder::default()
-        // First, as the plugin requires. A second launch focuses this window
-        // instead of opening another: the operation permit that refuses a
-        // Clean during a Clean, and the lock around every exclusions update,
-        // only exist inside one process. The command line is answered before
-        // this builder and is not affected.
+        // First, as the plugin requires. A second launch in this session
+        // focuses this window instead of opening another. A copy started from
+        // another session, or another build, is not stopped here: the
+        // operation permit's lock file (`SandboxState::with_user_lock`) is
+        // what refuses its Clean during this one's. The command line is
+        // answered before this builder and is not affected.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             use tauri::Manager;
             if let Some(window) = app.get_webview_window("main") {
@@ -176,8 +177,12 @@ pub fn run() {
         }))
         .plugin(navigation_policy())
         // Empty until the user asks for a sandbox in Settings: the engine runs
-        // against the real profile, as it always has.
-        .manage(commands::SandboxState::default())
+        // against the real profile, as it always has. Without a config
+        // directory (no %APPDATA%) the permit stays in-process.
+        .manage(match paths::config_dir() {
+            Ok(dir) => commands::SandboxState::with_user_lock(&dir),
+            Err(_) => commands::SandboxState::default(),
+        })
         // Paths of the last analysis, per rule: what lets `add_exclusion` take
         // an index instead of a path.
         .manage(commands::LastPaths::default())
