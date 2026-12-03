@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   survive navigation.
 - Startup search by program or command, status filters, summary counts,
   refresh and retry actions, and a loading state.
+- Cancel for a Space measurement; the previous results stay on screen.
 
 ### Changed
 
@@ -33,6 +34,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   artifacts, configured signing and downloaded checksum verification pass.
 - Refresh the navigation and screen hierarchy, with an icon sidebar at the
   minimum window width and clearer selection and measurement controls.
+- The cleanup confirmation states how old the analysis is. An analysis older
+  than one hour must be redone before cleaning, including when the
+  confirmation was left open past that hour.
+- Junctions and symbolic links met below a rule root, and cloud-placeholder
+  files, are counted as skipped instead of being ignored silently or listed
+  and then refused.
+- `SECURITY.md` states that the Clean confirmation is a front-end safeguard,
+  and what the native commands do and do not allow.
+- Dependabot proposes only patch updates of Tauri; minor updates of the npm
+  packages and the crates are made together by hand (`docs/releasing.md`).
+- Smaller build: the library is built as an rlib only, and `sysinfo` keeps
+  only the process list.
+
+### Security
+
+- Drop a Winapp2 key whose path could stand for another directory (a `.` or
+  `..` segment, a name ending in a dot or a space, an 8.3 short name, a `/`),
+  whose file spec reaches into subfolders, whose wildcard-only spec sits at the
+  profile root, or which recurses from a variable root.
+- Disable, with a reason, a rule whose variable resolves to the profile, to a
+  user-data folder, or to another variable's folder or a parent of it. A `..`
+  in a variable value disables the rule instead of stopping startup.
+- Skip at Analyze and refuse at deletion every name that ends in a dot or a
+  space, or holds an unpaired surrogate: `keep.\a.txt` can no longer delete an
+  excluded `keep\a.txt`.
+- Start Explorer and the sandbox's `cmd.exe` by their absolute paths in the
+  Windows folders, never from the executable's own folder.
+- Keep the window on the application's own origin: any other navigation is
+  refused.
+- Keep the update link only when it is a plain release page of the project.
+- Build releases with a read-only token, no caches and no persisted
+  credentials, only from a commit on `main`, with every action pinned by
+  commit; a separate job publishes the release and attests the build
+  provenance of each binary.
+- Fetch the Winapp2 rule base by commit. Its `NOTICE` records the commit and
+  the file's SHA-256, and an update lists the sections added, removed and
+  changed.
 
 ### Fixed
 
@@ -50,6 +88,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve Explorer indices after sorting or filtering, hide old rows during
   measurement, and reset a location filter if its folder is no longer measured.
 - Report a successful startup change separately from a failed follow-up read.
+- A double-click on Clean no longer confirms the cleanup: Confirm ignores the
+  second click of a double-click and any click in the 500 ms after the
+  confirmation appears.
+- Space measures OneDrive Files On-Demand folders instead of refusing them;
+  online-only files count for their size on disk.
+- An empty or truncated exclusions file stops the cleanup instead of meaning
+  "no exclusions". The file is flushed before it replaces the previous one and
+  now carries `version = 1`.
+- The empty-folder sweep removes only folders the cleanup emptied, keeps a
+  folder named by an exclusion, and no longer enters non-link reparse folders.
+  Under the 24-hour Temp rule, a folder untouched for a day is removed once the
+  cleanup empties it; a recently used one is kept.
+- A folder spelled with two cases by one rule (Winapp2 CyberLink
+  PowerDirector) is walked once: its files are no longer listed and deleted
+  twice.
+- The Recycle Bin rule reports what emptying actually freed and lists the
+  items left in the bin as skipped; its figure from before emptying reuses the
+  Analyze cache.
+- A file the Recycle Bin refuses because it is in use, denied or gone is
+  reported with that reason instead of "other".
+- A second WinCleaner started by the same user in another session can no
+  longer scan, clean or edit exclusions while the first one is working.
+- Closing the window during a cleanup is refused until it ends or is
+  cancelled, and the application says why.
+- A crash or a failed launch shows a message and writes a line to `crash.log`
+  instead of closing silently.
+- Two update checks started together make a single request; an oversized or
+  non-UTF-8 answer reads as malformed, not offline.
+- The open-browser warning counts only the user's own browsers in their
+  session.
+- A rule selected twice is scanned and cleaned once.
+- One unreadable startup entry no longer hides the whole startup list.
+- The command line no longer aborts when standard error cannot be written.
+- Rerunning a failed release finds its own draft instead of stopping with
+  "Release draft disappeared".
+- Screen-reader progress announcements follow a language change made during
+  an analysis or a cleanup, and the progress bars are exposed as progress bars
+  with their value.
+- Excluding a path keeps the keyboard focus on its rule, and rule checkboxes
+  announce their risk, "all volumes", unavailable reason and warnings.
+- An open path list no longer redraws on every progress event.
+- Settings shows the exclusions of the profile in use after entering or
+  leaving the sandbox.
+- What's new keeps code such as `*.log` intact, ignores headings inside code
+  blocks, and accepts a version heading with a suffix such as `[YANKED]`.
+- Counts agree with their nouns in English and French ("1 fichier ignoré").
+- Engine errors appear as translated messages, with the original detail
+  underneath instead of raw English.
+- A cleanup that processed nothing says so instead of "Cleaned: 0 B
+  processed"; a file skipped twice is listed twice in the report.
+- A dark theme no longer flashes light at launch.
+- Sizes just under a unit read "1 MB" instead of "1024 KB".
+- The theme button is no longer announced as both its action and "pressed".
 
 ## [0.10.3] - 2026-12-03
 

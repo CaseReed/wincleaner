@@ -17,13 +17,16 @@ user data folders, downloading anything at runtime, a user-facing import button
 
 - `src-tauri/third_party/winapp2/Winapp2.ini` (the "Non-CCleaner" flavor) is
   embedded with `include_str!`, next to its `LICENSE` (CC-BY-SA-4.0) and a
-  `NOTICE` naming the source and version date. `THIRD_PARTY_NOTICES.md` at the
-  repo root and the README credit it. The converted rules are data under
+  `NOTICE` naming the source, the upstream commit, the SHA-256 of the file as
+  stored in git and the download date. `THIRD_PARTY_NOTICES.md` at the repo
+  root and the README credit it. The converted rules are data under
   CC-BY-SA-4.0; the application code stays MIT.
-- `scripts/update-winapp2.mjs` (developer tool, Node, no dependency) downloads
-  the latest file from the upstream repository, writes the `NOTICE` date and
-  reminds to add a CHANGELOG line. The application itself never touches the
-  network.
+- `scripts/update-winapp2.mjs` (developer tool, Node, no dependency) resolves
+  the upstream `master` to a commit SHA, downloads the file at that commit,
+  records the commit and the SHA-256 in the `NOTICE`, prints the sections
+  added, removed and changed, and reminds to add a CHANGELOG line. The ini is
+  no longer marked `-diff` in `.gitattributes`, so a refresh shows up in review
+  like any other change. The application itself never touches the network.
 
 ## Conversion (`src-tauri/src/winapp2.rs`)
 
