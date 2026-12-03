@@ -50,7 +50,7 @@ vi.mock("sonner", () => ({
 import { toast } from "sonner";
 import { ANALYSIS_MAX_AGE_MS, CleanPanel } from "./CleanPanel";
 import { clickConfirm } from "@/test/confirm";
-import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
+import { I18nProvider, LANGUAGE_KEY, useI18n } from "@/i18n";
 
 const RULES = [
   {
@@ -2047,6 +2047,9 @@ describe("CleanPanel", () => {
     );
     expect(screen.queryByTestId("clean-progress")).toBeNull();
     expect(screen.queryByTestId("clean-progress-bytes")).toBeNull();
+    // The nodes above only render while a clean runs: the live region is what
+    // the guard actually keeps quiet.
+    expect(screen.getByTestId("scan-announcement")).toBeEmptyDOMElement();
   });
 
   it("raises the rule loading error as an alert", async () => {
@@ -2066,6 +2069,36 @@ describe("CleanPanel", () => {
       emitProgress({ done: 1, total: 4, rule_id: "windows.temp", label: "Temporary files", total_bytes: 1024 })
     );
     expect(screen.queryByTestId("scan-progress")).toBeNull();
+    // `scan-progress` only renders while a scan runs: the live region is what
+    // the guard actually keeps quiet.
+    expect(screen.getByTestId("scan-announcement")).toBeEmptyDOMElement();
+  });
+
+  /// The listeners are subscribed once; a language picked during a long walk
+  /// must reach what they announce.
+  it("announces progress in the language picked while the walk runs", async () => {
+    const user = userEvent.setup();
+    api.scan.mockImplementation(() => new Promise(() => {}));
+    api.clean.mockImplementation(() => new Promise(() => {}));
+    function SwitchToFrench() {
+      const { setPreference } = useI18n();
+      return <button onClick={() => setPreference("fr")}>fr</button>;
+    }
+    render(
+      <I18nProvider>
+        <SwitchToFrench />
+        <CleanPanel />
+      </I18nProvider>,
+    );
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await waitFor(() => expect(api.onScanProgress).toHaveBeenCalled());
+    await user.click(screen.getByRole("button", { name: "fr" }));
+
+    act(() =>
+      emitProgress({ done: 1, total: 4, rule_id: "windows.temp", label: "Temporary files", total_bytes: 1536 })
+    );
+    expect(screen.getByTestId("scan-announcement")).toHaveTextContent(/^Analyse : .*, 1,5 Ko jusqu’ici$/);
   });
 
   it("stops listening for progress when it unmounts", async () => {

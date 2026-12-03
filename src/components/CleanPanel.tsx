@@ -312,6 +312,13 @@ export function CleanPanel({
   /// that can stay below ten for a whole run.
   const lastScanAnnounce = useRef(0);
   const lastCleanAnnounce = useRef(0);
+  /// The progress listeners subscribe once, for the life of the panel: they
+  /// read the language through this ref, or a switch made in Settings during
+  /// a long walk would leave them announcing in the previous one.
+  const i18nRef = useRef(i18n);
+  useEffect(() => {
+    i18nRef.current = i18n;
+  }, [i18n]);
   const [openPaths, setOpenPaths] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
   /// When the confirmation appeared (`Date.now()`), for `CONFIRM_ARM_MS`.
@@ -418,6 +425,7 @@ export function CleanPanel({
       const now = Date.now();
       if (shouldAnnounce(lastScanAnnounce.current, now, step.done, step.total)) {
         lastScanAnnounce.current = now;
+        const { t, formatBytes, formatCount } = i18nRef.current;
         setAnnouncement(
           t("announce.scanProgress", {
             done: formatCount(step.done),
@@ -458,6 +466,7 @@ export function CleanPanel({
       const now = Date.now();
       if (shouldAnnounce(lastCleanAnnounce.current, now, step.done_rules, step.total_rules)) {
         lastCleanAnnounce.current = now;
+        const { t, formatBytes, formatCount } = i18nRef.current;
         setAnnouncement(
           t("announce.cleanProgress", {
             done: formatCount(step.done_rules),
