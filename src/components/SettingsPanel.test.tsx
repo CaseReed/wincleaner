@@ -219,6 +219,29 @@ describe("SettingsPanel — updates", () => {
     );
   });
 
+  /// The back end now drops a release link that is not a plain release page,
+  /// and a date it cannot read: the newer version is still announced.
+  it("announces a newer version that comes without a link or a date", async () => {
+    mockedCheck.mockResolvedValue(answer({ latest: "0.4.0", is_newer: true, url: null, published_at: null }));
+    render(<SettingsPanel />);
+    await userEvent.click(screen.getByTestId("check-updates"));
+    await waitFor(() =>
+      expect(screen.getByTestId("update-status")).toHaveTextContent("WinCleaner 0.4.0 is available"),
+    );
+    expect(screen.queryByTestId("update-published")).toBeNull();
+    expect(screen.queryByTestId("update-url")).toBeNull();
+    expect(screen.queryByTestId("copy-update-url")).toBeNull();
+  });
+
+  it("says GitHub's answer was unreadable, not that the user is offline", async () => {
+    mockedCheck.mockRejectedValue("malformed");
+    render(<SettingsPanel />);
+    await userEvent.click(screen.getByTestId("check-updates"));
+    await waitFor(() =>
+      expect(screen.getByTestId("update-status")).toHaveTextContent("Could not read GitHub's answer"),
+    );
+  });
+
   it("copies the release link to the clipboard", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
