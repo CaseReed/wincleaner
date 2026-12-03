@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { createScanFixture } from "@/test/scan-fixture";
@@ -48,7 +48,8 @@ vi.mock("sonner", () => ({
 }));
 
 import { toast } from "sonner";
-import { CleanPanel } from "./CleanPanel";
+import { ANALYSIS_MAX_AGE_MS, CleanPanel } from "./CleanPanel";
+import { clickConfirm } from "@/test/confirm";
 import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
 
 const RULES = [
@@ -310,7 +311,7 @@ describe("CleanPanel", () => {
     expect(confirmation).toHaveTextContent("2 KB");
     expect(confirmation).not.toHaveTextContent("Microsoft Edge cache");
 
-    await user.click(screen.getByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await waitFor(() =>
       expect(api.clean).toHaveBeenCalledWith(["windows.temp"], "auto", 1, expect.any(String))
     );
@@ -676,7 +677,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: "Analyze" }));
     await user.click(await screen.findByTestId("toggle-paths-windows.temp"));
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(screen.getByRole("button", { name: "Confirm cleanup" }));
+    await clickConfirm(user);
     expect(screen.getByLabelText("Temporary files")).toHaveAttribute("aria-disabled", "true");
     const exclude = screen.getByTestId("exclude-file-windows.temp-0");
     expect(exclude).toBeDisabled();
@@ -716,7 +717,7 @@ describe("CleanPanel", () => {
 
     await user.selectOptions(screen.getByLabelText("Deletion mode"), "permanent");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
 
     await waitFor(() =>
       expect(api.clean).toHaveBeenCalledWith(["windows.temp", "edge.cache"], "permanent", 1, expect.any(String))
@@ -737,7 +738,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     const report = await screen.findByTestId("clean-report");
     expect(report).toHaveTextContent("1 KB permanently removed");
     expect(report).toHaveTextContent("4 KB sent to the Recycle Bin (still on disk)");
@@ -769,7 +770,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await screen.findByTestId("clean-report");
 
     await user.click(screen.getByTestId("copy-report"));
@@ -1032,7 +1033,7 @@ describe("CleanPanel", () => {
       const user = await analyzed();
       api.clean.mockRejectedValue("the cleanup task panicked");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
 
       const alert = await screen.findByTestId("operation-error");
       expect(alert).toHaveTextContent(
@@ -1049,7 +1050,7 @@ describe("CleanPanel", () => {
       await user.click(screen.getByRole("button", { name: /Analyze/ }));
       await screen.findByTestId("total-bytes");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
       await screen.findByTestId("clean-report");
       expect(screen.queryByTestId("operation-error")).toBeNull();
     });
@@ -1060,7 +1061,7 @@ describe("CleanPanel", () => {
       const user = await analyzed();
       api.clean.mockRejectedValue("operation-in-progress");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
 
       const alert = await screen.findByTestId("operation-error");
       expect(alert).toHaveTextContent("The cleanup did not start");
@@ -1203,8 +1204,126 @@ describe("CleanPanel", () => {
     expect(confirmation).toHaveTextContent(/Auto/);
     expect(confirmation).toHaveTextContent(/Temporary files/);
 
-    await user.click(screen.getByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await waitFor(() => expect(api.clean).toHaveBeenCalled());
+  });
+
+  /// Clean and Confirm take the same slot in the footer: a double-click on
+  /// Clean used to confirm a cleanup nobody had read.
+  it("does not let a double-click on Clean confirm the cleanup", async () => {
+    const user = userEvent.setup();
+    api.scan.mockResolvedValue([
+      { rule_id: "windows.temp", file_count: 2, total_bytes: 2048, paths: [], skipped: 0 },
+    ]);
+    render(<CleanPanel />);
+    await screen.findByLabelText("Temporary files");
+    await user.click(screen.getByRole("button", { name: /Analyze/ }));
+    await screen.findByTestId("total-bytes");
+
+    // A double-click as a browser dispatches it: the first click swaps the
+    // footer, the second lands on what is now under the pointer.
+    fireEvent.click(screen.getByRole("button", { name: /^Clean/ }), { detail: 1 });
+    const confirm = await screen.findByRole("button", { name: /Confirm cleanup/ });
+    fireEvent.click(confirm, { detail: 2 });
+    // A second click the system counted as a new one, still within the delay.
+    fireEvent.click(confirm, { detail: 1 });
+    await act(async () => {});
+    expect(api.clean).not.toHaveBeenCalled();
+    expect(screen.getByTestId("confirm-clean")).toBeInTheDocument();
+
+    // Read, then confirmed with a single click.
+    await clickConfirm(user);
+    await waitFor(() => expect(api.clean).toHaveBeenCalledTimes(1));
+  });
+
+  describe("the age of the analysis", () => {
+    /// Only `Date` is faked: rendering and `userEvent` keep their real timers,
+    /// and the clock moves only when a test says so.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      api.scan.mockResolvedValue([
+        { rule_id: "windows.temp", file_count: 2, total_bytes: 2048, paths: [], skipped: 0 },
+      ]);
+    });
+
+    async function analyze() {
+      const user = userEvent.setup();
+      await screen.findByLabelText("Temporary files");
+      await user.click(screen.getByRole("button", { name: /Analyze/ }));
+      await screen.findByTestId("total-bytes");
+      return user;
+    }
+
+    it("is stated by the confirmation, and Confirm cleans under an hour", async () => {
+      render(<CleanPanel />);
+      const user = await analyze();
+      vi.advanceTimersByTime(12 * 60_000);
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+
+      const confirmation = await screen.findByTestId("confirm-clean");
+      expect(screen.getByTestId("confirm-age")).toHaveTextContent("Analyzed 12 minutes ago.");
+      expect(confirmation).toHaveAccessibleDescription(/Analyzed 12 minutes ago\./);
+      await clickConfirm(user);
+      await waitFor(() => expect(api.clean).toHaveBeenCalledTimes(1));
+    });
+
+    it("agrees with its count in French", async () => {
+      window.localStorage.setItem(LANGUAGE_KEY, "fr");
+      try {
+        render(
+          <I18nProvider>
+            <CleanPanel />
+          </I18nProvider>,
+        );
+        const user = userEvent.setup();
+        await screen.findByLabelText("Fichiers temporaires");
+        await user.click(screen.getByRole("button", { name: /Analyser/ }));
+        await screen.findByTestId("total-bytes");
+        vi.advanceTimersByTime(60_000);
+        await user.click(screen.getByRole("button", { name: /^Nettoyer/ }));
+        expect(await screen.findByTestId("confirm-age")).toHaveTextContent(
+          "Analyse effectuée il y a 1 minute.",
+        );
+      } finally {
+        window.localStorage.removeItem(LANGUAGE_KEY);
+      }
+    });
+
+    it("past an hour, makes Clean ask for a new analysis and clean nothing", async () => {
+      render(<CleanPanel />);
+      const user = await analyze();
+      vi.advanceTimersByTime(ANALYSIS_MAX_AGE_MS);
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+
+      expect(screen.queryByTestId("confirm-clean")).toBeNull();
+      const notice = await screen.findByTestId("stale-analysis");
+      expect(notice).toHaveTextContent("more than an hour old");
+      expect(notice).toHaveFocus();
+      expect(api.clean).not.toHaveBeenCalled();
+
+      // The notice offers the new analysis itself.
+      const analyzeButtons = screen.getAllByRole("button", { name: "Analyze" });
+      await user.click(analyzeButtons[analyzeButtons.length - 1]);
+      await waitFor(() => expect(api.scan).toHaveBeenCalledTimes(2));
+      await screen.findByTestId("total-bytes");
+      expect(screen.queryByTestId("stale-analysis")).toBeNull();
+      expect(api.clean).not.toHaveBeenCalled();
+    });
+
+    it("refuses Confirm when the hour passes while the confirmation is open", async () => {
+      render(<CleanPanel />);
+      const user = await analyze();
+      vi.advanceTimersByTime(ANALYSIS_MAX_AGE_MS - 60_000);
+      await user.click(screen.getByRole("button", { name: /^Clean/ }));
+      expect(await screen.findByTestId("confirm-age")).toHaveTextContent("Analyzed 59 minutes ago.");
+
+      vi.advanceTimersByTime(60_000);
+      await clickConfirm(user);
+
+      expect(api.clean).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("confirm-clean")).toBeNull();
+      expect(await screen.findByTestId("stale-analysis")).toHaveFocus();
+    });
   });
 
   it("cancelling the confirmation cleans nothing", async () => {
@@ -1728,7 +1847,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
 
     const report = await screen.findByTestId("clean-report");
     expect(report).toHaveAttribute("role", "status");
@@ -1748,7 +1867,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await waitFor(() => expect(api.onCleanProgress).toHaveBeenCalled());
   }
 
@@ -1891,7 +2010,7 @@ describe("CleanPanel", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: /^Clean/ }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await user.click(await screen.findByRole("button", { name: "Cancel operation" }));
     const operationId = api.clean.mock.calls[0][3];
     expect(operationId).toMatch(/^[0-9a-f-]{36}$/i);
@@ -2043,7 +2162,7 @@ describe("CleanPanel", () => {
       await user.click(screen.getByRole("button", { name: /Analyze/ }));
       await screen.findByTestId("total-bytes");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
     }
 
     it("is not asked for outside the sandbox", async () => {
@@ -2053,7 +2172,7 @@ describe("CleanPanel", () => {
       await user.click(screen.getByRole("button", { name: /Analyze/ }));
       await screen.findByTestId("total-bytes");
       await user.click(screen.getByRole("button", { name: /^Clean/ }));
-      await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+      await clickConfirm(user);
       await screen.findByTestId("clean-report");
       expect(api.sandboxVerify).not.toHaveBeenCalled();
       expect(screen.queryByTestId("sandbox-verdict")).toBeNull();

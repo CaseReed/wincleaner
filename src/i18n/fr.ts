@@ -137,6 +137,8 @@ export const fr: Dictionary = {
   "clean.selectCategory": "Sélectionner les règles visibles de {category}",
   "clean.scanTime": "Analyse à {time}",
   "clean.excluding": "Enregistrement de l’exclusion…",
+  "clean.staleAnalysis":
+    "Cette analyse date de plus d’une heure et les fichiers ont pu changer depuis. Relancez l’analyse avant de nettoyer.",
 
   // Avertissement navigateur
   "browser.open":
@@ -186,6 +188,9 @@ export const fr: Dictionary = {
   "confirm.irreversible": "Sans retour possible : {rules}.",
   "confirm.reversible": "Tout part à la Corbeille et reste récupérable.",
   "confirm.confirm": "Confirmer le nettoyage",
+  "confirm.ageNow": "Analyse effectuée il y a moins d’une minute.",
+  "confirm.age.one": "Analyse effectuée il y a {count} minute.",
+  "confirm.age.other": "Analyse effectuée il y a {count} minutes.",
 
   // Rapport de nettoyage
   "report.recycled": "{bytes} placés dans la Corbeille (toujours sur le disque)",

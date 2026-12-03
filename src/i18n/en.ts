@@ -143,6 +143,8 @@ export const en = {
   "clean.selectCategory": "Select visible rules in {category}",
   "clean.scanTime": "Analyzed at {time}",
   "clean.excluding": "Saving exclusion…",
+  "clean.staleAnalysis":
+    "This analysis is more than an hour old and files may have changed since. Analyze again before cleaning.",
 
   // Browser warning
   "browser.open":
@@ -187,6 +189,9 @@ export const en = {
   "confirm.irreversible": "No way back: {rules}.",
   "confirm.reversible": "Everything goes to the recycle bin and stays recoverable.",
   "confirm.confirm": "Confirm cleanup",
+  "confirm.ageNow": "Analyzed less than a minute ago.",
+  "confirm.age.one": "Analyzed {count} minute ago.",
+  "confirm.age.other": "Analyzed {count} minutes ago.",
 
   // Cleanup report
   "report.recycled": "{bytes} sent to the Recycle Bin (still on disk)",

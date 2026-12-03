@@ -54,6 +54,7 @@ vi.mock("sonner", () => ({
 }));
 
 import App from "./App";
+import { clickConfirm } from "@/test/confirm";
 import { toast } from "sonner";
 import { AUTO_CHECK_KEY, LAST_NOTIFIED_KEY } from "@/lib/updates";
 
@@ -326,7 +327,7 @@ describe("the Cleanup screen across a navigation", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: "Clean 2 KB" }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await waitFor(() => expect(clean).toHaveBeenCalledTimes(1));
 
     await user.click(screen.getByRole("button", { name: "Settings" }));
@@ -358,7 +359,7 @@ describe("the Cleanup screen across a navigation", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/ }));
     await screen.findByTestId("total-bytes");
     await user.click(screen.getByRole("button", { name: "Clean 2 KB" }));
-    await user.click(await screen.findByRole("button", { name: /Confirm cleanup/ }));
+    await clickConfirm(user);
     await screen.findByTestId("clean-report");
 
     await user.click(screen.getByRole("button", { name: "Settings" }));

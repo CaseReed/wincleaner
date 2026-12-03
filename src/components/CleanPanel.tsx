@@ -143,6 +143,26 @@ function shouldAnnounce(lastAnnouncedAt: number, now: number, done: number, tota
   return done >= total || now - lastAnnouncedAt >= ANNOUNCE_INTERVAL_MS;
 }
 
+/// How long Confirm ignores clicks after the confirmation appears. Clean and
+/// Confirm take the same slot at the right of the footer: the second click of
+/// a double-click on Clean lands on Confirm before anyone has read the
+/// sentence above it.
+export const CONFIRM_ARM_MS = 500;
+
+/// How old an Analyze may be and still be cleaned on. The confirmation states
+/// the measured total, but the engine deletes whatever matches when it runs:
+/// past this age, the total describes a disk that has moved on. The sentence
+/// shown in its place (`clean.staleAnalysis`) names this hour.
+export const ANALYSIS_MAX_AGE_MS = 60 * 60 * 1000;
+
+/// No date, a date past `ANALYSIS_MAX_AGE_MS`, or a date in the future (the
+/// clock went back): none of them says the results are recent.
+export function analysisIsStale(analyzedAt: Date | null, now: number): boolean {
+  if (!analyzedAt) return true;
+  const age = now - analyzedAt.getTime();
+  return age < 0 || age >= ANALYSIS_MAX_AGE_MS;
+}
+
 /// A refused or failed engine operation, as the inline alert shows it.
 interface OperationError {
   action: "scan" | "clean";
@@ -294,6 +314,14 @@ export function CleanPanel({
   const lastCleanAnnounce = useRef(0);
   const [openPaths, setOpenPaths] = useState<Set<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
+  /// When the confirmation appeared (`Date.now()`), for `CONFIRM_ARM_MS`.
+  const confirmShownAt = useRef(0);
+  /// The age of the analysis when the confirmation opened, as it states it.
+  const [confirmAgeMs, setConfirmAgeMs] = useState(0);
+  /// Clean was asked for on an analysis past `ANALYSIS_MAX_AGE_MS`: the footer
+  /// asks for a new one instead of confirming.
+  const [staleNotice, setStaleNotice] = useState(false);
+  const staleRef = useRef<HTMLDivElement | null>(null);
   const [query, setQuery] = useState("");
   const [ruleFilter, setRuleFilter] = useState<"all" | "selected" | "reclaimable">("all");
   /// Categories the user folded or unfolded by hand, overriding the default
@@ -309,6 +337,7 @@ export function CleanPanel({
   const heroTitleId = useId();
   const confirmTitleId = useId();
   const confirmDetailId = useId();
+  const confirmAgeId = useId();
   const confirmRef = useRef<HTMLDivElement | null>(null);
   const cleanButtonRef = useRef<HTMLButtonElement | null>(null);
   /// Set when the confirmation is dismissed by the user rather than carried
@@ -455,19 +484,25 @@ export function CleanPanel({
   /// The confirmation is the last stop before an irreversible deletion: the
   /// focus goes to it, so what is about to happen is read out, and `Escape`
   /// steps back out of it from anywhere.
+  /// The request for a new analysis takes the confirmation's place, and is
+  /// focused and dismissed the same way.
   useEffect(() => {
     if (confirming) {
       confirmRef.current?.focus();
+      return;
+    }
+    if (staleNotice) {
+      staleRef.current?.focus();
       return;
     }
     if (returnFocus.current) {
       returnFocus.current = false;
       cleanButtonRef.current?.focus();
     }
-  }, [confirming]);
+  }, [confirming, staleNotice]);
 
   useEffect(() => {
-    if (!confirming) return;
+    if (!confirming && !staleNotice) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "Escape") return;
       event.preventDefault();
@@ -475,15 +510,40 @@ export function CleanPanel({
     }
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [confirming]);
+  }, [confirming, staleNotice]);
 
   function cancelConfirm() {
     returnFocus.current = true;
     setConfirming(false);
+    setStaleNotice(false);
+  }
+
+  /// Clean on an analysis past `ANALYSIS_MAX_AGE_MS` asks for a new one
+  /// instead of opening the confirmation.
+  function openConfirm() {
+    const now = Date.now();
+    if (analysisIsStale(session.analyzedAt, now)) {
+      setStaleNotice(true);
+      return;
+    }
+    confirmShownAt.current = now;
+    setConfirmAgeMs(now - (session.analyzedAt?.getTime() ?? now));
+    setConfirming(true);
+  }
+
+  /// A click on Confirm that is the second click of a double-click
+  /// (`detail > 1`), or that arrives within `CONFIRM_ARM_MS` of the
+  /// confirmation appearing, comes from the gesture that opened it: ignored.
+  /// The keyboard path is unaffected: the focus lands on the confirmation
+  /// group, two tab stops away from Confirm.
+  function onConfirmClick(event: React.MouseEvent<HTMLButtonElement>) {
+    if (event.detail > 1 || Date.now() - confirmShownAt.current < CONFIRM_ARM_MS) return;
+    void onClean();
   }
 
   useEffect(() => {
     setConfirming(false);
+    setStaleNotice(false);
   }, [results]);
 
   /// The quit confirmation follows the Clean one: focused as it appears so it
@@ -773,6 +833,7 @@ export function CleanPanel({
     setVerdict(null);
     setVerdictError(null);
     setConfirming(false);
+    setStaleNotice(false);
     setProgress(null);
     setAnnouncement(t("announce.analyzing"));
     lastScanAnnounce.current = 0;
@@ -821,6 +882,13 @@ export function CleanPanel({
 
   async function onClean() {
     if (operationPending.current || operationDisabled || !totals.ready) return;
+    // Checked again now: a confirmation left open across the threshold no
+    // longer describes what the engine would delete.
+    if (analysisIsStale(session.analyzedAt, Date.now())) {
+      setConfirming(false);
+      setStaleNotice(true);
+      return;
+    }
     operationPending.current = true;
     setConfirming(false);
     setBusyAction("clean");
@@ -1403,7 +1471,7 @@ export function CleanPanel({
               tabIndex={-1}
               role="group"
               aria-labelledby={confirmTitleId}
-              aria-describedby={confirmDetailId}
+              aria-describedby={`${confirmDetailId} ${confirmAgeId}`}
               className="min-w-0 flex-1 outline-none focus-visible:ring-3 focus-visible:ring-ring"
             >
               <p id={confirmTitleId} className="text-sm font-medium">
@@ -1419,12 +1487,35 @@ export function CleanPanel({
                     })
                   : t("confirm.reversible")}
               </p>
+              <p id={confirmAgeId} data-testid="confirm-age" className="mt-0.5 text-xs text-muted-foreground">
+                {confirmAgeMs < 60_000
+                  ? t("confirm.ageNow")
+                  : tn("confirm.age", Math.floor(confirmAgeMs / 60_000))}
+              </p>
             </div>
             <Button variant="outline" onClick={cancelConfirm}>
               {t("common.cancel")}
             </Button>
-            <Button size="lg" variant="destructive" onClick={onClean} disabled={busy}>
+            <Button size="lg" variant="destructive" onClick={onConfirmClick} disabled={busy}>
               {t("confirm.confirm")}
+            </Button>
+          </>
+        ) : staleNotice ? (
+          <>
+            <div
+              data-testid="stale-analysis"
+              ref={staleRef}
+              tabIndex={-1}
+              role="alert"
+              className="min-w-0 flex-1 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring"
+            >
+              {t("clean.staleAnalysis")}
+            </div>
+            <Button variant="outline" onClick={cancelConfirm}>
+              {t("common.cancel")}
+            </Button>
+            <Button size="lg" onClick={onScan} disabled={busy || availableRules.length === 0}>
+              {t("clean.analyze")}
             </Button>
           </>
         ) : (
@@ -1455,7 +1546,7 @@ export function CleanPanel({
               size="lg"
               variant="destructive"
               ref={cleanButtonRef}
-              onClick={() => setConfirming(true)}
+              onClick={openConfirm}
               aria-busy={busyAction === "clean"}
               disabled={busy || !results || !totals.ready || cleanIds.length === 0}
             >
