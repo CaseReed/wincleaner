@@ -13,6 +13,8 @@
 //!    of `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%` or `%USERPROFILE%` is folded
 //!    back into the variable, so the file stays valid if the profile moves and
 //!    carries no account name. A path under none of the four is refused.
+//!    `%TEMP%` is skipped when it lies under `%LOCALAPPDATA%`: it changes with
+//!    the logon session (`pattern_for`).
 //! 3. **It fails closed.** A stored file that cannot be read or parsed aborts
 //!    the scan and the clean (`load`), it never degrades to "no exclusions" —
 //!    the failure mode of a silently ignored exclusion is deleting the very
@@ -112,6 +114,13 @@ fn strip_prefix_ci(target: &str, resolved: &str) -> Option<String> {
 /// `%USERPROFILE%`, and storing `%USERPROFILE%\AppData\Local\…` would be a
 /// second spelling for one directory — the same aliasing `winapp2.rs`
 /// normalises away.
+///
+/// With one exception: `%TEMP%` is not a candidate when it lies under
+/// `%LOCALAPPDATA%`. Its value depends on the logon session — a Remote Desktop
+/// session gets `…\Temp\2` — so `%TEMP%\keep.dat` stored from one session
+/// names another file in the next, while `windows.temp` still walks the
+/// original one. `%LOCALAPPDATA%\Temp\2\keep.dat` names the same file from
+/// every session.
 pub fn pattern_for(path: &str, scope: Scope, lookup: EnvLookup) -> Result<String, String> {
     let path = path.replace('/', "\\");
     let target = match scope {
@@ -127,6 +136,13 @@ pub fn pattern_for(path: &str, scope: Scope, lookup: EnvLookup) -> Result<String
         .iter()
         .filter_map(|name| lookup(name).map(|value| (*name, value.replace('/', "\\"))))
         .collect();
+    let local = lookup("LOCALAPPDATA").map(|value| value.replace('/', "\\"));
+    candidates.retain(|(name, value)| {
+        *name != "TEMP"
+            || !local
+                .as_deref()
+                .is_some_and(|local| strip_prefix_ci(value, local).is_some())
+    });
     candidates.sort_by_key(|(_, value)| std::cmp::Reverse(value.trim_end_matches('\\').len()));
 
     let (name, rel) = candidates
@@ -283,7 +299,7 @@ mod tests {
     fn a_file_becomes_a_variable_pattern_not_an_absolute_path() {
         let got = pattern_for(r"C:\Users\jo\AppData\Local\Temp\a\b.log", Scope::File, &env)
             .unwrap();
-        assert_eq!(got, r"%TEMP%\a\b.log");
+        assert_eq!(got, r"%LOCALAPPDATA%\Temp\a\b.log");
         assert!(!got.contains("C:\\"), "no absolute path may be stored: {got}");
         assert!(!got.contains("jo"), "no account name may be stored: {got}");
     }
@@ -292,16 +308,15 @@ mod tests {
     fn a_folder_becomes_a_recursive_pattern_on_the_parent() {
         let got = pattern_for(r"C:\Users\jo\AppData\Local\Temp\a\b.log", Scope::Folder, &env)
             .unwrap();
-        assert_eq!(got, r"%TEMP%\a\**");
+        assert_eq!(got, r"%LOCALAPPDATA%\Temp\a\**");
     }
 
-    /// `%TEMP%` resolves *under* `%LOCALAPPDATA%`, which resolves under
-    /// `%USERPROFILE%`. One directory must have one spelling, so the deepest
-    /// variable wins.
+    /// `%LOCALAPPDATA%` resolves under `%USERPROFILE%`. One directory must
+    /// have one spelling, so the deepest variable wins.
     #[test]
     fn the_longest_resolved_prefix_wins() {
-        let got = pattern_for(r"C:\Users\jo\AppData\Local\Temp\x.tmp", Scope::File, &env).unwrap();
-        assert!(got.starts_with("%TEMP%"), "{got}");
+        let got = pattern_for(r"C:\Users\jo\AppData\Local\app\x.tmp", Scope::File, &env).unwrap();
+        assert_eq!(got, r"%LOCALAPPDATA%\app\x.tmp");
 
         let roaming =
             pattern_for(r"C:\Users\jo\AppData\Roaming\app\x.tmp", Scope::File, &env).unwrap();
@@ -311,7 +326,39 @@ mod tests {
     #[test]
     fn the_comparison_ignores_ascii_case() {
         let got = pattern_for(r"c:\users\JO\appdata\local\temp\x.tmp", Scope::File, &env).unwrap();
-        assert_eq!(got, r"%TEMP%\x.tmp");
+        assert_eq!(got, r"%LOCALAPPDATA%\Temp\x.tmp");
+    }
+
+    /// A Remote Desktop session gets its own `%TEMP%` under the shared one.
+    /// Folded onto `%TEMP%`, an exclusion picked there would name
+    /// `…\Temp\2\2\keep.dat` from that session and `…\Temp\keep.dat` from
+    /// the console, while `windows.temp` walks the real file from either.
+    #[test]
+    fn a_session_temp_folder_is_stored_under_localappdata() {
+        let rdp = |name: &str| match name {
+            "TEMP" => Some(r"C:\Users\jo\AppData\Local\Temp\2".to_string()),
+            other => env(other),
+        };
+        let got = pattern_for(r"C:\Users\jo\AppData\Local\Temp\2\keep.dat", Scope::File, &rdp)
+            .unwrap();
+        assert_eq!(got, r"%LOCALAPPDATA%\Temp\2\keep.dat");
+
+        // The same pattern resolves to the same file from the console session.
+        let resolved = crate::rules::expand_env_with(&got, &env).unwrap();
+        assert!(
+            crate::scan::build_set(&[resolved])
+                .unwrap()
+                .is_match(crate::scan::to_slash(r"C:\Users\jo\AppData\Local\Temp\2\keep.dat")),
+            "{got}"
+        );
+
+        // A %TEMP% moved out of the profile's AppData keeps its own variable.
+        let moved = |name: &str| match name {
+            "TEMP" => Some(r"C:\Users\jo\tmp".to_string()),
+            other => env(other),
+        };
+        let got = pattern_for(r"C:\Users\jo\tmp\x.log", Scope::File, &moved).unwrap();
+        assert_eq!(got, r"%TEMP%\x.log");
     }
 
     /// A file named like a glob must match itself and nothing else. The
@@ -321,7 +368,7 @@ mod tests {
     fn glob_metacharacters_in_the_relative_part_are_escaped() {
         let got = pattern_for(r"C:\Users\jo\AppData\Local\Temp\report[1]*.txt", Scope::File, &env)
             .unwrap();
-        assert_eq!(got, r"%TEMP%\report[[]1[]][*].txt");
+        assert_eq!(got, r"%LOCALAPPDATA%\Temp\report[[]1[]][*].txt");
 
         // And it survives the trip back through the rule pipeline as a literal.
         let set = crate::scan::build_set(&[crate::rules::expand_env_with(&got, &env).unwrap()])
@@ -372,7 +419,7 @@ mod tests {
 
         assert_eq!(
             pattern_for_rule(at_root, Scope::File, &rule, &env).unwrap(),
-            r"%TEMP%\stray.tmp",
+            r"%LOCALAPPDATA%\Temp\stray.tmp",
         );
     }
 
@@ -386,7 +433,7 @@ mod tests {
         assert!(!folder_is_rule_root(nested, &rule, &env).unwrap());
         assert_eq!(
             pattern_for_rule(nested, Scope::Folder, &rule, &env).unwrap(),
-            r"%TEMP%\nested\**",
+            r"%LOCALAPPDATA%\Temp\nested\**",
         );
     }
 

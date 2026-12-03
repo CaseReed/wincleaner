@@ -29,7 +29,11 @@ Spec: `docs/design.md`. Manual checklist: `docs/manual-verification.md`.
   (`src-tauri/src/exclusions.rs`): the longest resolved prefix among `%TEMP%`,
   `%LOCALAPPDATA%`, `%APPDATA%`, `%USERPROFILE%` is folded back into the
   variable (ASCII-case-insensitive, on the long-path form the scanner uses), a
-  file becoming `%VAR%\rel\file.ext` and a folder `%VAR%\rel\dir\**`. The
+  file becoming `%VAR%\rel\file.ext` and a folder `%VAR%\rel\dir\**`.
+  `%TEMP%` is not a candidate when it lies under `%LOCALAPPDATA%`: a Remote
+  Desktop session has its own `…\Temp\2`, so a `%TEMP%` pattern would name
+  another file from another session, while `%LOCALAPPDATA%\Temp\…` names the
+  same one from all of them. The
   relative part goes through `globset::escape` segment by segment, exactly as a
   variable's value does in `expand_env_with`, so a file named `report[1].txt`
   matches itself and not a character class. A path under none of the four is
