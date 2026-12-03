@@ -19,23 +19,7 @@ import {
 import { toastError } from "@/lib/errors";
 import { markSeen, readLastSeen, shouldAnnounce } from "@/lib/whats-new";
 import { markNotified, readAutoCheck, readLastNotified, shouldNotify } from "@/lib/updates";
-
-const THEME_KEY = "wincleaner.theme";
-
-/// The remembered choice wins; otherwise we follow the system theme.
-function initialDark(): boolean {
-  try {
-    const stored = localStorage.getItem(THEME_KEY);
-    if (stored === "dark") return true;
-    if (stored === "light") return false;
-  } catch {
-    // localStorage unavailable: fall back to the system theme.
-  }
-  return (
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches
-  );
-}
+import { initialDark, THEME_KEY } from "@/lib/theme";
 
 /// The title bar is drawn by Windows, not by the WebView: the `dark` class
 /// does not reach it, only the Tauri window theme switches it.
