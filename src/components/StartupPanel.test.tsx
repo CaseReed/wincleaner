@@ -126,6 +126,13 @@ describe("StartupPanel", () => {
     );
   });
 
+  it("says it is reading, not that the list is empty, until the first read returns", () => {
+    api.listStartup.mockReturnValue(new Promise(() => {}));
+    render(<StartupPanel />);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading startup programs…");
+    expect(screen.queryByTestId("startup-empty")).toBeNull();
+  });
+
   it("shows a message when the list is empty", async () => {
     api.listStartup.mockResolvedValue([]);
     render(<StartupPanel />);
