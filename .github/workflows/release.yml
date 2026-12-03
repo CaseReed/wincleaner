@@ -11,30 +11,42 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: read
+# Each job asks for what it needs: the build never holds a token that can
+# write to the repository, and the job that can publish runs no build.
+permissions: {}
 
 jobs:
-  release:
+  build:
+    name: Build, test and sign
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read # Also enough to see published releases in the preflight.
       actions: read # SignPath inspects this run and downloads its build artifact.
+    outputs:
+      signed: ${{ steps.signpath.outputs.configured }}
+      # Named after this job's attempt: a rerun of the publish job alone still
+      # downloads what this attempt built and verified.
+      artifact: wincleaner-release-${{ github.run_attempt }}
     env:
       RELEASE_DIR: release-artifacts
     steps:
+      # The full history brings `origin/main`, which the preflight checks the
+      # tagged commit against. No credentials are left in the checkout.
       - name: Checkout tagged commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
+      # No npm or Rust cache anywhere in the release: a cache written by another
+      # workflow run must not be able to change what gets signed and published.
       - name: Install Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-          cache: npm
 
-      - name: Refuse published releases and mismatched tags
+      - name: Refuse published releases, mismatched tags and commits not on main
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/release-assets.mjs preflight
@@ -53,12 +65,7 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          components: clippy
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          workspaces: src-tauri
+          components: clippy, rustfmt
 
       - name: Install dependencies
         run: npm ci
@@ -78,6 +85,9 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
 
       # Tauri's beforeBuildCommand runs the TypeScript/Vite production build.
       - name: Build installers and portable executable
@@ -100,9 +110,11 @@ jobs:
             src-tauri/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
 
+      # The output keeps the artifact's `msi/` and `nsis/` folders: the staging
+      # step below walks them.
       - name: Sign installers with SignPath
         if: steps.signpath.outputs.configured == 'true'
-        uses: signpath/github-action-submit-signing-request@ced31329c0317e779dad2eec2a7c3bb46ea1343e # v1
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
@@ -124,11 +136,57 @@ jobs:
       - name: Generate checksums for the final binaries
         run: node scripts/release-assets.mjs checksums
 
+      - name: Hand the final binaries to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wincleaner-release-${{ github.run_attempt }}
+          path: release-artifacts/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attest and publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Create, fill and publish the draft release.
+      id-token: write # Sign the build provenance attestation.
+      attestations: write # Store it.
+    env:
+      RELEASE_DIR: release-artifacts
+    steps:
+      # The helper, CHANGELOG.md and package.json of the tagged commit; nothing
+      # here is built.
+      - name: Checkout tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - name: Download the final binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release-artifacts
+
+      - name: Require exactly the three binaries and a matching SHA256SUMS.txt
+        run: node scripts/release-assets.mjs verify
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: release-artifacts/WinCleaner_*
+
       # The helper creates/updates a DRAFT, downloads its complete asset set and
       # compares SHA-256 hashes against the final local files. Publication is its
       # last mutation. Any error leaves the release unpublished for investigation.
       - name: Upload draft, verify uploaded bytes, then publish
         env:
           GH_TOKEN: ${{ github.token }}
-          SIGNED_INSTALLERS: ${{ steps.signpath.outputs.configured }}
+          SIGNED_INSTALLERS: ${{ needs.build.outputs.signed }}
         run: node scripts/release-assets.mjs publish

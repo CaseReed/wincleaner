@@ -30,21 +30,29 @@
 
 ## What the release workflow does
 
-Pushing a tag matching `v*` triggers `.github/workflows/release.yml` on
-`windows-latest`:
+Pushing a tag matching `v*` triggers `.github/workflows/release.yml`. It has
+two jobs. `build` runs on `windows-latest` with a read-only token
+(`contents: read`, plus `actions: read` for SignPath) and does steps 1 to 5;
+`publish` runs on `ubuntu-latest`, builds nothing, and alone holds
+`contents: write` (plus `id-token: write` and `attestations: write` for the
+provenance attestation) for steps 6 and 7. Checkouts keep no credentials
+(`persist-credentials: false`), and no npm or Rust cache is restored: a cache
+written by another run must not be able to change what gets signed.
 
-1. Checks out the exact tagged commit, verifies `HEAD` against `GITHUB_SHA`,
-   compares the tag to the package version, and refuses an already published
-   release. Runs for the same tag are serialized. A failed draft can be retried;
-   a public release must be replaced by a new version, not modified by a rerun.
+1. Checks out the exact tagged commit with its full history, verifies `HEAD`
+   against `GITHUB_SHA`, compares the tag to the package version, refuses a
+   tagged commit that `origin/main` does not contain, and refuses an already
+   published release. Runs for the same tag are serialized. A failed draft can
+   be retried; a public release must be replaced by a new version, not modified
+   by a rerun.
 2. Validates the SignPath configuration before building: zero secrets explicitly
    selects unsigned distribution, all four selects signing, and a partial
    configuration fails with the missing secret names (never their values).
 3. Installs Rust and Node, runs `npm ci`, checks version consistency across the
    four version files, regenerates What's new, and runs the full frontend and
-   Rust suites (single-threaded), Clippy, the Tauri production build and native
-   WebView2 sandbox smoke. These checks run on the tagged commit even if main
-   previously passed CI.
+   Rust suites (single-threaded), Clippy, `cargo fmt --check`, the Tauri
+   production build and native WebView2 sandbox smoke. These checks run on the
+   tagged commit even if main previously passed CI.
 4. Requires nonempty MSI, NSIS and portable executable outputs from that build.
    The portable binary is renamed to **`WinCleaner_<version>_x64-portable.exe`**.
    A `portable.txt` next to it moves the stores beside the executable
@@ -53,11 +61,17 @@ Pushing a tag matching `v*` triggers `.github/workflows/release.yml` on
    completion, requires exactly those two installers in the result (including
    nested artifact directories), then verifies each Authenticode signature is
    valid and trusted by Windows. Missing or unsigned results fail the run.
-6. Generates `SHA256SUMS.txt` for the final binaries, creates or resumes a
-   **draft** release, and uploads the three binaries plus that manifest. It
-   downloads every asset to a fresh directory and compares the exact asset set,
-   nonempty contents and SHA-256 hashes against the local build. Extra, missing
-   or altered assets keep the release unpublished.
+6. Generates `SHA256SUMS.txt` for the final binaries and hands the three
+   binaries and that manifest to `publish` as a workflow artifact. `publish`
+   checks the set and the manifest again, records a build provenance
+   attestation for the three binaries (`actions/attest-build-provenance`;
+   `gh attestation verify <file> --repo CaseReed/wincleaner` checks one), then
+   creates or resumes a **draft** release and uploads them. It finds the draft
+   through the release listing, which shows drafts to a token with write
+   access (`releases/tags/<tag>` only returns published releases). It downloads
+   every asset to a fresh directory and compares the exact asset set, nonempty
+   contents and SHA-256 hashes against the handed-over files. Extra, missing or
+   altered assets keep the release unpublished.
 7. Rechecks the draft and publishes it as the final mutation. Tags containing a
    hyphen are prereleases and do not replace the latest stable release.
 

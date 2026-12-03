@@ -4,7 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { assetNames, assertDraft, publishRelease, readRelease, signingConfigured, stageArtifacts, stageSignedInstallers, verifyAssets, writeChecksums } from "./release-assets.mjs";
+import { assetNames, assertDraft, assertOnMain, publishRelease, readRelease, signingConfigured, stageArtifacts, stageSignedInstallers, verifyAssets, writeChecksums } from "./release-assets.mjs";
 
 const version = "1.2.3";
 const tag = `v${version}`;
@@ -43,11 +43,33 @@ describe("release preflight", () => {
     }
   });
 
-  it("distinguishes HTTP 404 from authentication or network failures", () => {
-    expect(readRelease("owner/repo", tag, () => { throw { stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}' }; })).toBeNull();
+  it("finds a draft or published release in the paginated listing, and reports none as null", () => {
+    const draft = { draft: true, tag_name: tag };
+    const listing = (pages) => () => JSON.stringify(pages);
+    expect(readRelease("owner/repo", tag, listing([[{ draft: false, tag_name: "v1.0.0" }], [draft]]))).toEqual(draft);
+    expect(readRelease("owner/repo", tag, listing([[{ draft: false, tag_name: "v1.0.0" }]]))).toBeNull();
+    expect(readRelease("owner/repo", tag, listing([[]]))).toBeNull();
+    let args;
+    readRelease("owner/repo", tag, (...call) => { args = call; return "[[]]"; });
+    expect(args).toEqual(["api", "--paginate", "--slurp", "repos/owner/repo/releases?per_page=100"]);
+  });
+
+  it("never reads a failure, an odd answer or a duplicate tag as permission to create a release", () => {
     expect(() => readRelease("owner/repo", tag, () => { throw { stdout: "HTTP/2.0 401 Unauthorized\n\n{}" }; })).toThrow(/Could not inspect/);
     expect(() => readRelease("owner/repo", tag, () => { throw new Error("network error"); })).toThrow(/Could not inspect/);
-    expect(readRelease("owner/repo", tag, () => `HTTP/2.0 200 OK\r\ncontent-type: application/json\r\n\r\n${JSON.stringify({ draft: true })}`)).toEqual({ draft: true });
+    expect(() => readRelease("owner/repo", tag, () => "not json")).toThrow(/Unexpected/);
+    expect(() => readRelease("owner/repo", tag, () => JSON.stringify({ message: "Not Found" }))).toThrow(/Unexpected/);
+    const twice = JSON.stringify([[{ draft: true, tag_name: tag }, { draft: true, tag_name: tag }]]);
+    expect(() => readRelease("owner/repo", tag, () => twice)).toThrow(/Several releases/);
+  });
+
+  it("refuses a tagged commit that main does not contain", () => {
+    expect(() => assertOnMain(() => "")).not.toThrow();
+    let args;
+    assertOnMain((...call) => { args = call; return ""; });
+    expect(args).toEqual(["merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"]);
+    expect(() => assertOnMain(() => { throw Object.assign(new Error("exit 1"), { status: 1 }); })).toThrow(/not on main/);
+    expect(() => assertOnMain(() => { throw Object.assign(new Error("bad ref"), { status: 128 }); })).toThrow(/Could not check/);
   });
 });
 
@@ -100,7 +122,10 @@ describe("release artifacts", () => {
     const directory = temporaryDirectory();
     const packageVersion = JSON.parse(readFileSync("package.json", "utf8")).version;
     for (const name of assetNames(packageVersion).slice(0, 2)) writeFileSync(join(directory, name), "unsigned test fixture");
-    const result = spawnSync("pwsh", ["-NoProfile", "-File", "scripts/verify-signatures.ps1", "-Directory", directory], { encoding: "utf8" });
+    // CI runners have PowerShell 7; a Windows machine may only have Windows
+    // PowerShell 5.1, which runs the script the same way.
+    const shell = spawnSync("pwsh", ["-NoProfile", "-Command", "exit 0"]).error ? "powershell.exe" : "pwsh";
+    const result = spawnSync(shell, ["-NoProfile", "-File", "scripts/verify-signatures.ps1", "-Directory", directory], { encoding: "utf8" });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("does not have a valid trusted Authenticode signature");
   });
@@ -130,6 +155,38 @@ function publication({ published = false, existingDraft = false, publishDuringUp
 }
 
 describe("publication ordering", () => {
+  /// GitHub as `gh` sees it with a push token: the listing includes drafts,
+  /// `releases/tags/{tag}` would not. The helper must find the draft it has
+  /// just created, through its own `readRelease`.
+  it("finds the draft it created through the release listing, then publishes it", () => {
+    const directory = fixtures();
+    const downloadDirectory = temporaryDirectory();
+    const releases = [{ draft: false, tag_name: "v1.0.0", assets: [] }];
+    const calls = [];
+    const run = (...args) => {
+      calls.push(args);
+      const [command, action] = args;
+      if (command === "api") {
+        // What `gh api --include` prints for a tag whose release is a draft.
+        if (args.some((arg) => arg.includes("/releases/tags/"))) throw { stdout: 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}' };
+        return JSON.stringify([releases]);
+      }
+      const draft = releases.find((release) => release.tag_name === tag);
+      if (action === "create") releases.push({ draft: true, tag_name: tag, assets: [] });
+      if (action === "upload") draft.assets.push({ name: args[3].split(/[\\/]/).pop(), size: 10, state: "uploaded" });
+      if (action === "download") {
+        for (const name of [...assetNames(version), "SHA256SUMS.txt"]) copyFileSync(join(directory, name), join(downloadDirectory, name));
+      }
+      if (action === "edit" && args.includes("--draft=false")) draft.draft = false;
+      return "";
+    };
+    publishRelease({ repository: "owner/repo", tag, version, directory, notesFile: "notes.md", run, downloadDirectory });
+    expect(calls.filter((call) => call[1] === "create")).toHaveLength(1);
+    expect(releases.filter((release) => release.tag_name === tag)).toEqual([
+      expect.objectContaining({ draft: false }),
+    ]);
+  });
+
   it("performs no mutation when the release has already been published", () => {
     const test = publication({ published: true });
     expect(test.invoke).toThrow(/already published/);
