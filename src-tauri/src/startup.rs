@@ -184,26 +184,66 @@ fn startup_folder() -> Option<std::path::PathBuf> {
     )
 }
 
-fn approved_key_for(source: StartupSource) -> &'static str {
-    match source {
-        StartupSource::Folder => APPROVED_FOLDER_KEY,
-        _ => APPROVED_RUN_KEY,
+/// `read_hkcu_binary`'s shape: subkey and value name in, the raw bytes out.
+type ReadBinary = fn(&str, &str) -> Result<Option<Vec<u8>>, StartupError>;
+
+/// Where the startup entries and their approval values live. `real` is the
+/// user's own; the tests point every key at a scratch subkey of
+/// `HKCU\Software\wincleaner-test` and the folder at a `TempDir`, so the
+/// write path is exercised without touching the real Run keys.
+struct Location {
+    run: String,
+    run_once: String,
+    approved_run: String,
+    approved_folder: String,
+    folder: Option<std::path::PathBuf>,
+    /// `read_hkcu_binary` in the application; injected so a test can make one
+    /// approval value unreadable.
+    approval: ReadBinary,
+}
+
+impl Location {
+    fn real() -> Self {
+        Location {
+            run: RUN_KEY.to_string(),
+            run_once: RUN_ONCE_KEY.to_string(),
+            approved_run: APPROVED_RUN_KEY.to_string(),
+            approved_folder: APPROVED_FOLDER_KEY.to_string(),
+            folder: startup_folder(),
+            approval: read_hkcu_binary,
+        }
+    }
+
+    fn approved_key_for(&self, source: StartupSource) -> &str {
+        match source {
+            StartupSource::Folder => &self.approved_folder,
+            _ => &self.approved_run,
+        }
+    }
+
+    /// `None` when the approval value exists and cannot be read: the entry's
+    /// state is unknown, and a switch showing a guess could flip it the wrong
+    /// way. One such value no longer hides every other entry.
+    fn is_enabled(&self, source: StartupSource, name: &str) -> Option<bool> {
+        match (self.approval)(self.approved_key_for(source), name) {
+            Ok(None) => Some(true),
+            Ok(Some(bytes)) => Some(decode_startup_state(&bytes)),
+            Err(_) => None,
+        }
     }
 }
 
-fn is_enabled(source: StartupSource, name: &str) -> Result<bool, StartupError> {
-    let blob = read_hkcu_binary(approved_key_for(source), name)?;
-    Ok(match blob {
-        None => true,
-        Some(bytes) => decode_startup_state(&bytes),
-    })
+pub fn list_startup() -> Result<Vec<StartupEntry>, StartupError> {
+    list_in(&Location::real())
 }
 
-pub fn list_startup() -> Result<Vec<StartupEntry>, StartupError> {
+fn list_in(location: &Location) -> Result<Vec<StartupEntry>, StartupError> {
     let mut entries: Vec<StartupEntry> = Vec::new();
 
-    for (name, command) in read_run_values(RUN_KEY)? {
-        let enabled = is_enabled(StartupSource::Run, &name)?;
+    for (name, command) in read_run_values(&location.run)? {
+        let Some(enabled) = location.is_enabled(StartupSource::Run, &name) else {
+            continue;
+        };
         entries.push(StartupEntry {
             id: entry_id(StartupSource::Run, &name),
             name: name.clone(),
@@ -213,7 +253,7 @@ pub fn list_startup() -> Result<Vec<StartupEntry>, StartupError> {
         });
     }
 
-    for (name, command) in read_run_values(RUN_ONCE_KEY)? {
+    for (name, command) in read_run_values(&location.run_once)? {
         entries.push(StartupEntry {
             id: entry_id(StartupSource::RunOnce, &name),
             name: name.clone(),
@@ -224,8 +264,8 @@ pub fn list_startup() -> Result<Vec<StartupEntry>, StartupError> {
         });
     }
 
-    if let Some(folder) = startup_folder() {
-        if let Ok(read_dir) = std::fs::read_dir(&folder) {
+    if let Some(folder) = &location.folder {
+        if let Ok(read_dir) = std::fs::read_dir(folder) {
             for item in read_dir.flatten() {
                 let file_name = item.file_name().to_string_lossy().to_string();
                 if file_name.eq_ignore_ascii_case("desktop.ini") {
@@ -234,7 +274,9 @@ pub fn list_startup() -> Result<Vec<StartupEntry>, StartupError> {
                 if !item.file_type().map(|t| t.is_file()).unwrap_or(false) {
                     continue;
                 }
-                let enabled = is_enabled(StartupSource::Folder, &file_name)?;
+                let Some(enabled) = location.is_enabled(StartupSource::Folder, &file_name) else {
+                    continue;
+                };
                 entries.push(StartupEntry {
                     id: entry_id(StartupSource::Folder, &file_name),
                     name: file_name.clone(),
@@ -253,16 +295,20 @@ pub fn list_startup() -> Result<Vec<StartupEntry>, StartupError> {
 /// Enables or disables an entry by writing its StartupApproved blob. The entry
 /// is never deleted. `RunOnce` is refused.
 pub fn set_startup_enabled(id: &str, enabled: bool) -> Result<(), StartupError> {
+    set_enabled_in(&Location::real(), id, enabled)
+}
+
+fn set_enabled_in(location: &Location, id: &str, enabled: bool) -> Result<(), StartupError> {
     let (source, name) = parse_entry_id(id)?;
     if source == StartupSource::RunOnce {
         return Err(StartupError::ReadOnlySource);
     }
-    let exists = list_startup()?.into_iter().any(|e| e.id == id);
+    let exists = list_in(location)?.into_iter().any(|e| e.id == id);
     if !exists {
         return Err(StartupError::NotFound(id.to_string()));
     }
     let blob = encode_startup_state(enabled, now_filetime());
-    write_hkcu_binary(approved_key_for(source), &name, &blob)
+    write_hkcu_binary(location.approved_key_for(source), &name, &blob)
 }
 
 #[cfg(test)]
@@ -433,17 +479,111 @@ mod tests {
         assert!(matches!(err, StartupError::ReadOnlySource));
     }
 
-    /// Environment-coupled test: it reads the real Run/RunOnce keys and the
-    /// real Startup folder of the current user (read-only, nothing is
-    /// modified). The list therefore depends on the machine: the assertions
-    /// only cover shape invariants, never expected content.
-    #[test]
-    fn listing_startup_entries_does_not_panic() {
-        let entries = list_startup().unwrap();
-        for e in &entries {
-            assert!(!e.id.is_empty());
-            assert!(!e.name.is_empty());
-            assert!(parse_entry_id(&e.id).is_ok());
+    /// Every key under one scratch subkey, the folder in a `TempDir`: the
+    /// real Run keys and Startup folder are never read nor written.
+    fn scratch_location(key: &ScratchTestKey, folder: &std::path::Path) -> Location {
+        Location {
+            run: format!("{}\\Run", key.0),
+            run_once: format!("{}\\RunOnce", key.0),
+            approved_run: format!("{}\\ApprovedRun", key.0),
+            approved_folder: format!("{}\\ApprovedFolder", key.0),
+            folder: Some(folder.to_path_buf()),
+            approval: read_hkcu_binary,
         }
+    }
+
+    fn write_run_value(subkey: &str, name: &str, command: &str) {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu.create_subkey(subkey).unwrap();
+        key.set_value(name, &command.to_string()).unwrap();
+    }
+
+    #[test]
+    fn listing_reads_run_run_once_and_the_folder_with_their_state() {
+        let key = ScratchTestKey::new("list");
+        let folder = tempfile::TempDir::new().unwrap();
+        let location = scratch_location(&key, folder.path());
+        write_run_value(&location.run, "App", r"C:\Tools\app.exe");
+        write_run_value(&location.run_once, "Patch", r"C:\Tools\patch.exe");
+        std::fs::write(folder.path().join("Notes.lnk"), b"").unwrap();
+        std::fs::write(folder.path().join("desktop.ini"), b"").unwrap();
+        write_hkcu_binary(
+            &location.approved_folder,
+            "Notes.lnk",
+            &encode_startup_state(false, 1),
+        )
+        .unwrap();
+
+        let entries = list_in(&location).unwrap();
+        let ids: Vec<(&str, bool)> = entries.iter().map(|e| (e.id.as_str(), e.enabled)).collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("run:App", true),
+                ("folder:Notes.lnk", false),
+                ("run-once:Patch", true)
+            ]
+        );
+    }
+
+    #[test]
+    fn toggling_an_entry_writes_its_approval_value_and_nothing_else() {
+        let key = ScratchTestKey::new("toggle");
+        let folder = tempfile::TempDir::new().unwrap();
+        let location = scratch_location(&key, folder.path());
+        write_run_value(&location.run, "App", r"C:\Tools\app.exe");
+        std::fs::write(folder.path().join("Notes.lnk"), b"").unwrap();
+
+        set_enabled_in(&location, "run:App", false).unwrap();
+        set_enabled_in(&location, "folder:Notes.lnk", false).unwrap();
+        let approved = read_hkcu_binary(&location.approved_run, "App")
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved.len(), 12);
+        assert!(!decode_startup_state(&approved));
+        assert!(list_in(&location).unwrap().iter().all(|e| !e.enabled));
+
+        set_enabled_in(&location, "run:App", true).unwrap();
+        let approved = read_hkcu_binary(&location.approved_run, "App")
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved, encode_startup_state(true, 0).to_vec());
+        // The Run value itself is never touched.
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let command: String = hkcu
+            .open_subkey(&location.run)
+            .unwrap()
+            .get_value("App")
+            .unwrap();
+        assert_eq!(command, r"C:\Tools\app.exe");
+
+        assert!(matches!(
+            set_enabled_in(&location, "run:Missing", false).unwrap_err(),
+            StartupError::NotFound(_)
+        ));
+    }
+
+    #[test]
+    fn an_entry_whose_state_cannot_be_read_is_left_out_not_the_whole_list() {
+        fn unreadable_for_broken(key: &str, name: &str) -> Result<Option<Vec<u8>>, StartupError> {
+            if name == "Broken" {
+                return Err(StartupError::Io("access denied".into()));
+            }
+            read_hkcu_binary(key, name)
+        }
+        let key = ScratchTestKey::new("unreadable");
+        let folder = tempfile::TempDir::new().unwrap();
+        let mut location = scratch_location(&key, folder.path());
+        location.approval = unreadable_for_broken;
+        write_run_value(&location.run, "App", r"C:\Tools\app.exe");
+        write_run_value(&location.run, "Broken", r"C:\Tools\broken.exe");
+
+        let entries = list_in(&location).unwrap();
+        let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["run:App"]);
+        assert!(matches!(
+            set_enabled_in(&location, "run:Broken", false).unwrap_err(),
+            StartupError::NotFound(_)
+        ));
     }
 }

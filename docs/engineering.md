@@ -244,7 +244,11 @@ repository root.
   disk before launching: the row's kind (`is_file`/`is_dir`, false for a link),
   the same tag rule, and where it resolves.
 - Never a registry cleaner. Startup: we only write the `StartupApproved` blob
-  (bit 0 = disabled), never a deletion, RunOnce is read-only.
+  (bit 0 = disabled), never a deletion, RunOnce is read-only. An entry whose
+  approval value exists but cannot be read is left out of the list rather
+  than shown with a guessed state. `startup.rs::Location` carries every key
+  and the folder, so the tests list and toggle under
+  `HKCU\Software\wincleaner-test` and a `TempDir`.
 - Tests: never against the real profile, the real recycle bin or the real Run
   keys. `TempDir` and `HKCU\Software\wincleaner-test` only.
 - The safety harness (`src-tauri/tests/safety_harness.rs`) must pass; a new
