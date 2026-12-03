@@ -1,8 +1,10 @@
 //! IPC for read-only Space navigation. Only generation-bound row indices enter.
 use crate::commands::{blocking, operation_lock, sandbox_status_of, SandboxState};
 use crate::rules::{canonical_profile_with, system_env};
-use crate::scan::{confined_root, is_reparse_point, Containment};
-use crate::space::{launch_explorer, scan_space, scan_space_with, SpaceProgress, SpaceResult};
+use crate::scan::Containment;
+use crate::space::{
+    launch_explorer, scan_space, scan_space_with, space_root, SpaceProgress, SpaceResult,
+};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -111,9 +113,11 @@ impl LastSpace {
             )
         };
         let mut result = if let Some(target) = target {
-            if !std::fs::symlink_metadata(&target.1)
-                .is_ok_and(|md| md.is_dir() && !is_reparse_point(&md))
-            {
+            // `is_dir` is false for a junction or a directory symbolic link;
+            // the walk's own `space_root` then rechecks the tag and the
+            // profile, so a cloud folder can be explored and a redirection
+            // cannot.
+            if !std::fs::symlink_metadata(&target.1).is_ok_and(|md| md.is_dir()) {
                 return Err("This folder can no longer be measured: measure again".to_string());
             }
             let mut local = scan_space_with(&[target], profile, progress);
@@ -172,7 +176,10 @@ pub fn space_scan_in(
 }
 
 /// Recheck the on-disk path before Explorer receives it: a known row may have
-/// become a junction after its measurement. The launcher stays injected in tests.
+/// become a junction, or a folder a file Explorer would open, after its
+/// measurement. `is_file`/`is_dir` are false for a symbolic link or a junction;
+/// `space_root` applies the walk's own tag rule, so a OneDrive placeholder can
+/// be revealed. The launcher stays injected in tests.
 fn reveal_with(
     path: &Path,
     kind: RevealKind,
@@ -186,9 +193,8 @@ fn reveal_with(
         RevealKind::Folder => md.is_dir(),
     };
     if !expected_kind
-        || is_reparse_point(&md)
         || !matches!(
-            confined_root(&path.to_string_lossy(), profile),
+            space_root(&path.to_string_lossy(), profile),
             Containment::Walkable
         )
     {
@@ -483,6 +489,18 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0], (file, true));
         assert_eq!(seen[1], (PathBuf::from(&roots[0].1), false));
+    }
+
+    /// A Folder row that has since become a file is not handed to Explorer,
+    /// which would open it rather than show it; the reverse is refused too.
+    #[test]
+    fn a_row_whose_kind_changed_on_disk_is_never_revealed() {
+        let (dir, profile, _roots) = fixture();
+        let folder = dir.path().join("Downloads").join("small");
+        let file = folder.join("deep").join("local.bin");
+        let never = |_: &Path, _| -> Result<(), String> { panic!("must never launch") };
+        assert!(reveal_with(&file, RevealKind::Folder, &profile, &never).is_err());
+        assert!(reveal_with(&folder, RevealKind::File, &profile, &never).is_err());
     }
 
     #[test]

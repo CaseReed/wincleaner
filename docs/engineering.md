@@ -205,17 +205,23 @@ repository root.
   (`src-tauri/src/space.rs`, `space_commands.rs`). It
   measures the six known folders (`SHGetKnownFolderPath`, so an
   OneDrive-redirected folder is honoured), ranks what it finds and hands
-  Explorer a path to show. Its roots go through `scan.rs::confined_root` like
-  any walk root — one that resolves outside the profile, or is a reparse point,
-  is refused and reported by name in `skipped_roots` — and `space_reveal` takes
-  a generation and **index** into `space_commands::LastSpace`, never a path, exactly like
-  `add_exclusion`. It refuses while a sandbox is active: the folders it
-  measures are the user's real ones.
+  Explorer a path to show. Being read-only, its walk has its own reparse rule
+  rather than the deletion guards (`space.rs::footprint`, `space_root`): it
+  reads each reparse tag and refuses only name surrogates (junctions, symbolic
+  links, mount points), so OneDrive Files On-Demand folders, whose cloud tag
+  redirects nothing, are measured; an online-only file counts for its
+  allocated size, not its logical one. A root must still resolve under the
+  canonical profile, or it is refused and reported by name in
+  `skipped_roots`. `space_reveal` takes a generation and **index** into
+  `space_commands::LastSpace`, never a path, exactly like `add_exclusion`. It
+  refuses while a sandbox is active: the folders it measures are the user's
+  real ones.
 - Space exploration resolves only a root/folder index in the current generation,
   rechecks containment, then measures that folder's own top 100 files and top
   20 subfolders. It retains only the overview and current bounded ranking;
   navigation invalidates older handles. Explorer reveal rechecks the path on
-  disk, including junction ancestors, before launching.
+  disk before launching: the row's kind (`is_file`/`is_dir`, false for a link),
+  the same tag rule, and where it resolves.
 - Never a registry cleaner. Startup: we only write the `StartupApproved` blob
   (bit 0 = disabled), never a deletion, RunOnce is read-only.
 - Tests: never against the real profile, the real recycle bin or the real Run
