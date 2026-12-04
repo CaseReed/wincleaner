@@ -74,10 +74,12 @@ export function CleanReportCard({ report, onCopyReport, onCopyReportJson }: {
                   {report.skipped.map((s, index) => (
                     // The raw message stays reachable — hover, or the JSON
                     // report — but what is read is the translated reason.
+                    // Wrapped, not truncated: a profile path alone fills the
+                    // line, and the reason after it would be cut off.
                     // Keyed by position: one path can be skipped twice (two
                     // rules reaching the same file), and the list never
                     // reorders.
-                    <li key={index} className="truncate" title={s.reason}>
+                    <li key={index} className="break-all" title={s.reason}>
                       {s.path} — {t(skipReasonKey(s.code))}
                     </li>
                   ))}
