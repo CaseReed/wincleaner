@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-04
+
 ### Changed
 
 - Update the dependencies to their new major versions: the Windows API
@@ -798,7 +800,8 @@ Initial MVP release.
 - Fixes from an internal security audit of the cleanup and startup paths
   (path containment, reparse-point handling, and CSP tightening).
 
-[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/CaseReed/wincleaner/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/CaseReed/wincleaner/compare/v0.10.3...v0.11.0
 [0.10.3]: https://github.com/CaseReed/wincleaner/compare/v0.10.1...v0.10.3
 [0.10.1]: https://github.com/CaseReed/wincleaner/compare/v0.10.0...v0.10.1
