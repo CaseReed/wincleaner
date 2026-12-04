@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-04
+
 ### Added
 
 - **Anonymous usage statistics**, so the project knows how many people use
@@ -68,6 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing, points outside the profile, or points to a folder that is not safe
   to clean) now appears in the interface language instead of in English. The
   original English stays as the row's tooltip.
+- The cleanup report's list of skipped files wraps long paths instead of
+  cutting them off, so the reason after a long path (such as "File in use or
+  locked") stays visible.
 
 ## [0.11.2] - 2026-12-04
 
@@ -885,7 +890,8 @@ Initial MVP release.
 - Fixes from an internal security audit of the cleanup and startup paths
   (path containment, reparse-point handling, and CSP tightening).
 
-[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.11.2...HEAD
+[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/CaseReed/wincleaner/compare/v0.11.2...v0.12.0
 [0.11.2]: https://github.com/CaseReed/wincleaner/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/CaseReed/wincleaner/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/CaseReed/wincleaner/compare/v0.10.3...v0.11.0
