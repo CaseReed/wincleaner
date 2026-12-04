@@ -68,7 +68,9 @@ written by another run must not be able to change what gets signed.
    `gh attestation verify <file> --repo CaseReed/wincleaner` checks one), then
    creates or resumes a **draft** release and uploads them. It finds the draft
    through the release listing, which shows drafts to a token with write
-   access (`releases/tags/<tag>` only returns published releases). It downloads
+   access (`releases/tags/<tag>` only returns published releases). The listing
+   lags a few seconds behind a create, so a draft that should exist is looked
+   up again for about 30 seconds before the run gives up. It downloads
    every asset to a fresh directory and compares the exact asset set, nonempty
    contents and SHA-256 hashes against the handed-over files. Extra, missing or
    altered assets keep the release unpublished.

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The release workflow waits for the draft it has just created to appear in
+  GitHub's release listing, which lags by a few seconds, instead of stopping
+  with "Release draft disappeared" before uploading anything.
+
 ## [0.11.0] - 2026-12-04
 
 ### Added

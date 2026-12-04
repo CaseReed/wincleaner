@@ -4,7 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { assetNames, assertDraft, assertOnMain, publishRelease, readRelease, signingConfigured, stageArtifacts, stageSignedInstallers, verifyAssets, writeChecksums } from "./release-assets.mjs";
+import { LISTING_DELAYS_MS, assetNames, assertDraft, assertOnMain, publishRelease, readExpectedDraft, readRelease, signingConfigured, stageArtifacts, stageSignedInstallers, verifyAssets, writeChecksums } from "./release-assets.mjs";
 
 const version = "1.2.3";
 const tag = `v${version}`;
@@ -185,6 +185,52 @@ describe("publication ordering", () => {
     expect(releases.filter((release) => release.tag_name === tag)).toEqual([
       expect.objectContaining({ draft: false }),
     ]);
+  });
+
+  /// The first v0.11.0 run: the draft was created, then missing from the
+  /// listing two seconds later, and the run stopped with "Release draft
+  /// disappeared" before uploading anything.
+  it("waits for a draft the listing does not show yet after creating it", () => {
+    const directory = fixtures();
+    const downloadDirectory = temporaryDirectory();
+    const releases = [];
+    let hiddenReads = 2;
+    const waits = [];
+    const run = (...args) => {
+      const [command, action] = args;
+      if (command === "api") {
+        const listed = releases.filter((release) => !(release.tag_name === tag && release.draft && hiddenReads-- > 0));
+        return JSON.stringify([listed]);
+      }
+      const draft = releases.find((release) => release.tag_name === tag);
+      if (action === "create") releases.push({ draft: true, tag_name: tag, assets: [] });
+      if (action === "upload") draft.assets.push({ name: args[3].split(/[\\/]/).pop(), size: 10, state: "uploaded" });
+      if (action === "download") {
+        for (const name of [...assetNames(version), "SHA256SUMS.txt"]) copyFileSync(join(directory, name), join(downloadDirectory, name));
+      }
+      if (action === "edit" && args.includes("--draft=false")) draft.draft = false;
+      return "";
+    };
+    publishRelease({ repository: "owner/repo", tag, version, directory, notesFile: "notes.md", run, downloadDirectory, wait: (ms) => waits.push(ms) });
+    expect(waits).toEqual(LISTING_DELAYS_MS.slice(0, 2));
+    expect(releases).toEqual([expect.objectContaining({ draft: false, tag_name: tag })]);
+  });
+
+  it("gives up on a draft that never shows, without uploading anything", () => {
+    const waits = [];
+    expect(() => readExpectedDraft(() => null, tag, (ms) => waits.push(ms))).toThrow("Release draft disappeared");
+    expect(waits).toEqual(LISTING_DELAYS_MS);
+    const directory = fixtures();
+    const calls = [];
+    const run = (...args) => { calls.push(args); return args[0] === "api" ? "[[]]" : ""; };
+    expect(() => publishRelease({ repository: "owner/repo", tag, version, directory, notesFile: "notes.md", run, wait: () => {} })).toThrow("Release draft disappeared");
+    expect(calls.filter((call) => call[0] === "release").map((call) => call[1])).toEqual(["create"]);
+  });
+
+  it("still refuses a published release found while waiting", () => {
+    let reads = 0;
+    const read = () => (++reads < 3 ? null : { draft: false, tag_name: tag, assets: [] });
+    expect(() => readExpectedDraft(read, tag, () => {})).toThrow(/already published/);
   });
 
   it("performs no mutation when the release has already been published", () => {

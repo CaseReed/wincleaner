@@ -128,31 +128,50 @@ export function assertOnMain(run = git) {
   }
 }
 
-export function publishRelease({ repository, tag, version, directory, notesFile, run = gh, getRelease = readRelease, downloadDirectory }) {
+/// Waits between lookups of a draft that should exist: about 30 seconds in all.
+export const LISTING_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
+
+function pause(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/// The draft this run created or resumed. The release listing lags behind a
+/// create by a few seconds (the first v0.11.0 run created its draft, listed
+/// the releases two seconds later and did not find it), so a missing draft is
+/// looked up again before it is declared gone. A published or mismatched
+/// release still throws at once, before any mutation.
+export function readExpectedDraft(read, tag, wait = pause, delays = LISTING_DELAYS_MS) {
+  for (const delay of [0, ...delays]) {
+    if (delay) wait(delay);
+    const release = read();
+    if (release) {
+      assertDraft(release, tag);
+      return release;
+    }
+  }
+  throw new Error("Release draft disappeared");
+}
+
+export function publishRelease({ repository, tag, version, directory, notesFile, run = gh, getRelease = readRelease, downloadDirectory, wait = pause }) {
   verifyAssets(directory, version);
   let release = getRelease(repository, tag, run);
   assertDraft(release, tag);
   if (!release) {
     run("release", "create", tag, "--repo", repository, "--draft", "--verify-tag", "--title", `WinCleaner ${tag}`, "--notes-file", notesFile, ...(version.includes("-") ? ["--prerelease"] : []));
   }
+  const draft = () => readExpectedDraft(() => getRelease(repository, tag, run), tag, wait);
   for (const name of [...assetNames(version), "SHA256SUMS.txt"]) {
-    release = getRelease(repository, tag, run);
-    if (!release) throw new Error("Release draft disappeared");
-    assertDraft(release, tag);
+    release = draft();
     run("release", "upload", tag, join(directory, name), "--repo", repository, "--clobber");
   }
-  release = getRelease(repository, tag, run);
-  if (!release) throw new Error("Release draft disappeared");
-  assertDraft(release, tag);
+  release = draft();
   run("release", "edit", tag, "--repo", repository, "--notes-file", notesFile);
   const downloaded = downloadDirectory ?? mkdtempSync(join(tmpdir(), "wincleaner-release-"));
   run("release", "download", tag, "--repo", repository, "--dir", downloaded);
   verifyAssets(downloaded, version, directory);
   // Publication is deliberately the final mutation, after a fresh draft check
   // and downloading every uploaded byte to verify it against the local build.
-  release = getRelease(repository, tag, run);
-  if (!release) throw new Error("Release draft disappeared");
-  assertDraft(release, tag);
+  release = draft();
   const expected = [...assetNames(version), "SHA256SUMS.txt"].sort();
   if (JSON.stringify(release.assets.map((asset) => asset.name).sort()) !== JSON.stringify(expected) || release.assets.some((asset) => asset.state !== "uploaded" || asset.size <= 0)) {
     throw new Error("GitHub release assets are incomplete or unexpected");
