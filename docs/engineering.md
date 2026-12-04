@@ -155,13 +155,25 @@ repository root.
   `FILE_ATTRIBUTE_REPARSE_POINT` or whose `canonicalize` form leaves the
   canonical profile; `clean.rs::deletable_path` requires, right before every
   deletion, a regular file that is not a reparse point and resolves under the
-  profile — in `Trash` mode that means checked per file immediately before it
-  joins a batch of at most 500 (`clean.rs::TRASH_BATCH`), and the batch is sent
-  right after the rule's files are checked; a path approved earlier in that
-  same batch is not re-checked before the shell call (`docs/safety-harness.md`,
-  "What it does not prove"). Never walk nor delete without going through those
-  two guards
-  (walkdir descends into its root even when that root is a junction, and
+  profile. It opens the path on its last name itself
+  (`FILE_FLAG_OPEN_REPARSE_POINT`), with delete access and no delete sharing,
+  reads every check from that handle (attributes, size, modification time,
+  `GetFinalPathNameByHandleW` against the canonical profile), and
+  `Permanent` mode deletes through the same handle
+  (`FILE_DISPOSITION_INFO_EX`, POSIX semantics, read-only files included as
+  `remove_file` did): the file deleted is the file checked, and nobody can
+  rename it away in between. `Trash` mode checks each file as it joins a batch
+  of at most 500 (`clean.rs::TRASH_BATCH`), then again right before the shell
+  call, after holding every folder from the profile down to each file open
+  with traverse access and no delete sharing (`clean.rs::Pins`, the handle a
+  process's current directory holds) until the batch and its retries are
+  over: none of them can be renamed, deleted or replaced by a junction while
+  the shell has the batch. Only the file's own name in such a folder could
+  still be replaced, by another entry of that same folder, between that check
+  and the shell's open (`docs/safety-harness.md`, "What it does not prove").
+  The empty-folder sweep deletes through a handle opened on the folder itself
+  too (`clean.rs::remove_empty_directory`). Never walk nor delete without
+  going through those two guards (walkdir descends into its root even when that root is a junction, and
   `mklink /J` requires no privilege). Both also check lexical ancestors up to
   the profile boundary: a junction inside the profile is refused even when
   its target stays inside the profile or equals the profile root. Glob
@@ -174,8 +186,8 @@ repository root.
   and refused by `deletable_path`: `keep.\a.txt` would otherwise pass an
   exclusion written for `keep` and delete `keep\a.txt`.
 - The guards above do not see hard links: a hard link is one more name on the
-  same data, indistinguishable from a regular file (`symlink_metadata` and
-  `canonicalize` both resolve it under the profile). A hard link placed under
+  same data, indistinguishable from a regular file (its handle's attributes
+  and final path both place it under the profile). A hard link placed under
   the profile pointing at data located elsewhere will therefore be deleted —
   an accepted limitation, for lack of a counter-measure with no cost.
 - A machine-specific load error (`MissingVar`, `OutsideProfile`, `UnsafeVar`)

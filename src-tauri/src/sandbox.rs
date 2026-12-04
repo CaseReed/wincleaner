@@ -598,7 +598,7 @@ impl Fixture {
         // becomes a junction to this directory, so the already-scanned path
         // `%TEMP%\<TOCTOU_DIR>\victim.txt` now resolves here. Only
         // `deletable_path`, re-checked immediately before each deletion,
-        // stands between this file and `remove_file`.
+        // stands between this file and the deletion.
         let victim = self.outside4.join("victim.txt");
         self.sentinel(
             victim,

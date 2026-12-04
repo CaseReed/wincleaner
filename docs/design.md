@@ -122,7 +122,8 @@ filesystem.
   junction, and `mklink /J` requires no special privilege to create.
 - `clean.rs::deletable_path` requires, right before every deletion, that the
   target be a regular file, not a reparse point, and that it resolve under
-  the profile.
+  the profile, all read from one handle opened on the file itself, through
+  which `Permanent` mode then deletes it (see `docs/engineering.md`).
 
 Neither guard can see hard links: a hard link is one more name on the same
 data, indistinguishable from a regular file to `symlink_metadata` and

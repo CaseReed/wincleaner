@@ -200,6 +200,13 @@ type Approved = (PathBuf, u64, String);
 /// Hands one batch to the recycle bin, then falls back to one call per file if
 /// that fails.
 ///
+/// The shell moves by path, so a path approved when it joined the batch is
+/// approved again here, right before the call, and every folder between the
+/// profile and each file is held open first (`Pins`) until the batch and its
+/// retries are over: from that check to the shell's own open, none of those
+/// folders can be renamed, deleted or replaced by a junction. A file whose
+/// folders cannot be held, or that fails the second check, is skipped.
+///
 /// The shell reports a failed `IFileOperation` as a single error for the whole
 /// lot: without the retry, one locked file would cost the other 499 their place
 /// in `deleted` and name none of them in `skipped`. The fallback pays a batch's
@@ -220,6 +227,25 @@ fn send_to_trash(
         report.cancelled = true;
         return;
     }
+    // Dropped when this function returns, after the batch and its retries.
+    let mut pins = Pins::default();
+    let mut ready: Vec<Approved> = Vec::with_capacity(batch.len());
+    for (real, _, scanned) in batch {
+        let checked = pins
+            .hold(real, profile_canon)
+            .and_then(|()| deletable_path(&real.to_string_lossy(), profile_canon, min_age_hours));
+        match checked {
+            // The handle closes here: the shell opens the file itself.
+            Ok(file) => ready.push((file.real, file.size, scanned.clone())),
+            Err(reason) => report
+                .skipped
+                .push(SkippedItem::new(scanned.clone(), reason)),
+        }
+    }
+    if ready.is_empty() {
+        return;
+    }
+    let batch = ready.as_slice();
     let paths: Vec<PathBuf> = batch.iter().map(|(real, _, _)| real.clone()).collect();
     if trash(&paths).is_ok() {
         report.deleted += batch.len() as u64;
@@ -252,17 +278,19 @@ fn send_to_trash(
             continue;
         }
         // A retry is a new deletion attempt: the batch may have taken time,
-        // and any surviving path can now cross a junction or have been edited.
-        // Recheck every guard even for rules without an age restriction.
-        let (retry_path, retry_size) = match deletable_path(scanned, profile_canon, min_age_hours) {
-            Ok(approved) => approved,
-            Err(reason) => {
-                report
-                    .skipped
-                    .push(SkippedItem::new(scanned.clone(), reason));
-                continue;
-            }
-        };
+        // and the file may have been edited or replaced meanwhile (its
+        // folders are still held). Recheck every guard even for rules without
+        // an age restriction.
+        let (retry_path, retry_size) =
+            match deletable_path(&real.to_string_lossy(), profile_canon, min_age_hours) {
+                Ok(file) => (file.real, file.size),
+                Err(reason) => {
+                    report
+                        .skipped
+                        .push(SkippedItem::new(scanned.clone(), reason));
+                    continue;
+                }
+            };
         let reason = match trash(std::slice::from_ref(&retry_path)) {
             Ok(()) => None,
             Err(_)
@@ -297,25 +325,152 @@ pub fn effective_mode(mode: CleanMode, risk: Risk) -> CleanMode {
     }
 }
 
+// Access rights and flags for the handles below (`winnt.h`, `winbase.h`).
+const DELETE: u32 = 0x0001_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const FILE_TRAVERSE: u32 = 0x0020;
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+/// Read and write sharing, never delete: while one of these handles is open,
+/// nobody else can open the same entry to rename or delete it.
+const FILE_SHARE_READ_WRITE: u32 = 0x0001 | 0x0002;
+/// Open the entry itself, never what a reparse point on it leads to, and
+/// accept a directory so that it can be refused by its attributes rather than
+/// by an access error.
+const OPEN_THE_ENTRY_ITSELF: u32 = 0x0020_0000 /* FILE_FLAG_OPEN_REPARSE_POINT */
+    | 0x0200_0000 /* FILE_FLAG_BACKUP_SEMANTICS */;
+
+/// A path `deletable_path` approved, still open. Every check read this handle,
+/// opened on the path's last name itself, and `delete` acts on it: nothing can
+/// take the file's place between the checks and the deletion, and the handle
+/// shares no delete access, so nobody can rename the file away meanwhile.
+#[derive(Debug)]
+struct Deletable {
+    file: std::fs::File,
+    /// Where the opened file really is, verbatim `\\?\` form.
+    real: PathBuf,
+    size: u64,
+}
+
+impl Deletable {
+    /// Deletes the file through its handle: the name goes at once, as
+    /// `std::fs::remove_file` does it (read-only files included).
+    fn delete(self) -> std::io::Result<()> {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        };
+        delete_through(
+            &self.file,
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        )
+    }
+}
+
+/// Marks the entry open in `file` for deletion with `flags`
+/// (`FILE_DISPOSITION_INFO_EX`), or, where the file system has no such call
+/// (FAT32, exFAT), with the classic delete-on-close, which takes effect when
+/// the handle closes. A directory that is not empty is refused by both.
+fn delete_through(file: &std::fs::File, flags: u32) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
+        FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let extended = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(flags),
+    };
+    let classic = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: each buffer is the structure its class names, passed with its
+    // own size; the handle stays open for both calls because `file` outlives
+    // them.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfoEx,
+            &extended as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+        .or_else(|_| {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                &classic as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        })
+    }
+    .map_err(io_error)
+}
+
+/// A Win32 failure as the `std::io::Error` the rest of this file reads: an
+/// `HRESULT_FROM_WIN32` becomes its `(os error N)`, which `skip_code` maps.
+/// (`windows`' own conversion keeps the whole HRESULT as the error number.)
+fn io_error(error: windows::core::Error) -> std::io::Error {
+    let code = error.code().0 as u32;
+    if code >> 16 == 0x8007 {
+        std::io::Error::from_raw_os_error((code & 0xFFFF) as i32)
+    } else {
+        std::io::Error::other(error)
+    }
+}
+
+/// Where the entry open in `file` really is, in the form `std::fs::canonicalize`
+/// returns (`GetFinalPathNameByHandleW`, normalized, DOS volume name), so it
+/// compares with the canonical profile.
+fn final_path(file: &std::fs::File) -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS,
+        VOLUME_NAME_DOS,
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0);
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: the handle stays open while `file` lives, and the buffer is
+        // a live slice whose length the wrapper passes with it.
+        let written = unsafe { GetFinalPathNameByHandleW(handle, &mut buffer, flags) } as usize;
+        if written == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if written < buffer.len() {
+            buffer.truncate(written);
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer)));
+        }
+        // Too small: `written` is the size needed, terminating null included.
+        buffer.resize(written, 0);
+    }
+}
+
 /// Last check before deleting: immediate as the re-scan is, a process running
 /// under the same account can replace a name between the walk's `metadata()`
-/// and the delete call. We therefore require, on the path itself and not on
-/// what it points to, a regular file whose real location stays under the
-/// profile.
+/// and the delete call. The path is therefore opened on its last name itself
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`), with delete access and no delete sharing,
+/// and every check reads that handle: a regular file, not a reparse point,
+/// whose real location — wherever the folders above led the open — stays
+/// under the profile, with no reparse point among its lexical ancestors, and
+/// old enough for the rule. `Deletable::delete` then deletes through the same
+/// handle, so the file deleted is the file checked.
 ///
-/// Returns the canonical path to delete, verbatim `\\?\` prefix included, and
-/// its size. Both `trash::delete` and `remove_file` accept that form; nothing
-/// is displayed from it (`skipped` entries carry the scanned path), so nothing
-/// justifies shortening it.
+/// `real` is the canonical path, verbatim `\\?\` prefix included: the shell
+/// accepts that form, and nothing is displayed from it (`skipped` entries
+/// carry the scanned path).
 fn deletable_path(
     path: &str,
     profile_canon: &Path,
     min_age_hours: u32,
-) -> Result<(PathBuf, u64), String> {
-    // Every call below reopens the path through Win32, which strips a
-    // trailing dot or space from each name: `keep.\a.txt` would be checked,
-    // and deleted, as `keep\a.txt` — a file the exclusions spared under its
-    // own name (`scan::reopens_as_itself`).
+) -> Result<Deletable, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Opening reads the path through Win32, which strips a trailing dot or
+    // space from each name: `keep.\a.txt` would be checked, and deleted, as
+    // `keep\a.txt` — a file the exclusions spared under its own name
+    // (`scan::reopens_as_itself`).
     if Path::new(path).components().any(|c| match c {
         std::path::Component::Normal(name) => !reopens_as_itself(name),
         _ => false,
@@ -324,14 +479,20 @@ fn deletable_path(
             "a name in the path ends in a dot or a space, or is not valid Unicode".to_string(),
         );
     }
-    let md = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(OPEN_THE_ENTRY_ITSELF)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let md = file.metadata().map_err(|e| e.to_string())?;
     if is_reparse_point(&md) {
         return Err("the path has become a reparse point".to_string());
     }
     if !md.is_file() {
         return Err("the path is no longer a regular file".to_string());
     }
-    let real = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let real = final_path(&file).map_err(|e| e.to_string())?;
     if !real.starts_with(profile_canon) {
         return Err("the path is outside the user profile at deletion time".to_string());
     }
@@ -345,7 +506,93 @@ fn deletable_path(
     ) {
         return Err("the file is retained because its modification time is recent, unknown or in the future".to_string());
     }
-    Ok((real, md.len()))
+    Ok(Deletable {
+        file,
+        real,
+        size: md.len(),
+    })
+}
+
+/// The folders between the profile and the files of one `Trash` batch, held
+/// open while the shell has the batch.
+///
+/// Each is opened on itself, with traverse access and no delete sharing — the
+/// same handle a process's current directory holds — so while it is open
+/// nobody can rename it, delete it or put a junction in its place, while the
+/// files inside stay free to move to the bin. They are opened from the profile
+/// down, each one after its parent is held, and each must be a directory with
+/// no reparse point, still at the canonical path expected: the canonical path
+/// of a file below them then names, until the batch is over, a file in those
+/// very folders.
+#[derive(Default)]
+struct Pins(HashMap<PathBuf, std::fs::File>);
+
+impl Pins {
+    /// Holds every folder from `profile_canon` down to the parent of `real`, a
+    /// canonical path below it.
+    fn hold(&mut self, real: &Path, profile_canon: &Path) -> Result<(), String> {
+        let below = real
+            .parent()
+            .and_then(|parent| parent.strip_prefix(profile_canon).ok())
+            .ok_or_else(|| "the path is outside the user profile at deletion time".to_string())?;
+        let mut folder = profile_canon.to_path_buf();
+        self.pin(&folder)?;
+        for name in below.components() {
+            folder.push(name);
+            self.pin(&folder)?;
+        }
+        Ok(())
+    }
+
+    fn pin(&mut self, folder: &Path) -> Result<(), String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        if self.0.contains_key(folder) {
+            return Ok(());
+        }
+        let handle = std::fs::OpenOptions::new()
+            .access_mode(FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(OPEN_THE_ENTRY_ITSELF)
+            .open(folder)
+            .map_err(|e| e.to_string())?;
+        let md = handle.metadata().map_err(|e| e.to_string())?;
+        if is_reparse_point(&md) {
+            return Err("the path has a reparse ancestor".to_string());
+        }
+        if !md.is_dir() || final_path(&handle).map_err(|e| e.to_string())? != folder {
+            return Err("a folder above the path has moved since it was checked".to_string());
+        }
+        self.0.insert(folder.to_path_buf(), handle);
+        Ok(())
+    }
+}
+
+/// Deletes `dir` if it is an empty, real directory below the profile, through
+/// a handle opened on the directory itself: what is checked is what goes.
+/// `Err` for anything else, a directory that is not empty included.
+fn remove_empty_directory(dir: &Path, profile_canon: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    let refused = || std::io::Error::other("not an empty real directory below the profile");
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(OPEN_THE_ENTRY_ITSELF)
+        .open(dir)?;
+    let md = handle.metadata()?;
+    if !md.is_dir() || is_reparse_point(&md) {
+        return Err(refused());
+    }
+    let real = final_path(&handle)?;
+    if real == profile_canon || !real.starts_with(profile_canon) {
+        return Err(refused());
+    }
+    delete_through(
+        &handle,
+        FILE_DISPOSITION_FLAG_DELETE.0 | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0,
+    )
 }
 
 /// The walk roots of a rule as case-folded `root/` prefixes: a folder the
@@ -428,10 +675,11 @@ fn folders_old_enough(
 /// (`folders_old_enough`, read before the deletions): a folder nothing had
 /// touched for the rule's age goes once this run empties it, a fresh one
 /// stays. It must be a real directory with no reparse point on it or above
-/// it — `remove_dir` on a junction erases the link. `remove_dir`, rather than
-/// `remove_dir_all`, makes the operation safe by construction: a non-empty
-/// directory fails the call, which is ignored. An empty directory holds no
-/// data, so the pass runs in both deletion modes.
+/// it, below the profile, checked and deleted through one handle opened on
+/// the folder itself (`remove_empty_directory`): deleting a junction would
+/// erase the link. Only an empty directory can be deleted that way, so a
+/// folder that is not empty fails the call, which is ignored. An empty
+/// directory holds no data, so the pass runs in both deletion modes.
 fn remove_emptied_directories(
     deleted: &[String],
     roots: &[String],
@@ -464,13 +712,10 @@ fn remove_emptied_directories(
         {
             continue;
         }
-        let Ok(md) = std::fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if !md.is_dir() || is_reparse_point(&md) || has_reparse_ancestor(&dir, profile_canon) {
+        if has_reparse_ancestor(&dir, profile_canon) {
             continue;
         }
-        let _ = std::fs::remove_dir(&dir);
+        let _ = remove_empty_directory(&dir, profile_canon);
     }
     Ok(())
 }
@@ -605,8 +850,8 @@ pub fn clean_rule_with_trash_cancellable(
             report.cancelled = true;
             break;
         }
-        let (real, size) = match deletable_path(path, &profile_canon, rule.min_age_hours) {
-            Ok(v) => v,
+        let file = match deletable_path(path, &profile_canon, rule.min_age_hours) {
+            Ok(file) => file,
             Err(reason) => {
                 report.skipped.push(SkippedItem::new(path.clone(), reason));
                 continue;
@@ -618,7 +863,8 @@ pub fn clean_rule_with_trash_cancellable(
         }
         match target {
             CleanMode::Permanent => {
-                match std::fs::remove_file(&real) {
+                let size = file.size;
+                match file.delete() {
                     Ok(()) => {
                         report.deleted += 1;
                         report.freed_bytes += size;
@@ -631,7 +877,9 @@ pub fn clean_rule_with_trash_cancellable(
                 tick(report.deleted, report.freed_bytes);
             }
             CleanMode::Trash => {
-                pending.push((real, size, path.clone()));
+                // The handle closes here; `send_to_trash` checks the path
+                // again under its pins, right before the shell call.
+                pending.push((file.real, file.size, path.clone()));
                 if pending.len() == TRASH_BATCH {
                     send_to_trash(
                         &pending,
@@ -1000,9 +1248,11 @@ mod tests {
         let profile = std::fs::canonicalize(dir.path()).unwrap();
         let f = dir.path().join("a.txt");
         fs::write(&f, b"aaa").unwrap();
-        let (_, size) =
-            deletable_path(&f.to_string_lossy(), &profile, 0).expect("should be deletable");
-        assert_eq!(size, 3);
+        let file = deletable_path(&f.to_string_lossy(), &profile, 0).expect("should be deletable");
+        assert_eq!(file.size, 3);
+        assert!(file.real.starts_with(&profile));
+        file.delete().unwrap();
+        assert!(!f.exists(), "deleted through its handle");
     }
 
     /// Win32 strips a trailing dot or space from each name: `keep.\a.txt`
@@ -1419,16 +1669,68 @@ mod tests {
         assert!(report.skipped[0].path.ends_with("f00001.txt"));
     }
 
+    /// The folders above a `Trash` batch are held from its second check
+    /// until the batch and its retries are over: the swap that used to land
+    /// a junction under an approved path during a failed batch now fails, and
+    /// the folders are free again once the batch is done.
     #[test]
-    fn a_failed_trash_batch_rechecks_junction_ancestors_before_retrying() {
+    fn the_folders_above_a_trash_batch_cannot_be_swapped_while_the_shell_has_it() {
+        let base = TempDir::new().unwrap();
+        let profile = base.path().join("profile");
+        let temp = profile.join(r"AppData\Local\Temp");
+        let victim_dir = temp.join("sub");
+        let moved = profile.join("moved");
+        fs::create_dir_all(&victim_dir).unwrap();
+        fs::write(temp.join("a.txt"), b"junk").unwrap();
+        fs::write(victim_dir.join("b.txt"), b"old junk").unwrap();
+        let lookup = lookup_for(&profile);
+        let calls = std::cell::RefCell::new(Vec::<usize>::new());
+        let trash = |paths: &[PathBuf]| {
+            calls.borrow_mut().push(paths.len());
+            assert!(
+                fs::rename(&victim_dir, &moved).is_err(),
+                "a folder above the batch was renamed while the shell had it"
+            );
+            assert!(
+                fs::rename(&temp, profile.join(r"AppData\Local\Elsewhere")).is_err(),
+                "an ancestor of the batch was renamed while the shell had it"
+            );
+            if paths.len() > 1 {
+                return Err("batch interrupted".to_string());
+            }
+            fs::remove_file(&paths[0]).map_err(|error| error.to_string())
+        };
+        let report = clean_rule_with_trash(
+            &temp_rule(Risk::Medium),
+            CleanMode::Trash,
+            &lookup,
+            &forbidden_recycle_query,
+            &forbidden_recycle_empty,
+            &trash,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(*calls.borrow(), vec![2, 1, 1], "the batch, then each retry");
+        assert_eq!(report.deleted, 2, "{:?}", report.skipped);
+        assert!(report.skipped.is_empty());
+        fs::rename(&temp, profile.join(r"AppData\Local\Elsewhere"))
+            .expect("the folders are released once the batch is over");
+    }
+
+    /// The residual window `docs/safety-harness.md` used to accept: a path
+    /// approved when it joined the batch, whose folder is then swapped for a
+    /// junction before the batch reaches the shell. `send_to_trash` checks it
+    /// again under its pins and refuses it; the shell never sees it.
+    #[test]
+    fn a_folder_swapped_after_a_path_joined_its_batch_is_refused_at_the_flush() {
         for target_inside_profile in [false, true] {
             let base = TempDir::new().unwrap();
-            let profile = base.path().join("profile");
-            let temp = profile.join(r"AppData\Local\Temp");
+            let profile_dir = base.path().join("profile");
+            let temp = profile_dir.join(r"AppData\Local\Temp");
             let victim_dir = temp.join("sub");
-            let retained_dir = profile.join("retained-original");
             let target = if target_inside_profile {
-                profile.join("precious")
+                profile_dir.join("precious")
             } else {
                 base.path().join("outside")
             };
@@ -1438,54 +1740,113 @@ mod tests {
             fs::write(victim_dir.join("b.txt"), b"old junk").unwrap();
             let sentinel = target.join("b.txt");
             fs::write(&sentinel, b"precious data").unwrap();
-            let lookup = lookup_for(&profile);
-            let calls = std::cell::RefCell::new(Vec::<Vec<PathBuf>>::new());
+            let profile = fs::canonicalize(&profile_dir).unwrap();
+
+            let mut batch: Vec<Approved> = Vec::new();
+            for path in [temp.join("a.txt"), victim_dir.join("b.txt")] {
+                let path = path.to_string_lossy().into_owned();
+                let file = deletable_path(&path, &profile, 0).expect("approved");
+                batch.push((file.real, file.size, path));
+            }
+            // The swap lands between the approval and the flush.
+            fs::rename(&victim_dir, profile_dir.join("retained")).unwrap();
+            junction(&victim_dir, &target);
+
+            let handed = std::cell::RefCell::new(Vec::<PathBuf>::new());
             let trash = |paths: &[PathBuf]| {
-                calls.borrow_mut().push(paths.to_vec());
-                if paths.len() > 1 {
-                    // Keep the original files in our disposable profile and
-                    // replace only their former parent with the attack link.
-                    fs::rename(&victim_dir, &retained_dir).unwrap();
-                    junction(&victim_dir, &target);
-                    return Err("batch interrupted".to_string());
-                }
-                fs::remove_file(&paths[0]).map_err(|error| error.to_string())
+                handed.borrow_mut().extend(paths.iter().cloned());
+                paths
+                    .iter()
+                    .try_for_each(|p| fs::remove_file(p).map_err(|e| e.to_string()))
             };
-            let rule = temp_rule(Risk::Medium);
-            assert_eq!(rule.min_age_hours, 0, "guards must apply without retention");
-            let report = clean_rule_with_trash(
-                &rule,
-                CleanMode::Trash,
-                &lookup,
-                &forbidden_recycle_query,
-                &forbidden_recycle_empty,
+            let mut report = CleanReport::default();
+            let mut deleted = Vec::new();
+            send_to_trash(
+                &batch,
                 &trash,
-                &mut |_, _| {},
-            )
-            .unwrap();
+                &mut report,
+                &mut deleted,
+                &profile,
+                0,
+                &Cancellation::default(),
+            );
 
             assert_eq!(fs::read(&sentinel).unwrap(), b"precious data");
-            assert_eq!(fs::read(retained_dir.join("b.txt")).unwrap(), b"old junk");
-            let calls = calls.borrow();
-            assert_eq!(calls.len(), 2, "the batch and the one safe retry only");
-            assert_eq!(calls[0].len(), 2);
-            assert_eq!(calls[1].len(), 1);
-            assert!(calls[1][0].ends_with("a.txt"));
+            assert_eq!(handed.borrow().len(), 1, "{:?}", handed.borrow());
+            assert!(handed.borrow()[0].ends_with("a.txt"));
             assert_eq!(report.deleted, 1);
-            assert_eq!(report.recycled_bytes, 4);
             assert_eq!(report.skipped.len(), 1);
             assert!(report.skipped[0].path.ends_with(r"sub\b.txt"));
-            assert!(if target_inside_profile {
-                report.skipped[0].reason.contains("reparse ancestor")
-            } else {
-                report.skipped[0]
-                    .reason
-                    .contains("outside the user profile")
-            });
+            let reason = &report.skipped[0].reason;
+            assert!(
+                reason.contains("reparse") || reason.contains("outside the user profile"),
+                "{reason}"
+            );
         }
     }
 
-    /// `Permanent` mode stays one `remove_file` per file — and therefore one
+    /// The handle `deletable_path` returns shares no delete access: between
+    /// the checks and the deletion, nobody can rename the file away and put
+    /// something else under its name.
+    #[test]
+    fn an_approved_file_cannot_be_renamed_before_it_is_deleted() {
+        let dir = TempDir::new().unwrap();
+        let profile = fs::canonicalize(dir.path()).unwrap();
+        let f = dir.path().join("a.txt");
+        fs::write(&f, b"aaa").unwrap();
+        let file = deletable_path(&f.to_string_lossy(), &profile, 0).unwrap();
+        assert!(fs::rename(&f, dir.path().join("b.txt")).is_err());
+        file.delete().unwrap();
+        assert!(!f.exists());
+        assert!(!dir.path().join("b.txt").exists());
+    }
+
+    /// `std::fs::remove_file` deletes a read-only file; the handle-based
+    /// deletion that replaced it keeps doing so.
+    #[test]
+    fn a_read_only_file_is_still_deleted_permanently() {
+        let dir = TempDir::new().unwrap();
+        let profile = fs::canonicalize(dir.path()).unwrap();
+        let f = dir.path().join("a.txt");
+        fs::write(&f, b"aaa").unwrap();
+        let mut permissions = fs::metadata(&f).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&f, permissions).unwrap();
+        deletable_path(&f.to_string_lossy(), &profile, 0)
+            .unwrap()
+            .delete()
+            .unwrap();
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn only_an_empty_real_directory_below_the_profile_is_removed() {
+        let base = TempDir::new().unwrap();
+        let profile_dir = base.path().join("profile");
+        let outside = base.path().join("outside");
+        fs::create_dir_all(profile_dir.join("empty")).unwrap();
+        fs::create_dir_all(profile_dir.join("full")).unwrap();
+        fs::write(profile_dir.join(r"full\keep.txt"), b"keep").unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        junction(&profile_dir.join("link"), &outside);
+        let profile = fs::canonicalize(&profile_dir).unwrap();
+
+        assert!(remove_empty_directory(&profile_dir.join("full"), &profile).is_err());
+        assert!(profile_dir.join(r"full\keep.txt").exists());
+        assert!(remove_empty_directory(&profile_dir.join("link"), &profile).is_err());
+        assert!(
+            profile_dir.join("link").exists(),
+            "the junction itself stays"
+        );
+        assert!(outside.exists());
+        assert!(remove_empty_directory(&profile_dir, &profile).is_err());
+        assert!(remove_empty_directory(&outside, &profile).is_err());
+        assert!(outside.exists());
+        remove_empty_directory(&profile_dir.join("empty"), &profile).unwrap();
+        assert!(!profile_dir.join("empty").exists());
+    }
+
+    /// `Permanent` mode stays one deletion per file — and therefore one
     /// tick per file, which is what the harness uses to reach inside the loop.
     #[test]
     fn permanent_mode_ticks_once_per_file_and_trash_mode_once_per_batch() {
