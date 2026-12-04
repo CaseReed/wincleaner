@@ -7,6 +7,7 @@ import { CleanPanel, emptyCleanSession, type CleanSession } from "@/components/C
 import { SettingsPanel } from "@/components/SettingsPanel";
 import { SpacePanel } from "@/components/SpacePanel";
 import { StartupPanel } from "@/components/StartupPanel";
+import { UpdateConsentToast } from "@/components/UpdateConsentToast";
 import whatsNew from "@/generated/whats-new.json";
 import { I18nProvider, useI18n } from "@/i18n";
 import {
@@ -210,19 +211,18 @@ function AppBody() {
     }
     // Asked once, until answered: nothing leaves the machine before a yes.
     if (autoCheckAnswered()) return;
-    toast.info(t("updates.ask.title"), {
-      id: "update-consent",
-      description: t("updates.ask.body"),
-      duration: Infinity,
-      action: {
-        label: t("updates.ask.yes"),
-        onClick: () => {
-          writeAutoCheck(true);
-          checkAtStartup();
-        },
-      },
-      cancel: { label: t("updates.ask.no"), onClick: () => writeAutoCheck(false) },
-    });
+    toast.custom(
+      (id) => (
+        <UpdateConsentToast
+          onAnswer={(yes) => {
+            toast.dismiss(id);
+            writeAutoCheck(yes);
+            if (yes) checkAtStartup();
+          }}
+        />
+      ),
+      { id: "update-consent", duration: Infinity },
+    );
   }, []);
 
   /// One toast however many times the close button is pressed, leading to the
