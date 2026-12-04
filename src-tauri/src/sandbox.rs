@@ -122,12 +122,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// from the shell, not from `%ComSpec%` or `%SystemRoot%`, which the
 /// environment of the process can carry any value for.
 fn system_cmd() -> Result<PathBuf, String> {
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_System, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
     let system = unsafe {
-        let wide = SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, HANDLE::default())
+        let wide = SHGetKnownFolderPath(&FOLDERID_System, KF_FLAG_DEFAULT, None)
             .map_err(|e| format!("the System32 folder could not be resolved: {e}"))?;
         let path = wide.to_string();
         // The shell allocated it; it is freed whatever the conversion gave.

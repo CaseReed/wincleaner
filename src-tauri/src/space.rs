@@ -571,12 +571,11 @@ const KNOWN_ROOTS: [(&str, windows::core::GUID); 6] = [
 /// Resolves one known folder. A folder the shell cannot resolve is `None`:
 /// that machine simply does not have it.
 fn known_folder(id: &windows::core::GUID) -> Option<String> {
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
     unsafe {
-        let wide = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+        let wide = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let path = wide.to_string().ok();
         // The shell allocated it; we free it whatever happened to the
         // conversion.

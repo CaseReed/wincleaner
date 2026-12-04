@@ -33,14 +33,14 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1.2"
 walkdir = "2"
 globset = "0.4"
 trash = "5"
-winreg = "0.52"
+winreg = "0.56"
 # Process listing only (`system`): no disk, network, component or user
 # enumeration, and no rayon pool behind `multithread`.
-sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # One GET to the GitHub REST API for the manual update check (src/update.rs).
 # rustls only: no OpenSSL to build, and no system-proxy lookup.
 ureq = { version = "3.4.1", default-features = false, features = ["rustls"] }
@@ -52,7 +52,7 @@ semver = "1.0.28"
 tauri-plugin-single-instance = "2.5"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem", "Win32_System_Com"] }
 
 [dev-dependencies]
 tempfile = "3"

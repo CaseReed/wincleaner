@@ -118,7 +118,7 @@ pub fn read_hkcu_binary(subkey: &str, value_name: &str) -> Result<Option<Vec<u8>
         Err(e) => return Err(StartupError::Io(e.to_string())),
     };
     match key.get_raw_value(value_name) {
-        Ok(v) => Ok(Some(v.bytes)),
+        Ok(v) => Ok(Some(v.bytes.into_owned())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(StartupError::Io(e.to_string())),
     }
@@ -137,7 +137,7 @@ pub fn write_hkcu_binary(subkey: &str, value_name: &str, blob: &[u8]) -> Result<
         Err(e) => return Err(StartupError::Io(e.to_string())),
     };
     let value = RegValue {
-        bytes: blob.to_vec(),
+        bytes: blob.into(),
         vtype: REG_BINARY,
     };
     key.set_raw_value(value_name, &value)
