@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Anonymous usage statistics**, so the project knows how many people use
+  WinCleaner. On by default and off in one click: a card at first launch says
+  so before anything is sent (nothing leaves the PC during that first launch
+  unless you press OK), and Settings → Usage statistics turns it off at any
+  time, which also deletes the identifier. Each start then sends one signal to
+  TelemetryDeck, from Rust: the WinCleaner version, the Windows version, the
+  install type (installer or portable), the interface language and a random
+  identifier, hashed before it is sent. Never file names, paths, sizes, what
+  you clean, your user name or your PC name. The README lists every field.
 - The browser warning on the Cleanup screen now carries a **Close** button for
   a browser that is open: after a confirmation, its windows are asked to close
   exactly as their own × would, so it saves its session and can still ask
@@ -24,13 +33,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- "No telemetry" is gone from the sidebar, Settings → About, the README and
+  the installer description, replaced by what is actually sent and how to
+  turn it off.
 - Files are deleted through the handle that was checked: the cleanup opens
   each file on its own name, without following a link, checks it through that
   handle, and a permanent deletion goes through the same handle, so nothing
   can take the file's place in between. Before moving a batch to the Recycle
   Bin, each file is checked again while every folder above it is held open
-  and cannot be renamed or replaced by a junction until the batch is over.
-  Emptied folders are removed the same way.
+  and cannot be renamed or replaced by a junction until the batch is over;
+  that second check reads the file's own handle only, since the held folders
+  already prove the rest. Emptied folders are removed the same way.
+- The check that no folder above a file is a link no longer asks the file
+  system to expand each name of the path when it holds no 8.3 short name
+  (a `~`), which saves a dozen lookups per file in both deletion modes.
+- Recycle Bin mode sends a folder as a single item when every file in it is
+  one the cleanup would move and nothing else is inside: no excluded or
+  recent file, no link, no empty folder. The Recycle Bin costs a few
+  milliseconds per item whatever its size, so a `%TEMP%` measured at 143,000
+  files, 74,000 of them in 109 copies of one extracted application, no longer
+  takes a quarter of an hour. The folder is checked again, with every folder
+  above it held, right before it is moved; if it no longer qualifies, or the
+  move fails, its files go one by one as before. It restores as a whole.
 - The shadcn/ui stylesheet is part of the repository instead of being
   imported from the `shadcn` command-line package, which the build no longer
   installs.

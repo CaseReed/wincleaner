@@ -45,6 +45,10 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # rustls only: no OpenSSL to build, and no system-proxy lookup.
 ureq = { version = "3.4.1", default-features = false, features = ["rustls"] }
 semver = "1.0.28"
+# Hashes the random install identifier before it is sent with the anonymous
+# usage statistics (src/telemetry.rs). Pure Rust, already built for Tauri's
+# code generation.
+sha2 = "0.11"
 # Download and install an update, only after the user confirms it
 # (src/update_install.rs). Minisign verification against the public key in
 # tauri.conf.json cannot be turned off. rustls only, and no `system-proxy`:

@@ -3,6 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import whatsNew from "@/generated/whats-new.json";
 import { AUTO_CHECK_KEY, PENDING_UPDATE_KEY } from "@/lib/updates";
+import { INSTALL_ID_KEY, TELEMETRY_KEY } from "@/lib/telemetry";
 import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
 import { SettingsPanel } from "./SettingsPanel";
 
@@ -107,7 +108,7 @@ describe("SettingsPanel", () => {
     render(<SettingsPanel />);
     expect(screen.getByTestId("app-version")).toHaveTextContent(whatsNew.version);
     expect(screen.getByTestId("about")).toHaveTextContent(
-      "Open source, MIT. No telemetry, and no network access except one request to GitHub when you click Check for updates or enable automatic checks (off by default).",
+      "Open source, MIT. No account. The network is used for two things only: anonymous usage statistics (on by default, see below) and one request to GitHub when you click Check for updates or enable automatic checks (off by default).",
     );
     expect(screen.getByTestId("about")).toHaveTextContent("github.com/CaseReed/wincleaner");
   });
@@ -423,6 +424,36 @@ describe("SettingsPanel — updates", () => {
     expect(screen.getByTestId("auto-check-privacy")).toHaveTextContent(
       "When enabled, WinCleaner sends one request to api.github.com at startup with no identifiers other than the app version in the User-Agent.",
     );
+  });
+
+  describe("usage statistics", () => {
+    it("is on by default and says exactly what is sent", () => {
+      render(<SettingsPanel />);
+      expect(screen.getByTestId("telemetry")).toHaveAttribute("aria-checked", "true");
+      expect(screen.getByTestId("telemetry-what")).toHaveTextContent(
+        "the app version, the Windows version, the install type (installer or portable), the interface language and a random identifier created on this PC, hashed before it is sent. Never your files, paths, user or PC name, or what you clean.",
+      );
+    });
+
+    it("turning it off persists at once and forgets the identifier", async () => {
+      localStorage.setItem(TELEMETRY_KEY, "on");
+      localStorage.setItem(INSTALL_ID_KEY, "0f8fad5b-d9cb-469f-a165-70867728950e");
+      render(<SettingsPanel />);
+      const toggle = screen.getByTestId("telemetry");
+      await userEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-checked", "false");
+      expect(localStorage.getItem(TELEMETRY_KEY)).toBe("off");
+      expect(localStorage.getItem(INSTALL_ID_KEY)).toBeNull();
+
+      await userEvent.click(toggle);
+      expect(localStorage.getItem(TELEMETRY_KEY)).toBe("on");
+    });
+
+    it("starts from the persisted choice", () => {
+      localStorage.setItem(TELEMETRY_KEY, "off");
+      render(<SettingsPanel />);
+      expect(screen.getByTestId("telemetry")).toHaveAttribute("aria-checked", "false");
+    });
   });
 
   describe("Sandbox", () => {

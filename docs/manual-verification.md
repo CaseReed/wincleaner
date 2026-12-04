@@ -142,10 +142,11 @@ version of the same invariant lives in `scan.rs`
 ## VM-8 — No network
 
 1. Launch the application, open Windows Resource Monitor, Network tab.
-2. On a fresh profile, the first-launch question appears at the bottom right,
-   its text on full lines and both answers under it, at the default window
-   size, at the minimum size (800 × 560) and maximized, in English and in
-   French. Answer **No, I'll check myself** (nothing may be sent while it is
+2. On a fresh profile, the usage statistics card appears at the bottom right,
+   then, once answered, the update question, each with its text on full lines
+   and both answers under it, at the default window size, at the minimum size
+   (800 × 560) and maximized, in English and in French. Answer **Turn off**,
+   then **No, I'll check myself** (nothing may be sent while either is
    unanswered). Walk through the
    Cleanup and Startup screens, analyze, clean. Open Settings but do **not**
    click Check for updates, and leave "Check automatically at startup" off.
@@ -161,8 +162,9 @@ check can appear to fire twice there even though the 10-second cooldown in
 result without a second connection.
 
 1. Launch the application, open Windows Resource Monitor, Network tab.
-2. On a fresh profile, the first-launch question "Check for updates at
-   startup?" appears and nothing has been sent yet. Answer **No**. Settings:
+2. On a fresh profile, answer **Turn off** on the usage statistics card. The
+   question "Check for updates at startup?" follows and nothing has been sent
+   yet. Answer **No**. Settings:
    "Check automatically at startup" is **off**.
 3. Click **Check for updates**. Exactly **one** connection must appear, to
    `api.github.com`, and nothing else — no second request, no other host.
@@ -383,9 +385,14 @@ takes on a profile that is actually loaded.
    progress belongs to the hero, the action bar does not move.
 6. Stop the stopwatch. A rule of a few tens of thousands of small files should
    take **tens of seconds, not tens of minutes** — the measured run this
-   replaces was 59,000 files in thirteen minutes, one file per call.
+   replaces was 59,000 files in thirteen minutes, one file per call, and file
+   batches still run at about 10,000 files a minute. A folder whose every file
+   was approved (in `%TEMP%`, one untouched for 24 hours, holding nothing
+   recent) goes as one item and takes about as long as one file.
 7. Open the Windows Recycle Bin: every file must be in it, restorable, with the
-   right count. Nothing may have been deleted permanently.
+   right count — those of a whole folder inside that folder, which restores
+   as a whole to its original place. Nothing may have been deleted
+   permanently.
 8. Check the report: zero permanently removed bytes, N files processed and a
    separate volume sent to the Recycle Bin, explicitly still on disk. "Skipped"
    must be empty or name only files still at their original paths (open ones,
@@ -555,7 +562,7 @@ only check that a real browser actually dies and that its cache stops being
    skipped as **in use** must now be deleted.
 6. The refusal path: open Chrome with a window on screen and Analyze. The
    banner must show the "is open" sentence with a **Close Google Chrome**
-   button and **no** Quit or Force button (VM-27 covers that one). Then, with
+   button and **no** Quit or Force button (VM-28 covers that one). Then, with
    a background-only Chrome, raise the confirmation, open a Chrome window
    before confirming, and confirm: the toast must read **Google Chrome has just
    opened a window: close it yourself instead.**, and the window must still be
@@ -653,7 +660,28 @@ repository: the rejection itself is the plugin's (its minisign check cannot be
 disabled), and `scripts/release-assets.test.mjs` proves that the release
 refuses a signature from another key, for other bytes, or for another version.
 
-## VM-27 — Closing an open browser from the banner — to be run by the user
+## VM-27 — Anonymous usage statistics — to be run on a release binary
+
+A release build (`npm run tauri build`), not `tauri dev`: StrictMode and debug
+builds behave differently (a debug build marks its signals as test data).
+
+1. Fresh profile, Resource Monitor's Network tab open. Launch: the card
+   "Anonymous usage statistics are on" appears, above nothing else, and **no**
+   connection to `nom.telemetrydeck.com` is made while it is unanswered.
+2. Press **OK**: exactly one connection to `nom.telemetrydeck.com`, then the
+   update question. In the TelemetryDeck dashboard (Test Mode off), one new
+   user and one session for this version, Windows version, install type and
+   language.
+3. Close and reopen: one connection at start, no card. Settings → Usage
+   statistics shows the switch on and lists what is sent.
+4. Turn the switch off, close and reopen: no connection to TelemetryDeck at
+   all. Turn it back on: nothing is sent until the next start.
+5. On another fresh profile, leave the card unanswered and close: nothing was
+   sent. Reopen: no card, one connection.
+6. Offline first start, then press **OK**: no error, no toast. Online next
+   start: the install is counted as new in the dashboard, once.
+
+## VM-28 — Closing an open browser from the banner — to be run by the user
 
 Not run automatically: the suite drives fake processes through
 `ProcessControl` and never posts a message to a real window. Use a browser

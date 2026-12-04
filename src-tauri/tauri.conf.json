@@ -30,7 +30,7 @@
     "publisher": "Julien Tavernier",
     "copyright": "© 2026 Julien Tavernier",
     "shortDescription": "Open source Windows cleaner",
-    "longDescription": "WinCleaner is an open source Windows cleaner that does only what it says: no telemetry, no network access, no registry cleaner. It reclaims disk space from temporary files, caches and other reclaimable data with on-disk profile containment and a confirmation step before any deletion.",
+    "longDescription": "WinCleaner is an open source Windows cleaner that does only what it says: no account, no registry cleaner, and nothing about your files leaves your PC; it sends only anonymous usage statistics, which you can turn off. It reclaims disk space from temporary files, caches and other reclaimable data with on-disk profile containment and a confirmation step before any deletion.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

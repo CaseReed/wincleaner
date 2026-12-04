@@ -57,7 +57,8 @@ repository root.
   roaming profile. The **sandbox override keeps precedence** over both
   branches: `exclusions::store_path` checks the sandbox root first and returns
   before the resolver is ever called. Front-end settings (theme, language,
-  update consent, saved selections and cleanup history) are WebView2
+  update consent, usage statistics preference and install identifier, saved
+  selections and cleanup history) are WebView2
   `localStorage` and are not moved by portable
   mode. `app_mode` hands the front end a single flag, never the directory.
 - The command line (`src-tauri/src/cli.rs`) is **read-only and takes no
@@ -184,9 +185,23 @@ repository root.
   with traverse access and no delete sharing (`clean.rs::Pins`, the handle a
   process's current directory holds) until the batch and its retries are
   over: none of them can be renamed, deleted or replaced by a junction while
-  the shell has the batch. Only the file's own name in such a folder could
-  still be replaced, by another entry of that same folder, between that check
-  and the shell's open (`docs/safety-harness.md`, "What it does not prove").
+  the shell has the batch. That second check reads the file's handle only
+  (`deletable_under_pins`): the pins have just proved the folders above it.
+  Only the file's own name in such a folder could still be replaced, by
+  another entry of that same folder, between that check and the shell's open
+  (`docs/safety-harness.md`, "What it does not prove").
+- The Recycle Bin costs a few milliseconds per item, whatever its size, so
+  `Trash` mode hands the shell a folder as one item when the file-by-file run
+  would have left nothing of it (`clean.rs::WholeFolder`): every file in it,
+  at any depth, approved by this run, and every folder in it, itself
+  included, one the empty-folder sweep would then remove — strictly below a
+  walk root, matched by the rule, excluded by nothing, old enough — with no
+  reparse point and no folder lacking an approved file. It is read once to
+  plan the run and again at its flush, under the same pins, through a handle
+  that keeps it in place while it is read; a folder that fails either read,
+  or that a failed call left in place, gives its files back to the
+  file-by-file path. Anything written into it between that read and the
+  shell's rename goes to the bin with it (`docs/safety-harness.md`).
   The empty-folder sweep deletes through a handle opened on the folder itself
   too (`clean.rs::remove_empty_directory`). Never walk nor delete without
   going through those two guards (walkdir descends into its root even when that root is a junction, and
@@ -332,8 +347,10 @@ repository root.
 
 ## Update checks and webview permissions
 
-- One network call and one only: `check_for_updates` (`src-tauri/src/update.rs`)
-  does a single unauthenticated `GET` on
+- Two network destinations, both reached from Rust: GitHub for updates (below)
+  and TelemetryDeck for the usage statistics
+  ([next section](#usage-statistics)). One update call:
+  `check_for_updates` (`src-tauri/src/update.rs`) does a single unauthenticated `GET` on
   `https://api.github.com/repos/CaseReed/wincleaner/releases/latest`, from
   **Rust**, never from the webview. Ten-second timeout, `User-Agent:
   wincleaner/<version>`, `Accept: application/vnd.github+json`, nothing else —
@@ -403,6 +420,39 @@ repository root.
   package.
 - Heavy commands (`scan`, `clean`, startup) run `async` + `spawn_blocking`: a
   sync command blocks the window.
+
+## Usage statistics
+
+- On by default, announced before anything is sent, off in one click
+  (decided 2026-12-04; README "Anonymous usage statistics" is the public
+  statement). The preference is `localStorage` `wincleaner.telemetry`
+  (`src/lib/telemetry.ts`): absent on a first launch, which shows a card and
+  writes `notified`; `notified` and `on` send at each start; `off` never sends
+  and deletes `wincleaner.installId`. The first launch sends only if the card
+  is acknowledged. Unreadable storage reads as `off`.
+- One command, `telemetry::report_launch`, takes a random install identifier
+  (refused unless it is a lowercase UUID), a new-install flag and the
+  interface language (refused unless `en` or `fr`). Everything else is read
+  by Rust: version, Windows build (registry `CurrentBuildNumber`), install type
+  (`bundle_type()` or `portable.txt`), architecture. No path, name, size or
+  rule can reach the request because none is an input.
+  `a_signal_carries_exactly_the_documented_fields` pins the set; a new field
+  changes that test, the README table and this section together.
+- At most one request per process: a static flag is set before the request
+  leaves and never cleared, so a failure is not retried until the next start.
+  One `POST` of a JSON array to
+  `https://nom.telemetrydeck.com/v2/namespace/com.jtavernier/` (ingest v2),
+  through `update::agent_config` (HTTPS only, no redirect, no proxy, ten-second
+  timeout); the answer's body is not read. The front end keeps the identifier
+  only after a signal carrying it was accepted, so an install first opened
+  offline is still counted once.
+- The identifier is SHA-256 hashed before sending (TelemetryDeck hashes it
+  again with its own salt). `TelemetryDeck.Acquisition.newInstallDetected`
+  accompanies `TelemetryDeck.Session.started` the first time. Debug builds set
+  `isTestMode`, which TelemetryDeck keeps out of production queries.
+- The app ID and namespace are public values compiled in
+  (`telemetry::APP_ID`, `INGEST_URL`). An empty `APP_ID` makes every call
+  answer `disabled` without touching the network.
 
 ## Winapp2 conversion
 

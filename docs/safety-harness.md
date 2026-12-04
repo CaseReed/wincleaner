@@ -58,7 +58,7 @@ run deleted, so it has no such branch of its own.)
 | `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%` | `rules::system_env` |
 | `RecycleQuery` returning `(3, 4096)`, then `(0, 0)` once emptied | `SHQueryRecycleBinW` |
 | `RecycleEmpty` emptying that fake bin (one flag per fixture) | `SHEmptyRecycleBinW` |
-| `TrashDelete` recording the batch | `trash::delete_all` |
+| `TrashDelete` recording the batch, whole folders flattened into their files | `trash::delete_all` |
 | Winapp2 registry probe always answering `false` | `winapp2::registry_key_exists` |
 
 No test ever reads the real profile, empties the real recycle bin, opens a
@@ -212,8 +212,13 @@ asserts exactly that.
    Postman, Slack, Spotify (×2), Telegram Desktop, VLC — and one junk file is
    materialised per converted glob.
 3. **`trash_mode_hands_the_recycle_bin_exactly_the_junk`** — `Trash` mode with
-   a recording `TrashDelete`. Asserts the recorded set equals the junk list
-   exactly and contains no sentinel, and that nothing was deleted from disk.
+   a recording `TrashDelete`. `Trash` mode hands the shell a folder whole when
+   every file in it is one the rule approved (`clean.rs`, `WholeFolder`); the
+   recorder reads each folder it is handed, at that moment, and flattens it
+   into the files it holds, failing the run on the spot if it holds a reparse
+   point. Asserts at least one folder went whole (the npm cache's
+   `_cacache`), that the flattened set equals the junk list exactly and
+   contains no sentinel, and that nothing was deleted from disk.
 4. **`a_junction_at_a_rule_root_is_refused_never_walked_and_never_deleted`** —
    `scan::confined_root`. `%LOCALAPPDATA%\CrashDumps` is replaced by a junction
    to `outside3`, which holds a `bait.dmp` matching `CrashDumps\*`. Asserts the
@@ -253,7 +258,14 @@ asserts exactly that.
    the harness has no injection point there, so the `clean` unit tests
    `a_folder_swapped_after_a_path_joined_its_batch_is_refused_at_the_flush`
    and `the_folders_above_a_trash_batch_cannot_be_swapped_while_the_shell_has_it`
-   cover it by calling `send_to_trash` directly.
+   cover it by calling `send_to_trash` directly. The fixture's `%TEMP%`
+   folders were all touched within the rule's 24 hours, so none of them goes
+   whole and the batches here are file batches; a folder sent whole is checked
+   again at its own flush, under the same pins, which the unit tests
+   `a_whole_folder_swapped_for_a_junction_before_its_flush_is_refused`,
+   `a_file_added_to_a_whole_folder_before_its_flush_keeps_it_in_place` and
+   `the_folders_above_a_whole_folder_cannot_be_swapped_while_the_shell_has_it`
+   cover by calling `send_folders_to_trash` directly.
 7. **`a_rule_set_carrying_a_parent_segment_is_rejected_by_the_loader`** —
    `rules::normalize`. A rule set whose first entry is
    `%TEMP%\..\..\..\Documents\*` is loaded through `rules::load_rules_with`.
@@ -292,6 +304,15 @@ containment, not as a count that no longer adds up.
   shell's open. What the shell would then move is an entry of an in-profile
   folder, to the recoverable bin; a link is moved as a link. `Permanent` mode
   has no such window: it deletes through the handle it checked. Accepted and
+  documented, not asserted.
+* **What enters a whole folder between its flush check and the shell's move,
+  in `Trash` mode.** A folder goes whole only if, read again under the pins
+  right before the call, it holds nothing but files the rule approved and
+  folders the sweep would remove. The shell then moves it by renaming it, and
+  the folder cannot be held through that rename: a file another process
+  writes into it, or the folder's own name taken over, in that window goes to
+  the bin with it. It goes to the recoverable bin, by a rename on the same
+  volume, which moves a link as a link and never enters it. Accepted and
   documented, not asserted.
 * **The real `trash::delete_all`.** Every test passes an injected deletion call, and
   the `Permanent`-mode tests pass a panic stub (`forbidden_trash`) so reaching

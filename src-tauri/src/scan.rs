@@ -254,7 +254,19 @@ fn same_windows_path(left: &Path, right: &Path) -> bool {
 /// profile root. Any reparse point before that boundary is refused, unless it
 /// sits above the profile (`reparse_is_above_profile`).
 pub(crate) fn has_reparse_ancestor(path: &Path, profile_canon: &Path) -> bool {
-    let path = std::path::PathBuf::from(long_path(&path.to_string_lossy()));
+    // `long_path` exists for a `%TEMP%` handed out in 8.3 form; it asks the
+    // file system for every name of the path, twice, and the clean calls this
+    // once per file. Only a name holding a `~` can be an alias the system
+    // generated: the walk roots are resolved to their long form, and the walk
+    // adds the names `read_dir` returns. A tilde-free short name someone set
+    // by hand (`SetFileShortNameW`, a privileged call) left as it is can only
+    // keep the walk below from meeting the profile root, which refuses.
+    let text = path.to_string_lossy();
+    let path = if text.contains('~') {
+        std::path::PathBuf::from(long_path(&text))
+    } else {
+        path.to_path_buf()
+    };
     if same_windows_path(&path, profile_canon) {
         return false;
     }
@@ -892,6 +904,36 @@ mod tests {
     /// back at the moved `Users` folder: it resolves over the profile like the
     /// legitimate one, but the profile root is still above it, so it stays
     /// refused.
+    /// `has_reparse_ancestor` asks for the long form only of a path holding a
+    /// `~`. Both spellings of one file must still meet the profile root on
+    /// the way up: the long one directly, the 8.3 one once expanded.
+    #[test]
+    fn a_path_spelled_through_a_short_name_still_meets_the_profile() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let base = TempDir::new().unwrap();
+        let profile = base.path().join("Profile With Spaces");
+        let folder = profile.join("Long Folder Name");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.txt"), b"a").unwrap();
+        let canon = std::fs::canonicalize(&profile).unwrap();
+        let long = format!(
+            r"{}\Long Folder Name\a.txt",
+            canon.to_string_lossy().trim_start_matches(r"\\?\")
+        );
+        assert!(!has_reparse_ancestor(Path::new(&long), &canon));
+
+        let wide: Vec<u16> = long.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe { GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) }
+            as usize;
+        assert!(len > 0 && len < buf.len(), "GetShortPathNameW failed");
+        let short = String::from_utf16_lossy(&buf[..len]);
+        if short.contains('~') {
+            assert!(!has_reparse_ancestor(Path::new(&short), &canon), "{short}");
+        }
+    }
+
     #[test]
     fn a_junction_inside_a_moved_profile_is_still_refused() {
         let base = TempDir::new().unwrap();
