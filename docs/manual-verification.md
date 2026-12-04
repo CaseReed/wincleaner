@@ -379,8 +379,10 @@ takes on a profile that is actually loaded.
 4. The counter must only ever go up, name a different rule as it goes, and
    reach exactly N / N. The big number and file count show what has been
    processed so far, including files still on disk in the bin. A rule holding
-   tens of thousands of files must keep reporting **while** it works: the
-   numbers must move several times a second, not once when the rule ends.
+   tens of thousands of files must keep reporting **while** it works, not
+   once when the rule ends. In Recycle Bin mode the numbers move once per
+   batch of 500 files, so every few seconds, and a folder sent whole adds all
+   its files in one step.
 5. The bottom bar must keep its disabled "Cleaning…" button throughout: the
    progress belongs to the hero, the action bar does not move.
 6. Stop the stopwatch. A rule of a few tens of thousands of small files should
@@ -398,8 +400,11 @@ takes on a profile that is actually loaded.
    must be empty or name only files still at their original paths (open ones,
    typically a running browser). A file listed under "Skipped" that has already
    moved to the bin is the bug this item exists to catch.
-9. Run it again with a browser open so a batch fails: the other files of that
-   batch must still be counted as deleted, and only the locked one named.
+9. Run it again with a file held open (a running browser's cache, or a test
+   file opened without delete sharing): only that file is named under
+   "Skipped", as in use or locked, and every other file is counted. The
+   per-file check catches such a file before its batch goes; a batch that
+   still fails is retried one file at a time, with the same outcome.
 10. Turn on **Settings > Ease of Access > Show animations in Windows = Off**
     (`prefers-reduced-motion`), relaunch and clean again: the bar must jump
     from step to step with no sliding animation, and still reach N / N.
