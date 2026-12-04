@@ -269,13 +269,70 @@ export function readRelease(repository, tag, run = gh) {
 /// Releases are cut from main: a tag on a commit main does not contain is
 /// refused before anything is built. Reads `refs/remotes/origin/main`, which
 /// the release checkout fetches (`fetch-depth: 0`).
-export function assertOnMain(run = git) {
+export function assertOnMain(run = git, commit = "HEAD") {
   try {
-    run("merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main");
+    run("merge-base", "--is-ancestor", commit, "refs/remotes/origin/main");
   } catch (error) {
     // `--is-ancestor` exits 1 for "no"; anything else is a failure to tell.
     if (error?.status === 1) throw new Error("The tagged commit is not on main");
     throw new Error("Could not check that the tagged commit is on main", { cause: error });
+  }
+}
+
+/// The commit `tag` points to in the local clone, through an annotated tag
+/// object if there is one, or null when the clone has no such tag.
+export function tagCommit(tag, run = git) {
+  try {
+    return run("rev-parse", "--quiet", "--verify", `refs/tags/${tag}^{commit}`).trim();
+  } catch (error) {
+    // `--quiet --verify` exits 1, silently, for a missing ref.
+    if (error?.status === 1) return null;
+    throw new Error(`Could not read the tag ${tag}`, { cause: error });
+  }
+}
+
+/// The release runs on the commit its tag names, never on another one: the
+/// release request passes the tag and the commit separately.
+export function assertTagAt(tag, commit, run = git) {
+  if (tagCommit(tag, run) !== commit) throw new Error(`The tag ${tag} does not point to the commit being released`);
+}
+
+/// A release request (`.github/workflows/release-request.yml`) names a version
+/// and the exact commit that carries it. The commit must be on main and its
+/// package.json must hold that version. The tag is then created, or, when a
+/// failed release is being retried, must already point to that same commit.
+/// Runs from main's checkout: nothing from the requested commit is executed.
+export function planTag({ version, sha, run = git }) {
+  assetNames(version);
+  if (!/^[0-9a-f]{40}$/.test(sha ?? "")) throw new Error("Invalid release commit: give the full 40-character SHA");
+  assertOnMain(run, sha);
+  let carried;
+  try {
+    carried = JSON.parse(run("show", `${sha}:package.json`)).version;
+  } catch (error) {
+    throw new Error("Could not read package.json at the release commit", { cause: error });
+  }
+  if (carried !== version) throw new Error(`The release commit carries version ${carried}, not ${version}`);
+  const tag = `v${version}`;
+  const existing = tagCommit(tag, run);
+  if (existing && existing !== sha) throw new Error(`The tag ${tag} already points to another commit`);
+  return { tag, create: !existing };
+}
+
+/// An annotated tag, like the ones cut by hand. Creating the ref fails if the
+/// tag appeared meanwhile, so two requests can never both create it.
+export function createTag({ repository, tag, sha, message, run = gh }) {
+  let object;
+  try {
+    object = JSON.parse(run("api", "-X", "POST", `repos/${repository}/git/tags`, "-f", `tag=${tag}`, "-f", `message=${message}`, "-f", `object=${sha}`, "-f", "type=commit")).sha;
+  } catch (error) {
+    throw new Error(`Could not create the tag object for ${tag}`, { cause: error });
+  }
+  if (!/^[0-9a-f]{40}$/.test(object ?? "")) throw new Error("Unexpected GitHub tag response");
+  try {
+    run("api", "-X", "POST", `repos/${repository}/git/refs`, "-f", `ref=refs/tags/${tag}`, "-f", `sha=${object}`);
+  } catch (error) {
+    throw new Error(`Could not create the tag ${tag}`, { cause: error });
   }
 }
 
@@ -344,6 +401,21 @@ function main() {
     appendFileSync(process.env.GITHUB_OUTPUT, `configured=${configured}\n`);
     return;
   }
+  if (command === "tag") {
+    const repository = process.env.GITHUB_REPOSITORY;
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repository ?? "")) throw new Error("Invalid GITHUB_REPOSITORY");
+    const sha = process.env.RELEASE_SHA;
+    const { tag, create } = planTag({ version: process.env.RELEASE_VERSION, sha });
+    if (create) {
+      createTag({ repository, tag, sha, message: `${tag}\n\nRequested by ${process.env.GITHUB_ACTOR} through ${process.env.GITHUB_EVENT_NAME}.` });
+      console.log(`Created ${tag} on ${sha}`);
+    } else {
+      console.log(`::notice::${tag} already points to ${sha}: retrying that release`);
+    }
+    if (!process.env.GITHUB_OUTPUT) throw new Error("Missing GITHUB_OUTPUT");
+    appendFileSync(process.env.GITHUB_OUTPUT, `tag=${tag}\nsha=${sha}\n`);
+    return;
+  }
   const version = JSON.parse(readFileSync("package.json", "utf8")).version;
   assetNames(version);
   const directory = resolve(process.env.RELEASE_DIR ?? "release-artifacts");
@@ -373,12 +445,14 @@ function main() {
     return signUpdater({ directory, version, repository, pubkey: pubkey(), changelog: readFileSync("CHANGELOG.md", "utf8") });
   }
   if (command === "preflight" || command === "publish") {
-    const tag = process.env.GITHUB_REF_NAME;
+    // Set by release.yml from the pushed tag, or from the release request.
+    const tag = process.env.RELEASE_TAG;
     checkRepository();
     if (tag !== `v${version}`) throw new Error("Tag does not match package version");
     const head = git("rev-parse", "HEAD").trim();
-    if (head !== process.env.GITHUB_SHA) throw new Error("Checkout does not match the tagged commit");
+    if (head !== process.env.RELEASE_SHA) throw new Error("Checkout does not match the tagged commit");
     if (command === "preflight") {
+      assertTagAt(tag, head);
       assertOnMain();
       return assertDraft(readRelease(repository, tag), tag);
     }
@@ -387,7 +461,7 @@ function main() {
     writeFileSync(notesFile, buildReleaseNotes(readFileSync("CHANGELOG.md", "utf8"), version, process.env.SIGNED_INSTALLERS === "true"));
     return publishRelease({ repository, tag, version, directory, notesFile });
   }
-  throw new Error("Usage: release-assets.mjs <check-signing|check-updater|preflight|stage|stage-signed|checksums|sign-updater|verify|publish>");
+  throw new Error("Usage: release-assets.mjs <check-signing|check-updater|tag|preflight|stage|stage-signed|checksums|sign-updater|verify|publish>");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
