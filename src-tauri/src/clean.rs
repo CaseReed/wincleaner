@@ -235,8 +235,10 @@ fn send_to_trash(
             .hold(real, profile_canon)
             .and_then(|()| deletable_path(&real.to_string_lossy(), profile_canon, min_age_hours));
         match checked {
-            // The handle closes here: the shell opens the file itself.
-            Ok(file) => ready.push((file.real, file.size, scanned.clone())),
+            Ok(file) => {
+                let (real, size) = file.close();
+                ready.push((real, size, scanned.clone()));
+            }
             Err(reason) => report
                 .skipped
                 .push(SkippedItem::new(scanned.clone(), reason)),
@@ -283,7 +285,7 @@ fn send_to_trash(
         // an age restriction.
         let (retry_path, retry_size) =
             match deletable_path(&real.to_string_lossy(), profile_canon, min_age_hours) {
-                Ok(file) => (file.real, file.size),
+                Ok(file) => file.close(),
                 Err(reason) => {
                     report
                         .skipped
@@ -352,6 +354,15 @@ struct Deletable {
 }
 
 impl Deletable {
+    /// Closes the handle and keeps what the checks found: the canonical path
+    /// and the size. For `Trash` mode, whose shell call opens the file itself
+    /// and must not meet this handle, which shares no delete access.
+    fn close(self) -> (PathBuf, u64) {
+        let Deletable { file, real, size } = self;
+        drop(file);
+        (real, size)
+    }
+
     /// Deletes the file through its handle: the name goes at once, as
     /// `std::fs::remove_file` does it (read-only files included).
     fn delete(self) -> std::io::Result<()> {
@@ -877,9 +888,11 @@ pub fn clean_rule_with_trash_cancellable(
                 tick(report.deleted, report.freed_bytes);
             }
             CleanMode::Trash => {
-                // The handle closes here; `send_to_trash` checks the path
-                // again under its pins, right before the shell call.
-                pending.push((file.real, file.size, path.clone()));
+                // Closed before the batch can reach the shell, which needs
+                // delete access; `send_to_trash` checks the path again under
+                // its pins, right before the shell call.
+                let (real, size) = file.close();
+                pending.push((real, size, path.clone()));
                 if pending.len() == TRASH_BATCH {
                     send_to_trash(
                         &pending,
@@ -1746,7 +1759,8 @@ mod tests {
             for path in [temp.join("a.txt"), victim_dir.join("b.txt")] {
                 let path = path.to_string_lossy().into_owned();
                 let file = deletable_path(&path, &profile, 0).expect("approved");
-                batch.push((file.real, file.size, path));
+                let (real, size) = file.close();
+                batch.push((real, size, path));
             }
             // The swap lands between the approval and the flush.
             fs::rename(&victim_dir, profile_dir.join("retained")).unwrap();
