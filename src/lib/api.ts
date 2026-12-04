@@ -262,14 +262,29 @@ export function runningBrowsers(): Promise<RunningBrowser[]> {
   return invoke<RunningBrowser[]>("running_browsers");
 }
 
-/// Force-closes a browser that `runningBrowsers` reported with no window
-/// left, and resolves with how many of its processes are gone. `process` is
-/// one of the executable names that command returned: the back end matches it
-/// against its own list and refuses anything else. It also refuses, with the
-/// stable code `browser-has-window`, a browser that has opened a window since
-/// the banner was painted.
-export function quitBrowser(process: string): Promise<number> {
-  return invoke<number>("quit_browser", { process });
+/// Force-closes a browser, and resolves with how many of its processes are
+/// gone. `process` is one of the executable names `runningBrowsers` returned:
+/// the back end matches it against its own list and refuses anything else.
+/// Without `withWindows` it refuses, with the stable code
+/// `browser-has-window`, a browser that owns a visible window — one that has
+/// opened a window since the banner was painted. `withWindows` is sent only
+/// from the confirmation that says the windows will be lost, offered once
+/// `closeBrowser` has left one behind.
+export function quitBrowser(process: string, withWindows = false): Promise<number> {
+  return invoke<number>("quit_browser", { process, withWindows });
+}
+
+/// Where a browser stands after `closeBrowser`: gone, still running in the
+/// background with every window closed, or still showing a window (it is
+/// asking the user something, such as "Leave site?").
+export type CloseOutcome = "closed" | "background" | "still-open";
+
+/// Asks every window of a browser to close, as its own close button would,
+/// and waits a few seconds for it to exit. Never terminates anything: the
+/// browser saves its session and may ask the user first. Same `process`
+/// contract as `quitBrowser`.
+export function closeBrowser(process: string): Promise<CloseOutcome> {
+  return invoke<CloseOutcome>("close_browser", { process });
 }
 
 /// True when a `portable.txt` sits next to the executable: the stores live in

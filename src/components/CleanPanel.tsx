@@ -32,6 +32,7 @@ import {
   onCleanProgress,
   onScanProgress,
   OPERATION_IN_PROGRESS,
+  closeBrowser,
   quitBrowser,
   rulesSummary,
   runningBrowsers,
@@ -201,6 +202,36 @@ export function browserWarningLine(browser: RunningBrowser, { t, tn }: I18n): st
   });
 }
 
+/// The three buttons a banner line can carry: `close` asks the windows of a
+/// browser that is open on screen to close; `force` terminates one that is
+/// still showing a window after that; `quit` terminates one with no window
+/// left. Each one goes through its own confirmation first.
+type BrowserAction = "close" | "force" | "quit";
+
+/// Identifies one button of the banner: a line can carry two (Close, and
+/// Force once a close has left a window behind).
+const browserButton = (process: string, action: BrowserAction) => `${process}:${action}`;
+
+/// The buttons of one banner line, in order. A browser the user can see is
+/// closed the gentle way first; the forced quit is offered only once that
+/// has left a window on screen (`stillOpen`), never in its place.
+export function browserActions(browser: RunningBrowser, stillOpen: boolean): BrowserAction[] {
+  if (!browser.has_window) return ["quit"];
+  return stillOpen ? ["close", "force"] : ["close"];
+}
+
+const BROWSER_BUTTON_LABEL = {
+  close: "browser.close",
+  force: "browser.forceQuit",
+  quit: "browser.quit",
+} as const satisfies Record<BrowserAction, TranslationKey>;
+
+const BROWSER_CONFIRM = {
+  close: "browser.closeConfirm",
+  force: "browser.forceQuitConfirm",
+  quit: "browser.quitConfirm",
+} as const satisfies Record<BrowserAction, TranslationKey>;
+
 function Screen({ children }: { children: React.ReactNode }) {
   const { t } = useI18n();
   return (
@@ -266,21 +297,29 @@ export function CleanPanel({
   const [verdictError, setVerdictError] = useState<string | null>(null);
   const [mode, setMode] = useState<CleanMode>("auto");
   const [browsers, setBrowsers] = useState<RunningBrowser[]>([]);
-  /// The background-only browser whose Quit button has been pressed, waiting
-  /// for the confirmation next to it. One at a time, like the Clean button.
-  const [quitting, setQuitting] = useState<RunningBrowser | null>(null);
-  /// The browser being stopped, while the call is in flight.
+  /// The banner button that has been pressed, waiting for the confirmation
+  /// next to it. One at a time, like the Clean button.
+  const [quitting, setQuitting] = useState<{
+    browser: RunningBrowser;
+    action: BrowserAction;
+  } | null>(null);
+  /// The browser being closed or stopped, while the call is in flight.
   const [quitBusy, setQuitBusy] = useState<string | null>(null);
+  /// Browsers a gentle close has left with a window on screen: their line
+  /// now offers the forced quit too. Dropped as soon as a re-read of the
+  /// banner no longer shows them with a window.
+  const [stillOpen, setStillOpen] = useState<ReadonlySet<string>>(() => new Set());
   const quitConfirmRef = useRef<HTMLDivElement | null>(null);
-  /// The live Quit button of each browser, by process name. The button
-  /// unmounts while the confirmation stands in its place, so the element that
-  /// raised it is a detached node by the time the focus comes back: what is
-  /// focused is the one mounted now, looked up here.
+  /// The live buttons of the banner, by `browserButton`. A button unmounts
+  /// while the confirmation stands in its place, so the element that raised
+  /// it is a detached node by the time the focus comes back: what is focused
+  /// is the one mounted now, looked up here.
   const quitTriggers = useRef(new Map<string, HTMLButtonElement>());
-  /// Where the focus belongs once the confirmation closes: back on the Quit
-  /// button of that browser, or on the Analyze button when the quit succeeded
-  /// and the whole banner line is about to go with it. Read by the effect
-  /// below, after the render that removed the confirmation.
+  /// Where the focus belongs once the confirmation closes: on a button of the
+  /// banner (the one that raised it, or the one the outcome calls for next),
+  /// or on the Analyze button when the browser is gone and its whole banner
+  /// line with it. Read by the effect below, after the render that removed
+  /// the confirmation.
   const quitReturn = useRef<{ trigger: string } | "analyze" | null>(null);
   const analyzeRef = useRef<HTMLButtonElement | null>(null);
   /// The rule a path was just excluded from. The analysis goes with the
@@ -592,41 +631,73 @@ export function CleanPanel({
   }, [quitting]);
 
   function cancelQuit() {
-    if (quitting) quitReturn.current = { trigger: quitting.process };
+    if (quitting) {
+      quitReturn.current = {
+        trigger: browserButton(quitting.browser.process, quitting.action),
+      };
+    }
     setQuitting(null);
   }
 
-  /// Force-closes a background-only browser, then re-reads the banner: the
-  /// count it showed is stale either way, and a browser that refused to die
-  /// must keep its warning.
-  async function onQuitBrowser(browser: RunningBrowser) {
-    setQuitBusy(browser.process);
-    let stoppedIt = false;
+  /// Takes a fresh reading of the banner, and forgets the gentle closes that
+  /// no longer have a window on screen to force.
+  function showBrowsers(loaded: RunningBrowser[]) {
+    setBrowsers(loaded);
+    setStillOpen((prev) => {
+      const open = new Set(loaded.filter((b) => b.has_window).map((b) => b.process));
+      const kept = new Set([...prev].filter((process) => open.has(process)));
+      return kept.size === prev.size ? prev : kept;
+    });
+  }
+
+  /// Runs the confirmed banner action, then re-reads the banner before the
+  /// confirmation goes away: the line it showed is stale either way, a
+  /// browser that refused to go must keep its warning, and the button the
+  /// focus moves to next must be on screen by then.
+  async function onBrowserAction(browser: RunningBrowser, action: BrowserAction) {
+    const { name, process } = browser;
+    setQuitBusy(process);
+    let next: { trigger: string } | "analyze" = { trigger: browserButton(process, action) };
     try {
-      const stopped = await quitBrowser(browser.process);
-      stoppedIt = true;
-      toast.success(
-        t("browser.quitDone", {
-          name: browser.name,
-          processes: tn("browser.processes", stopped),
-        })
-      );
+      if (action === "close") {
+        const outcome = await closeBrowser(process);
+        if (outcome === "closed") {
+          toast.success(t("browser.closeDone", { name }));
+          next = "analyze";
+        } else if (outcome === "background") {
+          toast.info(t("browser.closeBackground", { name }));
+          next = { trigger: browserButton(process, "quit") };
+        } else {
+          setStillOpen((prev) => new Set(prev).add(process));
+          toast.warning(t("browser.closeStillOpen", { name }));
+          next = { trigger: browserButton(process, "force") };
+        }
+      } else {
+        const stopped = await quitBrowser(process, action === "force");
+        toast.success(
+          t("browser.quitDone", {
+            name,
+            processes: tn("browser.processes", stopped),
+          })
+        );
+        next = "analyze";
+      }
     } catch (error) {
       // The one error worth its own sentence: a window appeared between the
-      // banner and the click, and the back end refused rather than take it
-      // away from the user.
+      // banner and the click on a background-only browser, and the back end
+      // refused rather than take it away from the user.
       toast.error(
-        String(error) === "browser-has-window"
-          ? t("browser.quitHasWindow", { name: browser.name })
-          : t("browser.quitFailed", { name: browser.name })
+        action === "close"
+          ? t("browser.closeFailed", { name })
+          : String(error) === "browser-has-window"
+            ? t("browser.quitHasWindow", { name })
+            : t("browser.quitFailed", { name })
       );
     } finally {
+      showBrowsers(await runningBrowsers().catch(() => []));
       setQuitBusy(null);
-      quitReturn.current = stoppedIt ? "analyze" : { trigger: browser.process };
+      quitReturn.current = next;
       setQuitting(null);
-      runningBrowsers()
-        .then(setBrowsers)
-        .catch(() => setBrowsers([]));
     }
   }
 
@@ -871,8 +942,8 @@ export function CleanPanel({
     // The browser warning was last measured at load: the user may have
     // closed (or opened) a browser since, so Analyze re-checks it too.
     runningBrowsers()
-      .then(setBrowsers)
-      .catch(() => setBrowsers([]));
+      .then(showBrowsers)
+      .catch(() => showBrowsers([]));
     try {
       const measured = await scan(availableRules.map((r) => r.id), operationId);
       patch({ results: measured, analyzedAt: new Date() });
@@ -1096,51 +1167,68 @@ export function CleanPanel({
               {browsers.map((browser) => (
                 <div key={browser.process} className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                   <p className="min-w-0">{browserWarningLine(browser, i18n)}</p>
-                  {/* Only a browser with no window left gets the button: one
-                      the user can see is one they close themselves. */}
-                  {!browser.has_window &&
-                    (quitting?.process === browser.process ? (
-                      <div
-                        data-testid="confirm-quit"
-                        ref={quitConfirmRef}
-                        tabIndex={-1}
-                        /* A live region, not a plain group: the sentence
-                           appears in place of the button, and a screen reader
-                           announces it as it is inserted as well as when the
-                           focus lands here. */
-                        role="status"
-                        aria-label={t("browser.quit", { name: browser.name })}
-                        className="flex flex-wrap items-center gap-2 outline-none focus-visible:ring-3 focus-visible:ring-ring"
-                      >
-                        <p className="text-xs">
-                          {t("browser.quitConfirm", { name: browser.name })}
-                        </p>
-                        <Button size="sm" variant="outline" onClick={cancelQuit}>
-                          {t("common.cancel")}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="destructive"
-                          onClick={() => onQuitBrowser(browser)}
-                          disabled={quitBusy !== null}
-                        >
-                          {t("browser.quit", { name: browser.name })}
-                        </Button>
-                      </div>
-                    ) : (
+                  {quitting?.browser.process === browser.process ? (
+                    <div
+                      data-testid="confirm-quit"
+                      ref={quitConfirmRef}
+                      tabIndex={-1}
+                      /* A live region, not a plain group: the sentence
+                         appears in place of the buttons, and a screen reader
+                         announces it as it is inserted as well as when the
+                         focus lands here. */
+                      role="status"
+                      aria-label={t(BROWSER_BUTTON_LABEL[quitting.action], { name: browser.name })}
+                      className="flex flex-wrap items-center gap-2 outline-none focus-visible:ring-3 focus-visible:ring-ring"
+                    >
+                      <p className="text-xs">
+                        {t(BROWSER_CONFIRM[quitting.action], { name: browser.name })}
+                      </p>
                       <Button
                         size="sm"
                         variant="outline"
-                        ref={(element) => {
-                          if (element) quitTriggers.current.set(browser.process, element);
-                          else quitTriggers.current.delete(browser.process);
-                        }}
-                        onClick={() => setQuitting(browser)}
+                        onClick={cancelQuit}
                         disabled={quitBusy !== null}
                       >
-                        {t("browser.quit", { name: browser.name })}
+                        {t("common.cancel")}
                       </Button>
-                    ))}
+                      <Button
+                        size="sm"
+                        /* Closing the windows is what their own × does; only
+                           the two forced stops are drawn as destructive. */
+                        variant={quitting.action === "close" ? "default" : "destructive"}
+                        onClick={() => onBrowserAction(browser, quitting.action)}
+                        disabled={quitBusy !== null}
+                      >
+                        {quitBusy === browser.process && (
+                          <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+                        )}
+                        {quitBusy === browser.process && quitting.action === "close"
+                          ? t("browser.closing", { name: browser.name })
+                          : t(BROWSER_BUTTON_LABEL[quitting.action], { name: browser.name })}
+                      </Button>
+                    </div>
+                  ) : (
+                    browserActions(browser, stillOpen.has(browser.process)).map((action) => (
+                      <Button
+                        key={action}
+                        size="sm"
+                        variant="outline"
+                        className={cn(
+                          action === "force" &&
+                            "border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                        )}
+                        ref={(element) => {
+                          const key = browserButton(browser.process, action);
+                          if (element) quitTriggers.current.set(key, element);
+                          else quitTriggers.current.delete(key);
+                        }}
+                        onClick={() => setQuitting({ browser, action })}
+                        disabled={quitBusy !== null}
+                      >
+                        {t(BROWSER_BUTTON_LABEL[action], { name: browser.name })}
+                      </Button>
+                    ))
+                  )}
                 </div>
               ))}
             </div>

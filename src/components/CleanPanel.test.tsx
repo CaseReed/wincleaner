@@ -16,6 +16,7 @@ const api = {
   cancelOperation: vi.fn(),
   runningBrowsers: vi.fn(),
   quitBrowser: vi.fn(),
+  closeBrowser: vi.fn(),
   onScanProgress: vi.fn(),
   onCleanProgress: vi.fn(),
   sandboxVerify: vi.fn(),
@@ -34,7 +35,8 @@ vi.mock("@/lib/api", async () => {
     clean: (ids: string[], mode: string, scanId: number, operationId: string) => api.clean(ids, mode, scanId, operationId),
     cancelOperation: (operationId: string) => api.cancelOperation(operationId),
     runningBrowsers: () => api.runningBrowsers(),
-    quitBrowser: (process: string) => api.quitBrowser(process),
+    quitBrowser: (process: string, withWindows?: boolean) => api.quitBrowser(process, withWindows),
+    closeBrowser: (process: string) => api.closeBrowser(process),
     onScanProgress: (cb: (p: unknown) => void) => api.onScanProgress(cb),
     onCleanProgress: (cb: (p: unknown) => void) => api.onCleanProgress(cb),
     sandboxVerify: (ids: string[]) => api.sandboxVerify(ids),
@@ -44,7 +46,7 @@ vi.mock("@/lib/api", async () => {
 });
 
 vi.mock("sonner", () => ({
-  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
+  toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
 }));
 
 /// Counts the renders of each open path list, by rule; the list itself is the
@@ -137,10 +139,12 @@ describe("CleanPanel", () => {
     api.clean.mockReset().mockResolvedValue({ freed_bytes: 0, deleted: 0, skipped: [] });
     api.runningBrowsers.mockReset().mockResolvedValue([]);
     api.quitBrowser.mockReset().mockResolvedValue(9);
+    api.closeBrowser.mockReset().mockResolvedValue("closed");
     api.sandboxVerify.mockReset();
     vi.mocked(toast.error).mockReset();
     vi.mocked(toast.success).mockReset();
     vi.mocked(toast.info).mockReset();
+    vi.mocked(toast.warning).mockReset();
     api.addExclusion.mockReset().mockResolvedValue({
       rule_id: "windows.temp",
       rule_label: "Temporary files",
@@ -912,13 +916,15 @@ describe("CleanPanel", () => {
     );
   });
 
-  it("offers no Quit button for a browser that has a window open", async () => {
+  it("offers to close a browser that has a window open, never to force it first", async () => {
     api.runningBrowsers.mockResolvedValue([
       { process: "msedge.exe", name: "Microsoft Edge", processes: 3, has_window: true },
     ]);
     render(<CleanPanel />);
     await screen.findByTestId("browser-warning");
+    expect(screen.getByRole("button", { name: "Close Microsoft Edge" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Quit Microsoft Edge" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Force Microsoft Edge to quit" })).toBeNull();
   });
 
   it("names what force-closing costs before quitting a background browser", async () => {
@@ -949,7 +955,7 @@ describe("CleanPanel", () => {
     await user.click(await screen.findByRole("button", { name: "Quit Google Chrome" }));
     await user.click(screen.getByRole("button", { name: "Quit Google Chrome" }));
 
-    expect(api.quitBrowser).toHaveBeenCalledWith("chrome.exe");
+    expect(api.quitBrowser).toHaveBeenCalledWith("chrome.exe", false);
     expect(toast.success).toHaveBeenCalledWith("Google Chrome stopped (9 processes)");
     await waitFor(() => expect(screen.queryByTestId("browser-warning")).toBeNull());
   });
@@ -1013,6 +1019,150 @@ describe("CleanPanel", () => {
         "Google Chrome has just opened a window: close it yourself instead."
       )
     );
+  });
+
+  const openChrome = {
+    process: "chrome.exe",
+    name: "Google Chrome",
+    processes: 12,
+    has_window: true,
+  };
+
+  it("says what closing does before asking the browser's windows to close", async () => {
+    const user = userEvent.setup();
+    api.runningBrowsers.mockResolvedValue([openChrome]);
+    render(<CleanPanel />);
+    await user.click(await screen.findByRole("button", { name: "Close Google Chrome" }));
+
+    expect(screen.getByTestId("confirm-quit")).toHaveTextContent(
+      "Google Chrome will be asked to close its windows, as if you clicked their ×. A page with unsaved changes may ask you first."
+    );
+    expect(screen.getByTestId("confirm-quit")).toHaveFocus();
+    expect(api.closeBrowser).not.toHaveBeenCalled();
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("confirm-quit")).toBeNull();
+    expect(screen.getByRole("button", { name: "Close Google Chrome" })).toHaveFocus();
+  });
+
+  it("closes the browser by process name, re-reads the banner and moves on to Analyze", async () => {
+    const user = userEvent.setup();
+    api.runningBrowsers.mockResolvedValueOnce([openChrome]).mockResolvedValue([]);
+    render(<CleanPanel />);
+    await user.click(await screen.findByRole("button", { name: "Close Google Chrome" }));
+    await user.click(
+      within(screen.getByTestId("confirm-quit")).getByRole("button", { name: "Close Google Chrome" })
+    );
+
+    expect(api.closeBrowser).toHaveBeenCalledWith("chrome.exe");
+    expect(api.quitBrowser).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByTestId("browser-warning")).toBeNull());
+    expect(toast.success).toHaveBeenCalledWith("Google Chrome closed");
+    expect(screen.getByRole("button", { name: "Analyze" })).toHaveFocus();
+  });
+
+  it("hands over to the Quit button when the browser stays in the background", async () => {
+    const user = userEvent.setup();
+    api.runningBrowsers
+      .mockResolvedValueOnce([openChrome])
+      .mockResolvedValue([{ ...openChrome, processes: 6, has_window: false }]);
+    api.closeBrowser.mockResolvedValue("background");
+    render(<CleanPanel />);
+    await user.click(await screen.findByRole("button", { name: "Close Google Chrome" }));
+    await user.click(
+      within(screen.getByTestId("confirm-quit")).getByRole("button", { name: "Close Google Chrome" })
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Quit Google Chrome" })).toHaveFocus()
+    );
+    expect(toast.info).toHaveBeenCalledWith(
+      "Google Chrome closed its windows but is still running in the background."
+    );
+    expect(screen.getByTestId("browser-warning")).toHaveTextContent(
+      "Google Chrome is still running in the background (6 processes)"
+    );
+  });
+
+  it("offers the forced quit, behind its own confirmation, once a close left a window", async () => {
+    const user = userEvent.setup();
+    api.runningBrowsers
+      .mockResolvedValueOnce([openChrome])
+      .mockResolvedValueOnce([openChrome])
+      .mockResolvedValue([]);
+    api.closeBrowser.mockResolvedValue("still-open");
+    render(<CleanPanel />);
+    await user.click(await screen.findByRole("button", { name: "Close Google Chrome" }));
+    await user.click(
+      within(screen.getByTestId("confirm-quit")).getByRole("button", { name: "Close Google Chrome" })
+    );
+
+    const force = await screen.findByRole("button", { name: "Force Google Chrome to quit" });
+    await waitFor(() => expect(force).toHaveFocus());
+    expect(toast.warning).toHaveBeenCalledWith(
+      "Google Chrome is still open: it may be waiting for an answer in its window. You can now force it to quit."
+    );
+    // The gentle close stays on offer next to it.
+    expect(screen.getByRole("button", { name: "Close Google Chrome" })).toBeInTheDocument();
+    expect(api.quitBrowser).not.toHaveBeenCalled();
+
+    await user.click(force);
+    expect(screen.getByTestId("confirm-quit")).toHaveTextContent(
+      "Google Chrome will be force-closed with its windows open: anything not saved in them is lost."
+    );
+    expect(api.quitBrowser).not.toHaveBeenCalled();
+    await user.click(
+      within(screen.getByTestId("confirm-quit")).getByRole("button", {
+        name: "Force Google Chrome to quit",
+      })
+    );
+
+    expect(api.quitBrowser).toHaveBeenCalledWith("chrome.exe", true);
+    await waitFor(() => expect(screen.queryByTestId("browser-warning")).toBeNull());
+    expect(toast.success).toHaveBeenCalledWith("Google Chrome stopped (9 processes)");
+  });
+
+  it("forgets the forced quit once the browser no longer shows a window", async () => {
+    const user = userEvent.setup();
+    api.runningBrowsers
+      .mockResolvedValueOnce([openChrome])
+      .mockResolvedValueOnce([openChrome])
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([openChrome]);
+    api.closeBrowser.mockResolvedValue("still-open");
+    render(<CleanPanel />);
+    await user.click(await screen.findByRole("button", { name: "Close Google Chrome" }));
+    await user.click(
+      within(screen.getByTestId("confirm-quit")).getByRole("button", { name: "Close Google Chrome" })
+    );
+    await screen.findByRole("button", { name: "Force Google Chrome to quit" });
+
+    // The user answered the browser's own question and it closed; it is
+    // opened again later. Its next close must start gently again.
+    await user.click(screen.getByRole("button", { name: "Analyze" }));
+    await waitFor(() => expect(screen.queryByTestId("browser-warning")).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Analyze" }));
+    await screen.findByRole("button", { name: "Close Google Chrome" });
+    expect(screen.queryByRole("button", { name: "Force Google Chrome to quit" })).toBeNull();
+  });
+
+  it("says so when the browser could not be asked to close", async () => {
+    const user = userEvent.setup();
+    api.runningBrowsers.mockResolvedValue([openChrome]);
+    api.closeBrowser.mockRejectedValue("unknown-browser");
+    render(<CleanPanel />);
+    await user.click(await screen.findByRole("button", { name: "Close Google Chrome" }));
+    await user.click(
+      within(screen.getByTestId("confirm-quit")).getByRole("button", { name: "Close Google Chrome" })
+    );
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Google Chrome could not be closed.")
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Close Google Chrome" })).toHaveFocus()
+    );
+    expect(screen.queryByRole("button", { name: "Force Google Chrome to quit" })).toBeNull();
   });
 
   it("does not show the banner when no browser is open", async () => {

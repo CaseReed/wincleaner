@@ -317,6 +317,51 @@ fn pid_has_visible_window(pid: u32) -> bool {
     search.found
 }
 
+/// Posts `WM_CLOSE` to every visible top-level window of `pids` that has no
+/// owner window: what the close button of each browser window sends. An owned
+/// window is one of the browser's own dialogs or popups, and closing that
+/// would answer it rather than close the browser. Posted, never sent: a
+/// browser that stops to ask "Leave site?" must not hold this thread. Returns
+/// how many windows were asked.
+fn post_close_to_main_windows(pids: &[u32]) -> u32 {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
+        WM_CLOSE,
+    };
+
+    struct Walk<'a> {
+        pids: &'a [u32],
+        found: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let walk = &mut *(lparam.0 as *mut Walk);
+        let mut owner_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner_pid));
+        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
+        if walk.pids.contains(&owner_pid) && IsWindowVisible(hwnd).as_bool() && !has_owner {
+            walk.found.push(hwnd);
+        }
+        BOOL(1)
+    }
+
+    let mut walk = Walk {
+        pids,
+        found: Vec::new(),
+    };
+    unsafe {
+        // The list is gathered first and posted to afterwards: a window the
+        // browser closes on the first message must not shift the walk.
+        let _ = EnumWindows(Some(visit), LPARAM(&mut walk as *mut Walk as isize));
+        walk.found
+            .iter()
+            .filter(|&&hwnd| PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok())
+            .count() as u32
+    }
+}
+
 /// One process of a tracked browser as `quit_browser_with` sees it.
 /// `is_child` is read off the command line (`marks_child_process`). A command
 /// line we cannot read leaves `is_child` false, so the process counts as a
@@ -343,6 +388,10 @@ pub trait ProcessControl {
     /// The live processes named `process` owned by the current user.
     fn list(&self, process: &str) -> Vec<BrowserProcess>;
     fn has_visible_window(&self, pid: u32) -> bool;
+    /// Asks every main window of `pids` to close, the way its title bar's
+    /// close button does, and returns how many windows were asked. Never
+    /// terminates anything: the browser decides, and may ask the user first.
+    fn close_windows(&self, pids: &[u32]) -> u32;
     fn terminate(&self, pid: u32);
     /// Which of `pids` are still alive, in one snapshot: asked once per poll
     /// rather than once per process, because the real answer costs a walk of
@@ -356,27 +405,91 @@ pub trait ProcessControl {
 /// terminated in turn: `QUIT_POLLS` x `Machine::pause` (100 ms) = about 3 s.
 const QUIT_POLLS: u32 = 30;
 
-/// Stable error codes of `quit_browser`, translated by the front end. Not
-/// sentences: the window shows the code's translation, like `SkippedItem`.
+/// How long `close_browser_with` waits for a browser whose windows were asked
+/// to close to exit: `CLOSE_POLLS` x `Machine::pause` (100 ms) = about 5 s. A
+/// browser that only hides (Chrome's "Continue running background apps") or
+/// that is asking "Leave site?" never exits, and that full wait is what tells
+/// those apart from one that is still saving its session.
+const CLOSE_POLLS: u32 = 50;
+
+/// Stable error codes of `quit_browser` and `close_browser`, translated by the
+/// front end. Not sentences: the window shows the code's translation, like
+/// `SkippedItem`.
 const QUIT_UNKNOWN_BROWSER: &str = "unknown-browser";
 const QUIT_HAS_WINDOW: &str = "browser-has-window";
 
-/// Force-closes a browser that is running with no window left. `process` is
-/// matched against `BROWSER_PROCESSES` and nothing else — the front end cannot
-/// name an arbitrary executable — and a browser that has a visible window is
-/// refused, because the user would lose what is on screen: the banner offers
-/// the button only in the background-only case, and this re-checks it at the
-/// moment of the click rather than trusting that reading. The main process
-/// goes first and its children exit with it; whatever is still alive after the
-/// wait is terminated in turn. Returns how many of the processes found are
-/// gone.
-pub fn quit_browser_with(process: &str, machine: &dyn ProcessControl) -> Result<u32, String> {
+/// Where a browser stands once `close_browser_with` stops waiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloseOutcome {
+    /// No process of that browser is left.
+    Closed,
+    /// Every window is gone but processes stayed behind: Chrome or Edge
+    /// running in the background. The banner then offers `quit_browser`.
+    Background,
+    /// A window is still on screen: the browser is asking the user something
+    /// ("Leave site?", "Close all tabs?") or did not answer. The banner then
+    /// offers the forced quit, behind a confirmation of its own.
+    StillOpen,
+}
+
+/// Closes a browser the gentle way: every main window of its processes is
+/// asked to close, exactly as its own close button would, so the browser
+/// saves its session and may ask the user about unsaved pages first. Nothing
+/// is terminated here, whatever happens. `process` is matched against
+/// `BROWSER_PROCESSES` and nothing else, and only this user's processes in
+/// this session are listed (`Machine::list`), so no other program, no other
+/// user's browser and no system process is ever reached. Waits up to
+/// `CLOSE_POLLS` for the processes to exit, then reports what is left.
+pub fn close_browser_with(
+    process: &str,
+    machine: &dyn ProcessControl,
+) -> Result<CloseOutcome, String> {
+    let process = process.to_lowercase();
+    if !BROWSER_PROCESSES.contains(&process.as_str()) {
+        return Err(QUIT_UNKNOWN_BROWSER.to_string());
+    }
+    let pids: Vec<u32> = machine.list(&process).iter().map(|p| p.pid).collect();
+    // No window to ask: the browser is already background-only (or gone), and
+    // waiting would only delay the same answer.
+    if !pids.is_empty() && machine.close_windows(&pids) > 0 {
+        for _ in 0..CLOSE_POLLS {
+            if machine.list(&process).is_empty() {
+                break;
+            }
+            machine.pause();
+        }
+    }
+    let left = machine.list(&process);
+    Ok(if left.is_empty() {
+        CloseOutcome::Closed
+    } else if left.iter().any(|p| machine.has_visible_window(p.pid)) {
+        CloseOutcome::StillOpen
+    } else {
+        CloseOutcome::Background
+    })
+}
+
+/// Force-closes a browser. `process` is matched against `BROWSER_PROCESSES`
+/// and nothing else — the front end cannot name an arbitrary executable. A
+/// browser that has a visible window is refused unless `with_windows` is set,
+/// because the user would lose what is on screen: the banner sends it only
+/// from the confirmation that says so, offered once `close_browser` has left
+/// a window behind. Without it the visibility is re-checked at the moment of
+/// the click rather than trusted from the banner. The main process goes first
+/// and its children exit with it; whatever is still alive after the wait is
+/// terminated in turn. Returns how many of the processes found are gone.
+pub fn quit_browser_with(
+    process: &str,
+    with_windows: bool,
+    machine: &dyn ProcessControl,
+) -> Result<u32, String> {
     let process = process.to_lowercase();
     if !BROWSER_PROCESSES.contains(&process.as_str()) {
         return Err(QUIT_UNKNOWN_BROWSER.to_string());
     }
     let found = machine.list(&process);
-    if found.iter().any(|p| machine.has_visible_window(p.pid)) {
+    if !with_windows && found.iter().any(|p| machine.has_visible_window(p.pid)) {
         return Err(QUIT_HAS_WINDOW.to_string());
     }
     for main in found.iter().filter(|p| !p.is_child) {
@@ -505,6 +618,10 @@ impl ProcessControl for Machine {
 
     fn has_visible_window(&self, pid: u32) -> bool {
         pid_has_visible_window(pid)
+    }
+
+    fn close_windows(&self, pids: &[u32]) -> u32 {
+        post_close_to_main_windows(pids)
     }
 
     fn terminate(&self, pid: u32) {
@@ -935,8 +1052,15 @@ pub async fn clean(
 /// children to exit lasts up to three seconds, which the thread pumping the
 /// window events must not spend.
 #[tauri::command]
-pub async fn quit_browser(process: String) -> Result<u32, String> {
-    blocking(move || quit_browser_with(&process, &Machine)).await
+pub async fn quit_browser(process: String, with_windows: bool) -> Result<u32, String> {
+    blocking(move || quit_browser_with(&process, with_windows, &Machine)).await
+}
+
+/// Async + `spawn_blocking` too: the wait for the browser to exit after its
+/// windows were asked to close lasts up to five seconds.
+#[tauri::command]
+pub async fn close_browser(process: String) -> Result<CloseOutcome, String> {
+    blocking(move || close_browser_with(&process, &Machine)).await
 }
 
 /// Async + `spawn_blocking` too: listing every process and walking the
@@ -1979,6 +2103,18 @@ mod tests {
         /// Pids whose process exits but whose number is immediately taken over
         /// by an unrelated one: still a live pid, no longer this browser.
         reused: Vec<u32>,
+        /// Pids whose window stays when asked to close: the browser is asking
+        /// "Leave site?" and nobody has answered yet.
+        prompting: Vec<u32>,
+        /// Once every window is closed, the processes stay: Chrome's
+        /// "Continue running background apps".
+        background: bool,
+        /// How many pauses the browser takes to exit once its windows closed.
+        exit_after: u32,
+        /// When the windows were closed, in pauses taken so far.
+        closed_at: std::cell::Cell<Option<u32>>,
+        /// The pids every `close_windows` call was handed.
+        asked: std::cell::RefCell<Vec<Vec<u32>>>,
         killed: std::cell::RefCell<Vec<u32>>,
         pauses: std::cell::Cell<u32>,
     }
@@ -1990,16 +2126,36 @@ mod tests {
                 windows: Vec::new(),
                 stubborn: Vec::new(),
                 reused: Vec::new(),
+                prompting: Vec::new(),
+                background: false,
+                exit_after: 0,
+                closed_at: std::cell::Cell::new(None),
+                asked: std::cell::RefCell::new(Vec::new()),
                 killed: std::cell::RefCell::new(Vec::new()),
                 pauses: std::cell::Cell::new(0),
             }
         }
 
+        /// Whether `pid` still shows a window: a closed window is gone unless
+        /// the browser is prompting behind it.
+        fn window_shown(&self, pid: u32) -> bool {
+            self.windows.contains(&pid)
+                && (self.closed_at.get().is_none() || self.prompting.contains(&pid))
+        }
+
         /// Whether a process of this browser is still there: killed ones are
         /// gone, and a child follows its parent out unless it is stubborn.
+        /// Closing every window ends them all, `exit_after` pauses later,
+        /// unless the browser stays in the background or is still prompting.
         fn alive(&self, p: &BrowserProcess) -> bool {
             if self.killed.borrow().contains(&p.pid) {
                 return false;
+            }
+            if let Some(at) = self.closed_at.get() {
+                let windows_gone = !self.windows.iter().any(|&w| self.window_shown(w));
+                if windows_gone && !self.background && self.pauses.get() >= at + self.exit_after {
+                    return false;
+                }
             }
             let parent_gone = self
                 .processes
@@ -2033,7 +2189,16 @@ mod tests {
         }
 
         fn has_visible_window(&self, pid: u32) -> bool {
-            self.windows.contains(&pid)
+            self.window_shown(pid)
+        }
+
+        fn close_windows(&self, pids: &[u32]) -> u32 {
+            self.asked.borrow_mut().push(pids.to_vec());
+            let asked = self.windows.iter().filter(|w| pids.contains(w)).count() as u32;
+            if asked > 0 {
+                self.closed_at.set(Some(self.pauses.get()));
+            }
+            asked
         }
 
         fn terminate(&self, pid: u32) {
@@ -2064,7 +2229,7 @@ mod tests {
     fn quitting_a_process_that_is_not_a_tracked_browser_is_refused() {
         let machine = FakeMachine::with(vec![main_process(1)]);
         assert_eq!(
-            quit_browser_with("notepad.exe", &machine),
+            quit_browser_with("notepad.exe", false, &machine),
             Err(QUIT_UNKNOWN_BROWSER.to_string())
         );
         assert!(machine.killed.borrow().is_empty());
@@ -2075,7 +2240,7 @@ mod tests {
         let mut machine = FakeMachine::with(vec![main_process(1), child_process(2)]);
         machine.windows = vec![2];
         assert_eq!(
-            quit_browser_with("chrome.exe", &machine),
+            quit_browser_with("chrome.exe", false, &machine),
             Err(QUIT_HAS_WINDOW.to_string())
         );
         assert!(machine.killed.borrow().is_empty());
@@ -2086,7 +2251,7 @@ mod tests {
         let machine = FakeMachine::with(vec![child_process(2), main_process(1), child_process(3)]);
         // Spelled as the front end might send it: the name is matched the way
         // `summarise` groups it, without regard to case.
-        assert_eq!(quit_browser_with("Chrome.exe", &machine), Ok(3));
+        assert_eq!(quit_browser_with("Chrome.exe", false, &machine), Ok(3));
         assert_eq!(*machine.killed.borrow(), vec![1]);
         assert_eq!(machine.pauses.get(), 0);
     }
@@ -2095,7 +2260,7 @@ mod tests {
     fn a_child_outliving_its_parent_is_terminated_in_turn() {
         let mut machine = FakeMachine::with(vec![main_process(1), child_process(2)]);
         machine.stubborn = vec![2];
-        assert_eq!(quit_browser_with("chrome.exe", &machine), Ok(2));
+        assert_eq!(quit_browser_with("chrome.exe", false, &machine), Ok(2));
         assert_eq!(*machine.killed.borrow(), vec![1, 2]);
         assert_eq!(machine.pauses.get(), QUIT_POLLS);
     }
@@ -2106,8 +2271,126 @@ mod tests {
     fn a_pid_that_comes_back_under_another_name_is_not_terminated() {
         let mut machine = FakeMachine::with(vec![main_process(1), child_process(2)]);
         machine.reused = vec![2];
-        assert_eq!(quit_browser_with("chrome.exe", &machine), Ok(2));
+        assert_eq!(quit_browser_with("chrome.exe", false, &machine), Ok(2));
         assert_eq!(*machine.killed.borrow(), vec![1]);
+    }
+
+    #[test]
+    fn forcing_a_browser_with_a_window_needs_the_explicit_flag() {
+        let mut machine = FakeMachine::with(vec![main_process(1), child_process(2)]);
+        machine.windows = vec![1];
+        assert_eq!(quit_browser_with("chrome.exe", true, &machine), Ok(2));
+        assert_eq!(*machine.killed.borrow(), vec![1]);
+        // Even forced, the name is checked first.
+        assert_eq!(
+            quit_browser_with("explorer.exe", true, &machine),
+            Err(QUIT_UNKNOWN_BROWSER.to_string())
+        );
+    }
+
+    #[test]
+    fn closing_a_process_that_is_not_a_tracked_browser_is_refused() {
+        let mut machine = FakeMachine::with(vec![main_process(1)]);
+        machine.windows = vec![1];
+        assert_eq!(
+            close_browser_with("explorer.exe", &machine),
+            Err(QUIT_UNKNOWN_BROWSER.to_string())
+        );
+        assert!(machine.asked.borrow().is_empty());
+        assert!(machine.killed.borrow().is_empty());
+    }
+
+    #[test]
+    fn closing_asks_the_windows_of_every_process_and_never_terminates() {
+        let mut machine =
+            FakeMachine::with(vec![main_process(1), child_process(2), child_process(3)]);
+        machine.windows = vec![1];
+        assert_eq!(
+            close_browser_with("Chrome.exe", &machine),
+            Ok(CloseOutcome::Closed)
+        );
+        assert_eq!(*machine.asked.borrow(), vec![vec![1, 2, 3]]);
+        assert!(machine.killed.borrow().is_empty());
+        assert_eq!(machine.pauses.get(), 0);
+    }
+
+    /// A browser saving a large session takes a moment to exit: the answer
+    /// waits for it rather than reporting it as running in the background.
+    #[test]
+    fn closing_waits_for_a_browser_that_is_slow_to_exit() {
+        let mut machine = FakeMachine::with(vec![main_process(1), child_process(2)]);
+        machine.windows = vec![1];
+        machine.exit_after = 7;
+        assert_eq!(
+            close_browser_with("chrome.exe", &machine),
+            Ok(CloseOutcome::Closed)
+        );
+        assert_eq!(machine.pauses.get(), 7);
+        assert!(machine.killed.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_browser_that_stays_in_the_background_is_reported_as_such() {
+        let mut machine = FakeMachine::with(vec![main_process(1), child_process(2)]);
+        machine.windows = vec![1];
+        machine.background = true;
+        assert_eq!(
+            close_browser_with("msedge.exe", &machine),
+            Ok(CloseOutcome::Background)
+        );
+        assert_eq!(machine.pauses.get(), CLOSE_POLLS);
+        assert!(machine.killed.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_browser_asking_the_user_something_is_still_open_and_left_alone() {
+        let mut machine = FakeMachine::with(vec![main_process(1), child_process(2)]);
+        machine.windows = vec![1];
+        machine.prompting = vec![1];
+        assert_eq!(
+            close_browser_with("firefox.exe", &machine),
+            Ok(CloseOutcome::StillOpen)
+        );
+        assert!(machine.killed.borrow().is_empty());
+    }
+
+    /// Already background-only: there is no window to ask, so there is
+    /// nothing to wait for either.
+    #[test]
+    fn closing_a_browser_with_no_window_reports_it_without_waiting() {
+        let machine = FakeMachine::with(vec![main_process(1), child_process(2)]);
+        assert_eq!(
+            close_browser_with("chrome.exe", &machine),
+            Ok(CloseOutcome::Background)
+        );
+        assert_eq!(machine.pauses.get(), 0);
+        assert!(machine.killed.borrow().is_empty());
+    }
+
+    #[test]
+    fn closing_a_browser_that_is_not_running_reports_it_closed() {
+        let machine = FakeMachine::with(Vec::new());
+        assert_eq!(
+            close_browser_with("chrome.exe", &machine),
+            Ok(CloseOutcome::Closed)
+        );
+        assert!(machine.asked.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_close_outcome_crosses_the_boundary_as_a_stable_code() {
+        assert_eq!(
+            serde_json::to_string(&CloseOutcome::StillOpen).unwrap(),
+            "\"still-open\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CloseOutcome::Closed).unwrap(),
+            "\"closed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CloseOutcome::Background).unwrap(),
+            "\"background\""
+        );
     }
 
     #[test]

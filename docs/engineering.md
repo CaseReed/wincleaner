@@ -106,11 +106,22 @@ repository root.
 
 ## Browser process control
 
-- `quit_browser` (`commands.rs`) takes an **executable name**, never a path or
-  a pid: it is matched against `BROWSER_PROCESSES` and anything else is refused
-  (`unknown-browser`), and a browser that owns a visible window is refused too
-  (`browser-has-window`), re-checked at the moment of the call rather than
-  trusted from the banner. It terminates the main process first — one with no
+- `close_browser` and `quit_browser` (`commands.rs`) take an **executable
+  name**, never a path or a pid: it is matched against `BROWSER_PROCESSES` and
+  anything else is refused (`unknown-browser`), so no other program and no
+  system process can be reached through them.
+- A browser with a window on screen is closed gently first: `close_browser`
+  posts `WM_CLOSE` to each visible top-level window of its processes that has
+  no owner (`post_close_to_main_windows`; posted, never sent, so a browser
+  asking "Leave site?" cannot hold the thread), never terminates anything,
+  waits up to five seconds, and reports `closed`, `background` or
+  `still-open`. The banner offers the forced quit of a browser that shows a
+  window only after a `still-open` answer, behind a confirmation that says the
+  windows will be lost.
+- `quit_browser` refuses a browser that owns a visible window
+  (`browser-has-window`) unless `with_windows` is set, re-checked at the
+  moment of the call rather than trusted from the banner; only that forced-quit
+  confirmation sets it. It terminates the main process first — one with no
   child marker on its command line: `--type=` for Chrome and Edge,
   `-contentproc` for Firefox (`commands::marks_child_process`) — and only then
   whatever outlived it. That second pass re-lists the browser by name and

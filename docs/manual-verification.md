@@ -551,7 +551,8 @@ only check that a real browser actually dies and that its cache stops being
 5. **Analyze**, then **Clean** the same rule again. The cache files that were
    skipped as **in use** must now be deleted.
 6. The refusal path: open Chrome with a window on screen and Analyze. The
-   banner must show the "is open" sentence and **no** button at all. Then, with
+   banner must show the "is open" sentence with a **Close Google Chrome**
+   button and **no** Quit or Force button (VM-27 covers that one). Then, with
    a background-only Chrome, raise the confirmation, open a Chrome window
    before confirming, and confirm: the toast must read **Google Chrome has just
    opened a window: close it yourself instead.**, and the window must still be
@@ -648,3 +649,38 @@ A tampered installer cannot be staged against `github.com` without a test
 repository: the rejection itself is the plugin's (its minisign check cannot be
 disabled), and `scripts/release-assets.test.mjs` proves that the release
 refuses a signature from another key, for other bytes, or for another version.
+
+## VM-27 — Closing an open browser from the banner — to be run by the user
+
+Not run automatically: the suite drives fake processes through
+`ProcessControl` and never posts a message to a real window. Use a browser
+profile with nothing to lose (a spare Chrome profile, or Firefox with a test
+profile), never tabs you need.
+
+1. Open Chrome with two windows and a few tabs. Cleanup > **Analyze**: the
+   banner reads **Google Chrome is open…** and carries a single **Close Google
+   Chrome** button.
+2. Click it. The confirmation appears in the banner and says the windows will
+   be asked to close as if their × was clicked. Press **Escape**: it goes
+   away, the focus is back on the button, and Chrome is untouched.
+3. Click it again and confirm. The button reads **Closing Google Chrome…**
+   with a spinner, both Chrome windows close within a few seconds, a toast
+   reads **Google Chrome closed**, the banner disappears and the focus lands
+   on **Analyze**. `Get-Process chrome` lists nothing (with "Continue running
+   background apps" off). Reopen Chrome: no "didn't shut down correctly"
+   bubble, and Ctrl+Shift+T or History brings the tabs back.
+4. Background: turn "Continue running background apps" on with an extension
+   installed and repeat step 3. The windows close, a toast says Chrome is
+   still running in the background, and the banner switches to the background
+   sentence with its **Quit Google Chrome** button, which has the focus.
+5. Still open: open a page that asks before leaving (type into a form on a
+   page that sets `beforeunload`, or Firefox with several tabs and "Confirm
+   before closing multiple tabs" on), then Close and confirm. The browser asks
+   its own question and WinCleaner touches nothing more: after about five
+   seconds a toast says it is still open, and a red **Force Google Chrome to
+   quit** button appears next to Close, with the focus.
+6. Click **Force Google Chrome to quit**. The confirmation says the windows
+   will be force-closed and anything not saved in them is lost. Confirm: Chrome
+   disappears, a toast reads **Google Chrome stopped (N processes)**, and the
+   banner goes.
+7. Repeat steps 1 to 3 with Microsoft Edge and with Firefox.
