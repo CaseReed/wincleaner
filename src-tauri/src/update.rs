@@ -290,9 +290,10 @@ pub fn check_with(
 /// single request hold an unbounded amount of memory.
 const MAX_BODY_BYTES: u64 = 256 * 1024;
 
-/// The configuration of the one agent this application ever builds. Split out
-/// from `http_get` so the "one request, one host" invariant can be asserted
-/// on the `Config` itself, without opening a socket.
+/// The configuration of every HTTP agent this application builds: this
+/// module's update check and `telemetry::http_post`. Split out so the
+/// "one request, one host" invariant can be asserted on the `Config` itself,
+/// without opening a socket.
 ///
 /// - `max_redirects(0)`: the documented endpoint never redirects a plain GET;
 ///   following one would mean a second, unplanned request to an unplanned
@@ -302,8 +303,9 @@ const MAX_BODY_BYTES: u64 = 256 * 1024;
 /// - `proxy(None)`: ureq defaults to `Proxy::try_from_env()`, which would
 ///   route the request through whatever `HTTPS_PROXY`/`https_proxy` is set in
 ///   the environment — a second, user-invisible hop this application never
-///   promised. Disabling it keeps the connection direct to `api.github.com`.
-fn agent_config() -> ureq::config::Config {
+///   promised. Disabling it keeps the connection direct to `api.github.com`
+///   (or `nom.telemetrydeck.com`).
+pub(crate) fn agent_config() -> ureq::config::Config {
     ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .user_agent(concat!("wincleaner/", env!("CARGO_PKG_VERSION")))

@@ -5,8 +5,9 @@ import userEvent from "@testing-library/user-event";
 import { createScanFixture } from "@/test/scan-fixture";
 const snapshot = createScanFixture();
 
-const { checkForUpdates, sandboxLeave, sandboxStatus, listRules, scan, clean, spaceScan, listStartup, setStartupEnabled, listExclusions, addExclusion, removeExclusion } = vi.hoisted(() => ({
+const { checkForUpdates, reportLaunch, sandboxLeave, sandboxStatus, listRules, scan, clean, spaceScan, listStartup, setStartupEnabled, listExclusions, addExclusion, removeExclusion } = vi.hoisted(() => ({
   checkForUpdates: vi.fn(),
+  reportLaunch: vi.fn(),
   sandboxLeave: vi.fn(),
   sandboxStatus: vi.fn(),
   listRules: vi.fn(),
@@ -35,6 +36,7 @@ vi.mock("@/lib/api", async () => {
     scanPaths: (scanId: number, ruleId: string, offset: number) => snapshot.page(scanId, ruleId, offset),
     clean,
     checkForUpdates,
+    reportLaunch,
     sandboxLeave,
     sandboxStatus,
     listExclusions,
@@ -65,6 +67,7 @@ import { toast } from "sonner";
 import type { ReactNode } from "react";
 import { I18nProvider } from "@/i18n";
 import { AUTO_CHECK_KEY, LAST_NOTIFIED_KEY, PENDING_UPDATE_KEY } from "@/lib/updates";
+import { INSTALL_ID_KEY, TELEMETRY_KEY } from "@/lib/telemetry";
 
 function stubPrefersDark(dark: boolean) {
   Object.defineProperty(window, "matchMedia", {
@@ -79,17 +82,24 @@ function stubPrefersDark(dark: boolean) {
   });
 }
 
-/// The consent question is a custom toast: draw what App handed to sonner,
-/// inside the providers the real Toaster sits in.
-async function showConsent() {
+/// The first-launch cards are custom toasts: draw the one App handed to
+/// sonner under `id`, inside the providers the real Toaster sits in.
+async function showCard(id: "update-consent" | "telemetry-notice") {
   await waitFor(() =>
     expect(toast.custom).toHaveBeenCalledWith(expect.any(Function), {
-      id: "update-consent",
+      id,
       duration: Infinity,
     }),
   );
-  const draw = vi.mocked(toast.custom).mock.calls[0][0] as (id: string) => ReactNode;
-  render(<I18nProvider>{draw("update-consent")}</I18nProvider>);
+  const call = vi.mocked(toast.custom).mock.calls.find(([, options]) => options?.id === id)!;
+  const draw = call[0] as (id: string) => ReactNode;
+  render(<I18nProvider>{draw(id)}</I18nProvider>);
+}
+
+const showConsent = () => showCard("update-consent");
+
+function customToastIds(): unknown[] {
+  return vi.mocked(toast.custom).mock.calls.map(([, options]) => options?.id);
 }
 
 beforeEach(() => {
@@ -97,6 +107,9 @@ beforeEach(() => {
   localStorage.clear();
   setTheme.mockClear();
   checkForUpdates.mockReset();
+  reportLaunch.mockReset().mockResolvedValue(undefined);
+  vi.mocked(toast.custom).mockClear();
+  vi.mocked(toast.dismiss).mockClear();
   sandboxLeave.mockReset();
   sandboxStatus.mockReset().mockResolvedValue(null);
   listRules.mockReset().mockResolvedValue([]);
@@ -152,6 +165,10 @@ describe("theme", () => {
 });
 
 describe("the startup update consent gate", () => {
+  // The usage statistics card comes first on a first launch; these tests
+  // start from a copy where it has been answered.
+  beforeEach(() => localStorage.setItem(TELEMETRY_KEY, "off"));
+
   it("never checks for updates when the switch has not been armed", async () => {
     stubPrefersDark(false);
     render(<App />);
@@ -237,6 +254,98 @@ describe("the startup update consent gate", () => {
       expect.anything(),
     );
     expect(localStorage.getItem(LAST_NOTIFIED_KEY)).toBe("0.2.0");
+  });
+});
+
+describe("anonymous usage statistics", () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+  /// On by default, but never before the user has been told.
+  it("shows the card on first launch, sends nothing, and holds the update question back", async () => {
+    stubPrefersDark(false);
+    render(<App />);
+    await showCard("telemetry-notice");
+    expect(screen.getByRole("group", { name: "Anonymous usage statistics are on" })).toHaveAccessibleDescription(
+      expect.stringContaining("Never your files, paths, names or what you clean"),
+    );
+    expect(reportLaunch).not.toHaveBeenCalled();
+    expect(customToastIds()).toEqual(["telemetry-notice"]);
+    expect(localStorage.getItem(TELEMETRY_KEY)).toBe("notified");
+  });
+
+  it("sends one signal as a new install on OK, keeps the identifier, then asks about updates", async () => {
+    stubPrefersDark(false);
+    render(<App />);
+    const user = userEvent.setup();
+    await showCard("telemetry-notice");
+    await user.click(screen.getByRole("button", { name: "OK" }));
+    expect(toast.dismiss).toHaveBeenCalledWith("telemetry-notice");
+    expect(localStorage.getItem(TELEMETRY_KEY)).toBe("on");
+    expect(reportLaunch).toHaveBeenCalledTimes(1);
+    const [id, isNew, language] = reportLaunch.mock.calls[0];
+    expect(id).toMatch(UUID);
+    expect(isNew).toBe(true);
+    expect(language).toBe("en");
+    await waitFor(() => expect(localStorage.getItem(INSTALL_ID_KEY)).toBe(id));
+    expect(customToastIds()).toEqual(["telemetry-notice", "update-consent"]);
+  });
+
+  it("turning it off on the card sends nothing, ever, and still asks about updates", async () => {
+    stubPrefersDark(false);
+    render(<App />);
+    const user = userEvent.setup();
+    await showCard("telemetry-notice");
+    await user.click(screen.getByRole("button", { name: "Turn off" }));
+    expect(localStorage.getItem(TELEMETRY_KEY)).toBe("off");
+    expect(customToastIds()).toEqual(["telemetry-notice", "update-consent"]);
+    cleanup();
+    vi.mocked(toast.custom).mockClear();
+
+    render(<App />);
+    await Promise.resolve();
+    expect(reportLaunch).not.toHaveBeenCalled();
+    expect(customToastIds()).not.toContain("telemetry-notice");
+    expect(localStorage.getItem(INSTALL_ID_KEY)).toBeNull();
+  });
+
+  /// The card is shown once: unanswered, the statistics are on, as it said.
+  it("sends at the next start when the card went unanswered, without showing it again", async () => {
+    stubPrefersDark(false);
+    localStorage.setItem(TELEMETRY_KEY, "notified");
+    render(<App />);
+    await waitFor(() => expect(reportLaunch).toHaveBeenCalledTimes(1));
+    expect(reportLaunch.mock.calls[0][1]).toBe(true);
+    expect(customToastIds()).toEqual(["update-consent"]);
+  });
+
+  it("reuses the kept identifier, as a returning install", async () => {
+    stubPrefersDark(false);
+    const kept = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    localStorage.setItem(TELEMETRY_KEY, "on");
+    localStorage.setItem(INSTALL_ID_KEY, kept);
+    localStorage.setItem(AUTO_CHECK_KEY, "false");
+    render(<App />);
+    await waitFor(() => expect(reportLaunch).toHaveBeenCalledWith(kept, false, "en"));
+    expect(toast.custom).not.toHaveBeenCalled();
+  });
+
+  /// An install first opened offline is counted the next time, not lost.
+  it("does not keep an identifier whose signal failed", async () => {
+    stubPrefersDark(false);
+    localStorage.setItem(TELEMETRY_KEY, "on");
+    reportLaunch.mockRejectedValue("offline");
+    render(<App />);
+    await waitFor(() => expect(reportLaunch).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(localStorage.getItem(INSTALL_ID_KEY)).toBeNull();
+  });
+
+  it("never sends once turned off", async () => {
+    stubPrefersDark(false);
+    localStorage.setItem(TELEMETRY_KEY, "off");
+    render(<App />);
+    await Promise.resolve();
+    expect(reportLaunch).not.toHaveBeenCalled();
   });
 });
 

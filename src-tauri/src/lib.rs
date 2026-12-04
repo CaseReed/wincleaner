@@ -12,6 +12,7 @@ pub mod scan;
 pub mod space;
 pub mod space_commands;
 pub mod startup;
+pub mod telemetry;
 pub mod update;
 pub mod update_install;
 pub mod winapp2;
@@ -317,6 +318,7 @@ pub fn run() {
             commands::list_startup,
             commands::set_startup_enabled,
             commands::check_for_updates,
+            telemetry::report_launch,
             update_install::can_install_update,
             update_install::install_update,
             commands::add_exclusion,

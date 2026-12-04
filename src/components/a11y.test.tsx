@@ -49,7 +49,7 @@ import { CleanPanel } from "./CleanPanel";
 import { SettingsPanel } from "./SettingsPanel";
 import { StartupPanel } from "./StartupPanel";
 import { SpacePanel } from "./SpacePanel";
-import { UpdateConsentToast } from "./UpdateConsentToast";
+import { TelemetryNoticeToast, UpdateConsentToast } from "./StartupCards";
 
 const RULES = [
   { id: "windows.temp", category: "System", label: "Temporary files", risk: "low", kind: "files", default_checked: true },
@@ -236,6 +236,13 @@ describe("accessibility", () => {
   it("the first-launch update question has no violation", async () => {
     const { container } = renderScreen(<UpdateConsentToast onAnswer={() => {}} />);
     await screen.findByRole("group", { name: "Check for updates at startup?" });
+    const found = await violations(container);
+    expect(describeViolations(found)).toBe("");
+  });
+
+  it("the first-launch usage statistics card has no violation", async () => {
+    const { container } = renderScreen(<TelemetryNoticeToast onAnswer={() => {}} />);
+    await screen.findByRole("group", { name: "Anonymous usage statistics are on" });
     const found = await violations(container);
     expect(describeViolations(found)).toBe("");
   });

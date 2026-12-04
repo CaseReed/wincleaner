@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { Language } from "@/i18n";
 
 export type Risk = "low" | "medium";
 export type RuleKind = "files" | "recycle-bin";
@@ -291,12 +292,20 @@ export function setStartupEnabled(id: string, enabled: boolean): Promise<void> {
   return invoke<void>("set_startup_enabled", { id, enabled });
 }
 
-/// The only call in this application that reaches the network, and it does so
-/// from Rust: one GET on the GitHub REST API (src-tauri/src/update.rs). The
-/// rejection value is a stable code, not a sentence — see
+/// One of the two calls that reach the network, both from Rust: one GET on
+/// the GitHub REST API (src-tauri/src/update.rs). The rejection value is a stable code, not a sentence — see
 /// `updateErrorMessage` in `src/lib/updates.ts`.
 export function checkForUpdates(): Promise<UpdateCheck> {
   return invoke<UpdateCheck>("check_for_updates");
+}
+
+/// The other one: this launch's anonymous usage signal, one POST to
+/// TelemetryDeck, at most once per process (src-tauri/src/telemetry.rs).
+/// Rust builds the whole signal; this hands over only a random UUID, whether
+/// it is new, and the interface language. Rejects with a stable code that
+/// the caller ignores.
+export function reportLaunch(installId: string, newInstall: boolean, language: Language): Promise<void> {
+  return invoke<void>("report_launch", { installId, newInstall, language });
 }
 
 /// Whether this copy can install an update itself: it was installed by the

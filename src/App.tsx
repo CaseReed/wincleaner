@@ -7,12 +7,13 @@ import { CleanPanel, emptyCleanSession, type CleanSession } from "@/components/C
 import { SettingsPanel } from "@/components/SettingsPanel";
 import { SpacePanel } from "@/components/SpacePanel";
 import { StartupPanel } from "@/components/StartupPanel";
-import { UpdateConsentToast } from "@/components/UpdateConsentToast";
+import { TelemetryNoticeToast, UpdateConsentToast } from "@/components/StartupCards";
 import whatsNew from "@/generated/whats-new.json";
 import { I18nProvider, useI18n } from "@/i18n";
 import {
   checkForUpdates,
   onCloseBlocked,
+  reportLaunch,
   sandboxEnter,
   sandboxLeave,
   sandboxStatus,
@@ -30,6 +31,13 @@ import {
   takeFailedUpdate,
   writeAutoCheck,
 } from "@/lib/updates";
+import {
+  installId,
+  keepInstallId,
+  mayReportAtStartup,
+  readTelemetry,
+  writeTelemetry,
+} from "@/lib/telemetry";
 import { initialDark, THEME_KEY } from "@/lib/theme";
 
 /// The title bar is drawn by Windows, not by the WebView: the `dark` class
@@ -53,7 +61,7 @@ export default function App() {
 }
 
 function AppBody() {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const [screen, setScreen] = useState<Screen>("clean");
   const [dark, setDark] = useState(initialDark);
   /// The active sandbox, or null when the engine runs against the real
@@ -195,6 +203,19 @@ function AppBody() {
       .catch(() => {});
   }
 
+  /// This launch's anonymous usage signal: one call, which Rust sends at most
+  /// once per process and never retries. The identifier is kept only once a
+  /// signal carrying it has been accepted, so an install first opened
+  /// offline is counted on its next start rather than lost.
+  function reportAtStartup() {
+    const { id, isNew } = installId();
+    void reportLaunch(id, isNew, language)
+      .then(() => {
+        if (isNew && readTelemetry() !== "off") keepInstallId(id);
+      })
+      .catch(() => {});
+  }
+
   useEffect(() => {
     // The start right after an install attempt: still the old version means
     // the installer did not finish.
@@ -205,23 +226,48 @@ function AppBody() {
       });
     }
 
-    if (readAutoCheck()) {
-      checkAtStartup();
+    if (readAutoCheck()) checkAtStartup();
+
+    // Asked once, until answered: nothing leaves the machine before a yes.
+    function askAboutUpdates() {
+      if (autoCheckAnswered()) return;
+      toast.custom(
+        (id) => (
+          <UpdateConsentToast
+            onAnswer={(yes) => {
+              toast.dismiss(id);
+              writeAutoCheck(yes);
+              if (yes) checkAtStartup();
+            }}
+          />
+        ),
+        { id: "update-consent", duration: Infinity },
+      );
+    }
+
+    // Usage statistics are on by default, but never before the user has been
+    // told: the first start shows the card and sends nothing unless it is
+    // acknowledged. Shown once; later starts send unless it was turned off.
+    // The update question waits for the card, so the two never stack.
+    const telemetry = readTelemetry();
+    if (mayReportAtStartup(telemetry)) reportAtStartup();
+    if (telemetry !== null) {
+      askAboutUpdates();
       return;
     }
-    // Asked once, until answered: nothing leaves the machine before a yes.
-    if (autoCheckAnswered()) return;
+    writeTelemetry("notified");
     toast.custom(
       (id) => (
-        <UpdateConsentToast
-          onAnswer={(yes) => {
+        <TelemetryNoticeToast
+          onAnswer={(keep) => {
             toast.dismiss(id);
-            writeAutoCheck(yes);
-            if (yes) checkAtStartup();
+            writeTelemetry(keep ? "on" : "off");
+            if (keep) reportAtStartup();
+            askAboutUpdates();
           }}
         />
       ),
-      { id: "update-consent", duration: Infinity },
+      { id: "telemetry-notice", duration: Infinity },
     );
   }, []);
 
