@@ -17,3 +17,14 @@ following third-party material.
 WinCleaner converts a subset of those entries into its own cleaning rules at
 startup (see `src-tauri/src/winapp2.rs`). The converted rules are data derived
 from Winapp2 and stay under CC-BY-SA-4.0; the application code stays MIT.
+
+## shadcn/ui Tailwind CSS
+
+- Source: the `shadcn` npm package, version 4.24.0, file `dist/tailwind.css`
+  (<https://github.com/shadcn-ui/ui>).
+- Copyright (c) 2023 shadcn.
+- License: MIT.
+- Vendored, unmodified below its header comment, at
+  `src/styles/shadcn-tailwind.css`. It replaces a development dependency on
+  the `shadcn` command-line tool, whose own dependency tree the build no
+  longer installs.

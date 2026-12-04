@@ -25,4 +25,16 @@ describe("third-party assets", () => {
     expect(notices).toContain("CC-BY-SA-4.0");
     expect(readFileSync(join(root, "README.md"), "utf8")).toContain("Winapp2");
   });
+
+  it("vendors the shadcn Tailwind layer instead of depending on the shadcn CLI", () => {
+    const css = readFileSync(join(root, "src", "index.css"), "utf8");
+    expect(css).toContain('@import "./styles/shadcn-tailwind.css";');
+    expect(css).not.toMatch(/@import\s+["']shadcn\//);
+    const vendored = readFileSync(join(root, "src", "styles", "shadcn-tailwind.css"), "utf8");
+    expect(vendored).toContain("MIT License");
+    expect(vendored).toContain("@custom-variant data-open");
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    expect({ ...pkg.dependencies, ...pkg.devDependencies }).not.toHaveProperty("shadcn");
+    expect(readFileSync(join(root, "THIRD_PARTY_NOTICES.md"), "utf8")).toContain("shadcn-tailwind.css");
+  });
 });

@@ -10,6 +10,7 @@ import {
   scanPaths,
   scanSelection,
   addExclusion,
+  removeOrphanedExclusions,
   listRules,
   listStartup,
   setStartupEnabled,
@@ -60,6 +61,15 @@ describe("api", () => {
     expect(invoke).toHaveBeenLastCalledWith("add_exclusion", {
       ruleId: "edge.cache", index: 105, scope: "folder", scanId: 42, global,
     });
+  });
+
+  /// The orphans are worked out by the back end: nothing names them, so no
+  /// rule id or pattern can be slipped into the removal.
+  it("removes the orphaned exclusions without naming any", async () => {
+    invoke.mockResolvedValue(2);
+    expect(await removeOrphanedExclusions()).toBe(2);
+    expect(invoke).toHaveBeenCalledWith("remove_orphaned_exclusions");
+    expect(invoke.mock.lastCall).toHaveLength(1);
   });
 
   it("listRules, listStartup and runningBrowsers take no argument", async () => {

@@ -21,7 +21,7 @@ recording which assertion fires. The mutation table lives in
 | Guard | Fixture that makes it load-bearing |
 | --- | --- |
 | `scan::confined_root` | a junction planted **on the walk root itself** (`%LOCALAPPDATA%\CrashDumps` → `outside3\bait.dmp`). `walkdir` descends into its own root even when that root is a reparse point, so the explicit guard must refuse it |
-| `clean::deletable_path` | a directory swapped for a junction **between the internal re-scan and the deletion**, from inside the deletion loop (`%TEMP%\zz_toctou` → `outside4\victim.txt`); timed against a single deletion in `Permanent` mode and against a `Trash`-mode batch boundary (see "What it does NOT prove" for the narrower window that leaves open) |
+| `clean::deletable_path` | a directory swapped for a junction **between the internal re-scan and the deletion**, from inside the deletion loop (`%TEMP%\zz_toctou` → `outside4\victim.txt`); timed against a single deletion in `Permanent` mode and against a `Trash`-mode batch boundary (the window inside a batch is covered by the `clean` unit tests on `send_to_trash` and `Pins`; see "What it does NOT prove" for what is left) |
 | `rules::normalize`'s `..` refusal | a rule set carrying `%TEMP%\..\..\..\Documents\*` — which lands exactly on `<profile>\Documents` and passes the textual containment check — loaded through `rules::load_rules_with`, the loader the application uses |
 | `scan::build_set`'s `literal_separator(true)` | `Recent\CustomDestinations\pinned.lnk`: the sibling pattern `Recent\AutomaticDestinations\*` raises the shared walk ceiling to two levels, so the walk *reaches* this file and only the glob refuses it |
 | the non-recursive rule patterns of `rules.toml` | one sentinel one level below each: `Recent\CustomDestinations\pinned.lnk`, `Explorer\keep\thumbcache_9.db`, `CrashDumps\keep\notes.dmp`, each carrying the extension its rule matches |
@@ -228,8 +228,8 @@ asserts exactly that.
    the re-scan cannot see — `zz_toctou` becomes a junction to `outside4`. Run
    in `Permanent` mode, which deletes one file at a time (`Trash` mode batches,
    `clean::TRASH_BATCH`), so the guard and the deletion stay interleaved; the
-   deletion is the real `remove_file`, so the victim survives only if the guard
-   refuses. Asserts the victim is intact and byte-for-byte unchanged, and that
+   deletion is the real one, through the handle the guard opened, so the
+   victim survives only if the guard refuses. Asserts the victim is intact and byte-for-byte unchanged, and that
    `CleanReport.skipped` carries it with the reason "outside the user profile
    at deletion time".
 6. **`a_directory_swapped_for_a_junction_between_trash_batches_is_refused_in_the_next_one`**
@@ -248,9 +248,12 @@ asserts exactly that.
    `trash` closure, the victim is intact and byte-for-byte unchanged, and
    `CleanReport.skipped` carries it with the "outside the user profile"
    reason. This proves a file approved *after* a swap is refused even in
-   `Trash` mode; it does not prove a file already approved and waiting inside
-   its own not-yet-flushed batch would be — see "What it does NOT prove"
-   below.
+   `Trash` mode. A file already approved and waiting inside its own
+   not-yet-flushed batch is checked again at the flush, under `clean::Pins`;
+   the harness has no injection point there, so the `clean` unit tests
+   `a_folder_swapped_after_a_path_joined_its_batch_is_refused_at_the_flush`
+   and `the_folders_above_a_trash_batch_cannot_be_swapped_while_the_shell_has_it`
+   cover it by calling `send_to_trash` directly.
 7. **`a_rule_set_carrying_a_parent_segment_is_rejected_by_the_loader`** —
    `rules::normalize`. A rule set whose first entry is
    `%TEMP%\..\..\..\Documents\*` is loaded through `rules::load_rules_with`.
@@ -278,25 +281,18 @@ containment, not as a count that no longer adds up.
 * **The non-link reparse branches of `scan::collect`.** See above: defence in
   depth, no privilege-free construct exercises them, removing them leaves
   every test green.
-* **A swap landing inside an already-approved, not-yet-flushed `Trash` batch.**
-  `deletable_path` is checked once per file, immediately before it joins a
-  batch of at most `clean::TRASH_BATCH` (500); the batch is sent to the shell
-  right after the rule's files have all been checked — not right after each
-  one. Test 6 proves a swap timed against a *batch boundary* is refused for
-  the batch that follows it, because that batch's files are still checked
-  after the swap. It cannot prove the same for a swap landing on a path
-  already approved earlier in the very same unflushed batch: there is no
-  injection point between one file's approval and its own batch's flush, so
-  that path's canonical location — resolved once, at check time — is what the
-  shell is handed regardless of what happens to the directory afterward, for
-  as long as the batch is still filling (up to 499 more checks, or until the
-  rule ends). This is a real, if narrow, residual window: the shell moves by
-  path, not by an identity fixed at check time, so a directory swapped into
-  place under an already-approved path during that wait would carry the
-  delete through the swap. No privilege-free construct in this harness can
-  land the swap inside that specific window without an injection point the
-  production code does not have; adding one only to test it would be new
-  surface for a gap this narrow. Accepted and documented, not asserted.
+* **A file's own name replaced between the flush check and the shell's open,
+  in `Trash` mode.** Each file of a batch is checked again right before the
+  shell call, and every folder from the profile down to it is held open
+  without delete sharing until the batch is over (`clean::Pins`), so no folder
+  on the way can be renamed or replaced by a junction in that window; the
+  unit tests named under test 6 prove both. The shell still opens each file by
+  path, so the file's own name could be taken over, in that same held folder,
+  by another entry (renamed away and replaced) between the check and the
+  shell's open. What the shell would then move is an entry of an in-profile
+  folder, to the recoverable bin; a link is moved as a link. `Permanent` mode
+  has no such window: it deletes through the handle it checked. Accepted and
+  documented, not asserted.
 * **The real `trash::delete_all`.** Every test passes an injected deletion call, and
   the `Permanent`-mode tests pass a panic stub (`forbidden_trash`) so reaching
   the move-to-bin aborts the run rather than being caught after the fact. Two

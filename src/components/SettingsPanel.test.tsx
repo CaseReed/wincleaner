@@ -17,12 +17,15 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   listExclusions: vi.fn(),
   listRules: vi.fn(),
   removeExclusion: vi.fn(),
+  removeOrphanedExclusions: vi.fn(),
   sandboxOrphans: vi.fn(),
   sandboxRemoveOrphans: vi.fn(),
 }));
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn() },
 }));
+
+import { toast } from "sonner";
 
 import {
   appMode,
@@ -34,6 +37,7 @@ import {
   listExclusions,
   listRules,
   removeExclusion,
+  removeOrphanedExclusions,
   sandboxOrphans,
   sandboxRemoveOrphans,
 } from "@/lib/api";
@@ -48,6 +52,7 @@ const mockedRemoveOrphans = vi.mocked(sandboxRemoveOrphans);
 const mockedExclusions = vi.mocked(listExclusions);
 const mockedRules = vi.mocked(listRules);
 const mockedRemoveExclusion = vi.mocked(removeExclusion);
+const mockedRemoveOrphanedExclusions = vi.mocked(removeOrphanedExclusions);
 
 const SANDBOX = {
   root: String.raw`C:\Users\T\AppData\Local\Temp\wincleaner-sandbox-1a2b`,
@@ -88,6 +93,9 @@ beforeEach(() => {
   mockedExclusions.mockReset().mockResolvedValue([]);
   mockedRules.mockReset().mockResolvedValue([]);
   mockedRemoveExclusion.mockReset().mockResolvedValue(undefined);
+  mockedRemoveOrphanedExclusions.mockReset().mockResolvedValue(0);
+  vi.mocked(toast.success).mockReset();
+  vi.mocked(toast.error).mockReset();
 });
 
 afterEach(() => {
@@ -496,6 +504,16 @@ describe("SettingsPanel — updates", () => {
       rule_label: "Temporary files",
       pattern: String.raw`%TEMP%\keep\**`,
       added: "2026-09-12",
+      orphaned: false,
+    };
+    /// A Winapp2 rule a Winapp2 update dropped: the back end has no label for
+    /// it and falls back to the raw id.
+    const ORPHAN = {
+      rule_id: "winapp2.gone-app",
+      rule_label: "winapp2.gone-app",
+      pattern: String.raw`%APPDATA%\GoneApp\keep.dat`,
+      added: "2026-09-13",
+      orphaned: true,
     };
 
     it("tells the user where exclusions come from when there are none", async () => {
@@ -602,6 +620,143 @@ describe("SettingsPanel — updates", () => {
       expect(within(section).queryByText(EXCLUSION.pattern)).not.toBeInTheDocument();
       expect(mockedExclusions).toHaveBeenCalledTimes(2);
       expect(mockedRules).toHaveBeenCalledTimes(2);
+    });
+
+    /// An orphan protects nothing: the row says so instead of passing the
+    /// raw id off as a label, and still names the rule it was written for.
+    it("says when an exclusion's rule is no longer available, naming the rule", async () => {
+      mockedExclusions.mockResolvedValue([EXCLUSION, ORPHAN]);
+      render(<SettingsPanel />);
+
+      const orphaned = await screen.findByTestId("exclusion-orphaned");
+      expect(orphaned).toHaveTextContent(
+        "Its rule (winapp2.gone-app) is no longer available on this machine: this exclusion has no effect.",
+      );
+      expect(orphaned).toHaveTextContent(/Sep 13, 2026/);
+      // Exactly one row is flagged: the live rule keeps its label.
+      expect(screen.getAllByTestId("exclusion-orphaned")).toHaveLength(1);
+      const section = screen.getByTestId("exclusions");
+      expect(within(section).getByText(/Temporary files/)).toBeInTheDocument();
+      expect(within(section).queryByText(/^winapp2\.gone-app ·/)).not.toBeInTheDocument();
+    });
+
+    it("says it in French too", async () => {
+      window.localStorage.setItem(LANGUAGE_KEY, "fr");
+      mockedExclusions.mockResolvedValue([ORPHAN]);
+      render(
+        <I18nProvider>
+          <SettingsPanel />
+        </I18nProvider>,
+      );
+
+      expect(await screen.findByTestId("exclusion-orphaned")).toHaveTextContent(
+        "Sa règle (winapp2.gone-app) n’est plus disponible sur cette machine : cette exclusion n’a aucun effet.",
+      );
+      expect(screen.getByTestId("remove-orphaned-exclusions")).toHaveTextContent(
+        "Supprimer 1 exclusion dont la règle a disparu",
+      );
+    });
+
+    it("offers no bulk removal when every exclusion still has its rule", async () => {
+      mockedExclusions.mockResolvedValue([EXCLUSION]);
+      render(<SettingsPanel />);
+
+      expect(await screen.findByText(EXCLUSION.pattern)).toBeInTheDocument();
+      expect(screen.queryByTestId("remove-orphaned-exclusions")).toBeNull();
+      expect(screen.queryByTestId("exclusion-orphaned")).toBeNull();
+    });
+
+    /// One click, no argument: the back end decides what is orphaned. The
+    /// list is read again rather than filtered here.
+    it("removes the orphans on request and re-reads the store", async () => {
+      const second = { ...ORPHAN, rule_id: "winapp2.other-gone", pattern: String.raw`%TEMP%\other.tmp` };
+      mockedExclusions
+        .mockResolvedValueOnce([ORPHAN, EXCLUSION, second])
+        .mockResolvedValueOnce([EXCLUSION]);
+      mockedRemoveOrphanedExclusions.mockResolvedValue(2);
+      const onExclusionsChange = vi.fn();
+      render(<SettingsPanel onExclusionsChange={onExclusionsChange} />);
+
+      const button = await screen.findByTestId("remove-orphaned-exclusions");
+      expect(button).toHaveTextContent("Remove the 2 exclusions whose rule is gone");
+      // Never on its own: nothing goes before the click.
+      expect(mockedRemoveOrphanedExclusions).not.toHaveBeenCalled();
+
+      await userEvent.click(button);
+
+      expect(mockedRemoveOrphanedExclusions).toHaveBeenCalledTimes(1);
+      expect(mockedRemoveOrphanedExclusions).toHaveBeenCalledWith();
+      await waitFor(() => expect(screen.queryByTestId("remove-orphaned-exclusions")).toBeNull());
+      expect(screen.queryByTestId("exclusion-orphaned")).toBeNull();
+      expect(screen.getByText(EXCLUSION.pattern)).toBeInTheDocument();
+      expect(mockedExclusions).toHaveBeenCalledTimes(2);
+      expect(onExclusionsChange).toHaveBeenCalledTimes(1);
+      expect(toast.success).toHaveBeenCalledWith("2 exclusions removed");
+      expect(mockedRemoveExclusion).not.toHaveBeenCalled();
+    });
+
+    it("marks the bulk removal busy and blocks every other removal meanwhile", async () => {
+      let release!: (removed: number) => void;
+      mockedRemoveOrphanedExclusions.mockReturnValue(new Promise((resolve) => (release = resolve)));
+      mockedExclusions.mockResolvedValueOnce([EXCLUSION, ORPHAN]).mockResolvedValueOnce([EXCLUSION]);
+      const onExclusionBusyChange = vi.fn();
+      render(<SettingsPanel onExclusionBusyChange={onExclusionBusyChange} />);
+
+      await userEvent.click(await screen.findByTestId("remove-orphaned-exclusions"));
+
+      const button = screen.getByTestId("remove-orphaned-exclusions");
+      expect(button).toHaveAttribute("aria-busy", "true");
+      expect(button).toBeDisabled();
+      expect(button).toHaveTextContent("Removing…");
+      for (const remove of screen.getAllByRole("button", { name: /Stop excluding/ })) {
+        expect(remove).toBeDisabled();
+      }
+      expect(onExclusionBusyChange).toHaveBeenLastCalledWith(true);
+
+      await act(async () => release(1));
+      expect(onExclusionBusyChange).toHaveBeenLastCalledWith(false);
+      expect(toast.success).toHaveBeenCalledWith("1 exclusion removed");
+    });
+
+    it("cannot remove the orphans while another operation holds the engine", async () => {
+      mockedExclusions.mockResolvedValue([ORPHAN]);
+      render(<SettingsPanel operationDisabled />);
+
+      const button = await screen.findByTestId("remove-orphaned-exclusions");
+      expect(button).toBeDisabled();
+      await userEvent.click(button);
+      expect(mockedRemoveOrphanedExclusions).not.toHaveBeenCalled();
+    });
+
+    it("keeps the orphans on screen when the back end refuses, with a translated reason", async () => {
+      mockedExclusions.mockResolvedValue([ORPHAN]);
+      mockedRemoveOrphanedExclusions.mockRejectedValue("operation-in-progress");
+      render(<SettingsPanel />);
+
+      await userEvent.click(await screen.findByTestId("remove-orphaned-exclusions"));
+
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith(
+          "Another operation is running. Try again once it has finished.",
+        ),
+      );
+      expect(screen.getByTestId("exclusion-orphaned")).toBeInTheDocument();
+      expect(screen.getByTestId("remove-orphaned-exclusions")).toBeEnabled();
+    });
+
+    it("words any other failure in the interface language, raw text as the detail", async () => {
+      mockedExclusions.mockResolvedValue([ORPHAN]);
+      mockedRemoveOrphanedExclusions.mockRejectedValue("exclusions.toml cannot be read: denied");
+      render(<SettingsPanel />);
+
+      await userEvent.click(await screen.findByTestId("remove-orphaned-exclusions"));
+
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith(
+          "The exclusions whose rule is gone could not be removed.",
+          { description: "exclusions.toml cannot be read: denied" },
+        ),
+      );
     });
 
     it("says so when the store cannot be read, instead of showing an empty list", async () => {

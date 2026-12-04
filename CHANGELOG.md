@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Settings → Exclusions flags an exclusion whose rule is no longer available
+  on this machine (for example a Winapp2 rule dropped by a Winapp2 update),
+  says it has no effect, and names the rule. One button removes all such
+  exclusions; none is ever removed without that click.
+
+### Changed
+
+- Files are deleted through the handle that was checked: the cleanup opens
+  each file on its own name, without following a link, checks it through that
+  handle, and a permanent deletion goes through the same handle, so nothing
+  can take the file's place in between. Before moving a batch to the Recycle
+  Bin, each file is checked again while every folder above it is held open
+  and cannot be renamed or replaced by a junction until the batch is over.
+  Emptied folders are removed the same way.
+- The shadcn/ui stylesheet is part of the repository instead of being
+  imported from the `shadcn` command-line package, which the build no longer
+  installs.
+
+### Fixed
+
+- The reason a rule is unavailable on this machine (a variable that is
+  missing, points outside the profile, or points to a folder that is not safe
+  to clean) now appears in the interface language instead of in English. The
+  original English stays as the row's tooltip.
+
 ## [0.11.1] - 2026-12-04
 
 ### Added

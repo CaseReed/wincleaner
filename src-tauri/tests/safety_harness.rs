@@ -686,8 +686,8 @@ fn a_junction_at_a_rule_root_is_refused_never_walked_and_never_deleted() {
 /// inside the injected deletion closure — i.e. AFTER the internal re-scan
 /// `clean_rule_with_trash` runs, in the one window the re-scan cannot see.
 ///
-/// The deletion is real (`Permanent` mode's own `remove_file`), so the victim
-/// survives only if the guard refuses the path. `Permanent` mode is used
+/// The deletion is real (`Permanent` mode deletes through the handle the guard
+/// opened), so the victim survives only if the guard refuses the path. `Permanent` mode is used
 /// because it deletes one file at a time — the guard and the deletion stay
 /// interleaved, which is exactly the window this test needs; `Trash` mode
 /// batches (`clean::TRASH_BATCH`), and its hook fires once per batch. The
@@ -774,15 +774,14 @@ fn a_directory_swapped_for_a_junction_after_the_scan_is_refused_at_deletion() {
 /// already been approved, and none of the second batch's files — the victim
 /// included — has been looked at yet.
 ///
-/// This proves exactly one thing: a file whose `deletable_path` check happens
-/// *after* a swap, even one performed from inside another batch's own
-/// delivery earlier in the same rule, is still refused. It does NOT prove
-/// that no swap can ever reach a `Trash`-mode file: a path already approved
-/// and sitting in `pending`, waiting for its OWN batch to fill up to
-/// `TRASH_BATCH` or for the rule to end, is never re-checked before that
-/// batch reaches the shell — there is no injection point between one file's
-/// approval and its own batch's flush to exercise that window from here. See
-/// `docs/safety-harness.md`, "What it does not prove".
+/// This proves one thing: a file whose `deletable_path` check happens *after*
+/// a swap, even one performed from inside another batch's own delivery
+/// earlier in the same rule, is still refused. A path already approved and
+/// sitting in `pending` is checked again when its own batch is flushed, under
+/// `clean::Pins`; there is no injection point between one file's approval and
+/// that flush to exercise from here, so the `clean` unit tests on
+/// `send_to_trash` cover it. See `docs/safety-harness.md`, "What it does not
+/// prove".
 #[test]
 fn a_directory_swapped_for_a_junction_between_trash_batches_is_refused_in_the_next_one() {
     let fx = fixture();
