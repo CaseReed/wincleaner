@@ -2,6 +2,12 @@ import { describe, it, expect, beforeEach } from "vitest";
 import {
   AUTO_CHECK_KEY,
   LAST_NOTIFIED_KEY,
+  PENDING_UPDATE_KEY,
+  autoCheckAnswered,
+  installErrorKey,
+  markPendingUpdate,
+  progressPercent,
+  takeFailedUpdate,
   markNotified,
   readAutoCheck,
   readLastNotified,
@@ -113,5 +119,61 @@ describe("localStorage accessors", () => {
     markNotified("0.3.0");
     expect(localStorage.getItem(LAST_NOTIFIED_KEY)).toBe("0.3.0");
     expect(readLastNotified()).toBe("0.3.0");
+  });
+});
+
+describe("installErrorKey", () => {
+  it("gives each install failure its own sentence", () => {
+    expect(installErrorKey("operation-in-progress")).toBe("updates.install.error.busy");
+    for (const code of ["not-installable", "no-package", "changed", "offline", "signature"]) {
+      expect(installErrorKey(code)).toBe(`updates.install.error.${code}`);
+    }
+  });
+
+  it("reads an unknown code as a plain failure", () => {
+    expect(installErrorKey("invalid-version")).toBe("updates.install.error.failed");
+    expect(installErrorKey("")).toBe("updates.install.error.failed");
+  });
+});
+
+describe("progressPercent", () => {
+  it("is a whole percentage, capped at 100", () => {
+    expect(progressPercent(0, 200)).toBe(0);
+    expect(progressPercent(99, 200)).toBe(49);
+    expect(progressPercent(200, 200)).toBe(100);
+    expect(progressPercent(300, 200)).toBe(100);
+  });
+
+  it("is unknown without a size", () => {
+    expect(progressPercent(100, null)).toBeNull();
+    expect(progressPercent(100, 0)).toBeNull();
+  });
+});
+
+describe("first-launch consent and install marker", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("asks until the user answers either way", () => {
+    expect(autoCheckAnswered()).toBe(false);
+    writeAutoCheck(false);
+    expect(autoCheckAnswered()).toBe(true);
+    writeAutoCheck(true);
+    expect(autoCheckAnswered()).toBe(true);
+  });
+
+  it("reports an install that left the old version in place, once", () => {
+    markPendingUpdate("0.3.0");
+    expect(takeFailedUpdate("0.2.0")).toBe("0.3.0");
+    expect(localStorage.getItem(PENDING_UPDATE_KEY)).toBeNull();
+    expect(takeFailedUpdate("0.2.0")).toBeNull();
+  });
+
+  it("stays quiet after an install that worked, or when none was attempted", () => {
+    expect(takeFailedUpdate("0.3.0")).toBeNull();
+    markPendingUpdate("0.3.0");
+    expect(takeFailedUpdate("0.3.0")).toBeNull();
+    expect(localStorage.getItem(PENDING_UPDATE_KEY)).toBeNull();
   });
 });

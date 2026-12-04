@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 import { createScanFixture } from "@/test/scan-fixture";
@@ -62,7 +62,7 @@ vi.mock("sonner", () => ({
 import App from "./App";
 import { clickConfirm } from "@/test/confirm";
 import { toast } from "sonner";
-import { AUTO_CHECK_KEY, LAST_NOTIFIED_KEY } from "@/lib/updates";
+import { AUTO_CHECK_KEY, LAST_NOTIFIED_KEY, PENDING_UPDATE_KEY } from "@/lib/updates";
 
 function stubPrefersDark(dark: boolean) {
   Object.defineProperty(window, "matchMedia", {
@@ -144,6 +144,70 @@ describe("the startup update consent gate", () => {
     // then assert the network path was never touched.
     await Promise.resolve();
     expect(checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  /// The first-launch question: nothing leaves the machine before a yes.
+  it("asks once at first launch, and checks only after a yes", async () => {
+    stubPrefersDark(false);
+    checkForUpdates.mockResolvedValue({
+      current: "0.1.0",
+      latest: "0.1.0",
+      is_newer: false,
+      notes: null,
+      url: null,
+      published_at: null,
+    });
+    render(<App />);
+    await waitFor(() =>
+      expect(toast.info).toHaveBeenCalledWith("Check for updates at startup?", expect.anything()),
+    );
+    expect(checkForUpdates).not.toHaveBeenCalled();
+    const options = vi.mocked(toast.info).mock.calls.find(
+      ([title]) => title === "Check for updates at startup?",
+    )![1] as unknown as {
+      description: string;
+      action: { label: string; onClick: () => void };
+      cancel: { label: string; onClick: () => void };
+    };
+    expect(options.description).toContain("no identifier");
+    expect(options.cancel.label).toBe("No, I’ll check myself");
+    act(() => options.action.onClick());
+    expect(localStorage.getItem(AUTO_CHECK_KEY)).toBe("true");
+    await waitFor(() => expect(checkForUpdates).toHaveBeenCalledTimes(1));
+  });
+
+  it("remembers a no, and never asks again once answered", async () => {
+    stubPrefersDark(false);
+    render(<App />);
+    await waitFor(() =>
+      expect(toast.info).toHaveBeenCalledWith("Check for updates at startup?", expect.anything()),
+    );
+    const options = vi.mocked(toast.info).mock.calls[0][1] as unknown as {
+      cancel: { onClick: () => void };
+    };
+    act(() => options.cancel.onClick());
+    expect(localStorage.getItem(AUTO_CHECK_KEY)).toBe("false");
+    expect(checkForUpdates).not.toHaveBeenCalled();
+    cleanup();
+    vi.mocked(toast.info).mockClear();
+
+    render(<App />);
+    await Promise.resolve();
+    expect(toast.info).not.toHaveBeenCalledWith("Check for updates at startup?", expect.anything());
+  });
+
+  it("says once when the last install did not finish", async () => {
+    stubPrefersDark(false);
+    localStorage.setItem(AUTO_CHECK_KEY, "false");
+    localStorage.setItem(PENDING_UPDATE_KEY, "99.0.0");
+    render(<App />);
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "The update to WinCleaner 99.0.0 did not finish. You can try again from Settings.",
+        expect.anything(),
+      ),
+    );
+    expect(localStorage.getItem(PENDING_UPDATE_KEY)).toBeNull();
   });
 
   it("checks exactly once at startup when armed, and toasts once on a newer version", async () => {

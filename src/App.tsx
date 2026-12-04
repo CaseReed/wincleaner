@@ -16,10 +16,19 @@ import {
   sandboxLeave,
   sandboxStatus,
   type SandboxSummary,
+  type UpdateCheck,
 } from "@/lib/api";
 import { toastError } from "@/lib/errors";
 import { markSeen, readLastSeen, shouldAnnounce } from "@/lib/whats-new";
-import { markNotified, readAutoCheck, readLastNotified, shouldNotify } from "@/lib/updates";
+import {
+  autoCheckAnswered,
+  markNotified,
+  readAutoCheck,
+  readLastNotified,
+  shouldNotify,
+  takeFailedUpdate,
+  writeAutoCheck,
+} from "@/lib/updates";
 import { initialDark, THEME_KEY } from "@/lib/theme";
 
 /// The title bar is drawn by Windows, not by the WebView: the `dark` class
@@ -61,6 +70,9 @@ function AppBody() {
   const [startupBusy, setStartupBusy] = useState(false);
   const [exclusionBusy, setExclusionBusy] = useState(false);
   const [startupVisited, setStartupVisited] = useState(false);
+  /// A newer release the startup check found: Settings opens on it, with its
+  /// Install button, instead of asking the user to check again.
+  const [launchUpdate, setLaunchUpdate] = useState<UpdateCheck | null>(null);
   const engineBusy = cleanBusy || spaceBusy || startupBusy || exclusionBusy;
 
   function navigate(next: Screen) {
@@ -162,16 +174,17 @@ function AppBody() {
     markSeen(whatsNew.version);
   }, []);
 
-  /// Off unless the user armed the switch in Settings. One check, once per
-  /// start, and a background failure is never a toast: a cleaner has no
-  /// business complaining about its own connectivity
-  /// (docs/design-updater.md §4).
-  useEffect(() => {
-    if (!readAutoCheck()) return;
+  /// One check, once per start, and only once the user has said yes: on the
+  /// first-launch question below or with the Settings switch. A background
+  /// failure is never a toast: a cleaner has no business complaining about
+  /// its own connectivity (docs/design-updater.md §4). It only ever notifies;
+  /// installing is a separate, confirmed step in Settings.
+  function checkAtStartup() {
     void checkForUpdates()
       .then((check) => {
         const latest = check.latest;
         if (!check.is_newer || latest === null) return;
+        setLaunchUpdate(check);
         if (!shouldNotify(readLastNotified(), latest)) return;
         markNotified(latest);
         toast.info(t("updates.available", { version: latest }), {
@@ -179,6 +192,37 @@ function AppBody() {
         });
       })
       .catch(() => {});
+  }
+
+  useEffect(() => {
+    // The start right after an install attempt: still the old version means
+    // the installer did not finish.
+    const failed = takeFailedUpdate(whatsNew.version);
+    if (failed) {
+      toast.error(t("updates.install.incomplete", { version: failed }), {
+        action: { label: t("common.view"), onClick: () => setScreen("settings") },
+      });
+    }
+
+    if (readAutoCheck()) {
+      checkAtStartup();
+      return;
+    }
+    // Asked once, until answered: nothing leaves the machine before a yes.
+    if (autoCheckAnswered()) return;
+    toast.info(t("updates.ask.title"), {
+      id: "update-consent",
+      description: t("updates.ask.body"),
+      duration: Infinity,
+      action: {
+        label: t("updates.ask.yes"),
+        onClick: () => {
+          writeAutoCheck(true);
+          checkAtStartup();
+        },
+      },
+      cancel: { label: t("updates.ask.no"), onClick: () => writeAutoCheck(false) },
+    });
   }, []);
 
   /// One toast however many times the close button is pressed, leading to the
@@ -257,6 +301,7 @@ function AppBody() {
       )}
       {screen === "settings" && (
         <SettingsPanel
+          updateCheck={launchUpdate}
           sandbox={sandbox}
           sandboxBusy={sandboxBusy}
           sandboxDisabled={engineBusy}

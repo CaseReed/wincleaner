@@ -438,6 +438,32 @@ export const en = {
   "updates.error.rate-limited": "GitHub rate limit reached, try again later",
   "updates.error.malformed": "Could not read GitHub's answer",
   "updates.error.offline": "Could not reach GitHub — check your connection",
+  "updates.install.button": "Download and install",
+  "updates.install.confirmTitle": "Install WinCleaner {version}?",
+  "updates.install.confirmBody":
+    "WinCleaner downloads the installer from GitHub and checks its signature, then closes to install it and reopens on its own. Nothing else is sent.",
+  "updates.install.confirm": "Install now",
+  "updates.install.downloading": "Downloading… {percent}%",
+  "updates.install.downloadingUnknown": "Downloading…",
+  "updates.install.installing": "Signature verified. WinCleaner is closing to install the update…",
+  "updates.install.manual":
+    "This copy cannot update itself (portable or development build): download the new version from the release page.",
+  "updates.install.error.busy": "Wait for the current analysis or cleanup to finish, then try again",
+  "updates.install.error.not-installable":
+    "This copy cannot update itself: download the new version from the release page",
+  "updates.install.error.no-package":
+    "This release cannot be installed from WinCleaner: download it from the release page",
+  "updates.install.error.changed": "A different version is now available: check for updates again",
+  "updates.install.error.offline": "The download failed — check your connection and try again",
+  "updates.install.error.signature": "Update rejected: its signature is not valid. Nothing was installed.",
+  "updates.install.error.failed": "The update could not be installed",
+  "updates.install.incomplete":
+    "The update to WinCleaner {version} did not finish. You can try again from Settings.",
+  "updates.ask.title": "Check for updates at startup?",
+  "updates.ask.body":
+    "WinCleaner would fetch one file from GitHub at each start, with no identifier attached, and tell you when a new version is out. Nothing is installed without your OK.",
+  "updates.ask.yes": "Yes, check at startup",
+  "updates.ask.no": "No, I’ll check myself",
 
   // Sandbox section
   "sandboxSection.what":

@@ -437,6 +437,32 @@ export const fr: Dictionary = {
   "updates.error.rate-limited": "Limite de requêtes GitHub atteinte, réessayez plus tard",
   "updates.error.malformed": "Impossible de lire la réponse de GitHub",
   "updates.error.offline": "Impossible de joindre GitHub — vérifiez votre connexion",
+  "updates.install.button": "Télécharger et installer",
+  "updates.install.confirmTitle": "Installer WinCleaner {version} ?",
+  "updates.install.confirmBody":
+    "WinCleaner télécharge l’installeur depuis GitHub et vérifie sa signature, puis se ferme pour l’installer et se rouvre tout seul. Rien d’autre n’est envoyé.",
+  "updates.install.confirm": "Installer maintenant",
+  "updates.install.downloading": "Téléchargement… {percent} %",
+  "updates.install.downloadingUnknown": "Téléchargement…",
+  "updates.install.installing": "Signature vérifiée. WinCleaner se ferme pour installer la mise à jour…",
+  "updates.install.manual":
+    "Cette copie ne peut pas se mettre à jour seule (version portable ou de développement) : téléchargez la nouvelle version depuis la page de la release.",
+  "updates.install.error.busy": "Attendez la fin de l’analyse ou du nettoyage en cours, puis réessayez",
+  "updates.install.error.not-installable":
+    "Cette copie ne peut pas se mettre à jour seule : téléchargez la nouvelle version depuis la page de la release",
+  "updates.install.error.no-package":
+    "Cette version ne peut pas être installée depuis WinCleaner : téléchargez-la depuis la page de la release",
+  "updates.install.error.changed": "Une autre version est disponible entre-temps : relancez la recherche",
+  "updates.install.error.offline": "Le téléchargement a échoué — vérifiez votre connexion et réessayez",
+  "updates.install.error.signature": "Mise à jour refusée : sa signature n’est pas valide. Rien n’a été installé.",
+  "updates.install.error.failed": "La mise à jour n’a pas pu être installée",
+  "updates.install.incomplete":
+    "La mise à jour vers WinCleaner {version} n’est pas allée au bout. Vous pouvez réessayer depuis les Paramètres.",
+  "updates.ask.title": "Rechercher les mises à jour au démarrage ?",
+  "updates.ask.body":
+    "WinCleaner récupérerait un fichier sur GitHub à chaque démarrage, sans aucun identifiant, et vous préviendrait d’une nouvelle version. Rien n’est installé sans votre accord.",
+  "updates.ask.yes": "Oui, au démarrage",
+  "updates.ask.no": "Non, je vérifierai moi-même",
 
   // Section Bac à sable
   "sandboxSection.what":

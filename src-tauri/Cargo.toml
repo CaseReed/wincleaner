@@ -45,6 +45,12 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # rustls only: no OpenSSL to build, and no system-proxy lookup.
 ureq = { version = "3.4.1", default-features = false, features = ["rustls"] }
 semver = "1.0.28"
+# Download and install an update, only after the user confirms it
+# (src/update_install.rs). Minisign verification against the public key in
+# tauri.conf.json cannot be turned off. rustls only, and no `system-proxy`:
+# the same stance as ureq above. No `zip`: releases ship the installers
+# themselves, not the legacy v1 archives.
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls"] }
 # One window per user session: a second launch focuses the first instead of
 # opening beside it. Copies in other sessions are refused by the operation
 # permit's lock file (src/commands.rs). A named mutex and a window message, no

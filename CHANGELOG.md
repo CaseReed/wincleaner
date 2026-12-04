@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- In-app updates for installed copies (NSIS or MSI): Settings → Updates →
+  **Download and install** asks for confirmation, downloads the new installer
+  from the GitHub release, checks its signature against the project's update
+  key, then closes WinCleaner, installs the update and reopens it. Nothing is
+  ever installed without that confirmation, and nothing is downloaded during a
+  scan or a cleanup. The portable executable keeps the link to the release
+  page. The next start says so if an update did not finish.
+- On first launch, WinCleaner asks once whether to check for updates at
+  startup. Nothing is sent before an answer; the Settings switch changes it
+  later.
+- Releases carry `latest.json` and a signature for each installer, signed in a
+  separate workflow job after Windows code signing.
+
 ### Changed
 
 - Update the dependencies to their new major versions: the Windows API

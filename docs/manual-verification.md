@@ -140,9 +140,10 @@ version of the same invariant lives in `scan.rs`
 ## VM-8 — No network
 
 1. Launch the application, open Windows Resource Monitor, Network tab.
-2. Walk through the Cleanup and Startup screens, analyze, clean. Open Settings
-   but do **not** click Check for updates, and leave "Check automatically at
-   startup" off.
+2. On a fresh profile, answer **No, I'll check myself** to the first-launch
+   question (nothing may be sent while it is unanswered). Walk through the
+   Cleanup and Startup screens, analyze, clean. Open Settings but do **not**
+   click Check for updates, and leave "Check automatically at startup" off.
 3. Check that no outbound connection is attributed to the WinCleaner process.
 
 ## VM-8b — The update check, and nothing else
@@ -155,8 +156,9 @@ check can appear to fire twice there even though the 10-second cooldown in
 result without a second connection.
 
 1. Launch the application, open Windows Resource Monitor, Network tab.
-2. Settings screen. Confirm "Check automatically at startup" is **off** on a
-   fresh profile and that nothing has been sent yet.
+2. On a fresh profile, the first-launch question "Check for updates at
+   startup?" appears and nothing has been sent yet. Answer **No**. Settings:
+   "Check automatically at startup" is **off**.
 3. Click **Check for updates**. Exactly **one** connection must appear, to
    `api.github.com`, and nothing else — no second request, no other host.
 4. Expected result **while the repository is private**: "No public release is
@@ -168,7 +170,9 @@ result without a second connection.
    connection". No toast, no crash, the button returns to its idle state.
 6. Turn the switch on, close the application, reopen it: one check runs at
    start. Turn it off, reopen: no connection at all is attributed to the
-   process.
+   process, and the first-launch question does not come back.
+7. On another fresh profile, answer **Yes** to the first-launch question: one
+   check runs at once, and one at each later start.
 
 ## VM-9 — Theme
 
@@ -607,3 +611,38 @@ a binary prints in a terminal without opening a window.
 6. Double-click the exe with a `--analyze` shortcut (Properties > Target):
    nothing must appear on screen and nothing must be written — no console, no
    window, no crash dialog.
+
+## VM-26 — Installing an update — to be run in a VM
+
+Needs two published releases with the updater files (`latest.json` and two
+`.sig`), the older one installed. Run it in a disposable Windows VM, never on
+a machine whose WinCleaner data matters.
+
+1. Install the older release with the NSIS setup. Launch it, answer **Yes** to
+   the first-launch question: a toast announces the newer version. Click
+   **View**: Settings shows it with **Download and install**, without a
+   second check.
+2. Click **Download and install**: a confirmation names the version and says
+   what happens. **Cancel** brings the button back and nothing is downloaded
+   (Resource Monitor shows no new connection).
+3. Start an Analyze, go back to Settings, confirm the install while it runs:
+   "Wait for the current analysis or cleanup to finish" and nothing is
+   downloaded.
+4. Confirm again with nothing running: a progress bar fills, then "Signature
+   verified. WinCleaner is closing…". The window closes, the NSIS progress
+   window appears without any question, and WinCleaner reopens on its own.
+   Settings → About shows the new version, and the What's new toast says so.
+   Connections: `github.com` (latest.json), then GitHub's download host, and
+   nothing else.
+5. Repeat with the MSI installed instead: Windows asks for elevation (UAC)
+   after the window closes; accept, and WinCleaner reopens updated.
+6. The portable executable of the older release: Settings shows the newer
+   version with "This copy cannot update itself" and the release link, and no
+   Install button.
+7. Kill the NSIS installer from Task Manager during step 4, then start the old
+   WinCleaner again: a toast says the update did not finish, once.
+
+A tampered installer cannot be staged against `github.com` without a test
+repository: the rejection itself is the plugin's (its minisign check cannot be
+disabled), and `scripts/release-assets.test.mjs` proves that the release
+refuses a signature from another key, for other bytes, or for another version.
