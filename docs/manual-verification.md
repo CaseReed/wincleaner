@@ -385,9 +385,14 @@ takes on a profile that is actually loaded.
    progress belongs to the hero, the action bar does not move.
 6. Stop the stopwatch. A rule of a few tens of thousands of small files should
    take **tens of seconds, not tens of minutes** — the measured run this
-   replaces was 59,000 files in thirteen minutes, one file per call.
+   replaces was 59,000 files in thirteen minutes, one file per call, and file
+   batches still run at about 10,000 files a minute. A folder whose every file
+   was approved (in `%TEMP%`, one untouched for 24 hours, holding nothing
+   recent) goes as one item and takes about as long as one file.
 7. Open the Windows Recycle Bin: every file must be in it, restorable, with the
-   right count. Nothing may have been deleted permanently.
+   right count — those of a whole folder inside that folder, which restores
+   as a whole to its original place. Nothing may have been deleted
+   permanently.
 8. Check the report: zero permanently removed bytes, N files processed and a
    separate volume sent to the Recycle Bin, explicitly still on disk. "Skipped"
    must be empty or name only files still at their original paths (open ones,

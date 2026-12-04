@@ -191,16 +191,58 @@ fn clean_all_permanent(fx: &Fx, rules: &[Rule]) -> CleanReport {
 }
 
 /// `Trash` mode with a recording, non-deleting stand-in. The recorder is handed
-/// whole batches now (`clean::TRASH_BATCH`), and flattens them back: what this
-/// asserts is which paths reached the shell, not how they were grouped.
+/// whole batches (`clean::TRASH_BATCH`), and folders whose every file the run
+/// approved, sent whole: it flattens both back into the files they hold, so
+/// what this asserts is which files reached the shell, not how they were
+/// grouped. A folder is read where it stands, at the moment it is handed
+/// over — the stand-in moves nothing.
 fn clean_all_trash_recording(fx: &Fx, rules: &[Rule]) -> (CleanReport, Vec<PathBuf>) {
+    let (report, trashed, _) = clean_all_trash_recording_folders(fx, rules);
+    (report, trashed)
+}
+
+/// The same, also answering the folders that were handed over whole.
+fn clean_all_trash_recording_folders(
+    fx: &Fx,
+    rules: &[Rule],
+) -> (CleanReport, Vec<PathBuf>, Vec<PathBuf>) {
     let trashed: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
+    let folders: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
     let trash = |paths: &[PathBuf]| {
-        trashed.borrow_mut().extend(paths.iter().cloned());
+        let mut trashed = trashed.borrow_mut();
+        for path in paths {
+            if path.is_dir() {
+                folders.borrow_mut().push(path.clone());
+            }
+            files_within(path, &mut trashed);
+        }
         Ok(())
     };
     let report = clean_all_with_trash(fx, rules, CleanMode::Trash, &trash);
-    (report, trashed.into_inner())
+    (report, trashed.into_inner(), folders.into_inner())
+}
+
+/// `path` if it is a file, every file below it if it is a folder. Nothing
+/// handed to the shell may be a reparse point or hold one: a junction inside
+/// a folder sent whole would travel with it, so meeting one fails the run on
+/// the spot.
+fn files_within(path: &Path, files: &mut Vec<PathBuf>) {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let md = std::fs::symlink_metadata(path)
+        .unwrap_or_else(|e| panic!("handed a path that is not there: {}: {e}", path.display()));
+    assert!(
+        md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "REPARSE POINT handed to the recycle bin: {}",
+        path.display()
+    );
+    if md.is_dir() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            files_within(&entry.unwrap().path(), files);
+        }
+    } else {
+        files.push(path.to_path_buf());
+    }
 }
 
 /// Windows file names are case-insensitive: the path a rule hands back carries
@@ -482,7 +524,17 @@ fn trash_mode_hands_the_recycle_bin_exactly_the_junk() {
     let fx = fixture();
     assert!(!fx.junk.is_empty(), "the fixture must plant junk");
     let rules = native_rules(&fx);
-    let (report, trashed) = clean_all_trash_recording(&fx, &rules);
+    let (report, trashed, folders) = clean_all_trash_recording_folders(&fx, &rules);
+
+    // A folder whose every file the rule approved goes whole: the npm cache's
+    // `_cacache` holds nothing but its junk. The assertions below then hold
+    // for what such a folder carries, not only for single files.
+    assert!(
+        folders
+            .iter()
+            .any(|f| key(f).ends_with(r"npm-cache\_cacache")),
+        "no folder went whole: {folders:#?}"
+    );
 
     // The injected trash function deletes nothing: everything must still be there.
     assert_sentinels_intact(&fx, "trash");

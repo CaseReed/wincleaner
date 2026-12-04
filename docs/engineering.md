@@ -174,9 +174,23 @@ repository root.
   with traverse access and no delete sharing (`clean.rs::Pins`, the handle a
   process's current directory holds) until the batch and its retries are
   over: none of them can be renamed, deleted or replaced by a junction while
-  the shell has the batch. Only the file's own name in such a folder could
-  still be replaced, by another entry of that same folder, between that check
-  and the shell's open (`docs/safety-harness.md`, "What it does not prove").
+  the shell has the batch. That second check reads the file's handle only
+  (`deletable_under_pins`): the pins have just proved the folders above it.
+  Only the file's own name in such a folder could still be replaced, by
+  another entry of that same folder, between that check and the shell's open
+  (`docs/safety-harness.md`, "What it does not prove").
+- The Recycle Bin costs a few milliseconds per item, whatever its size, so
+  `Trash` mode hands the shell a folder as one item when the file-by-file run
+  would have left nothing of it (`clean.rs::WholeFolder`): every file in it,
+  at any depth, approved by this run, and every folder in it, itself
+  included, one the empty-folder sweep would then remove — strictly below a
+  walk root, matched by the rule, excluded by nothing, old enough — with no
+  reparse point and no folder lacking an approved file. It is read once to
+  plan the run and again at its flush, under the same pins, through a handle
+  that keeps it in place while it is read; a folder that fails either read,
+  or that a failed call left in place, gives its files back to the
+  file-by-file path. Anything written into it between that read and the
+  shell's rename goes to the bin with it (`docs/safety-harness.md`).
   The empty-folder sweep deletes through a handle opened on the folder itself
   too (`clean.rs::remove_empty_directory`). Never walk nor delete without
   going through those two guards (walkdir descends into its root even when that root is a junction, and
