@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Update the dependencies to their new major versions: the Windows API
+  crates (windows 0.62, winreg 0.56, sysinfo 0.40), which drops two older
+  copies of the Windows bindings from the build, toml 1.2, TypeScript 7,
+  jsdom 31, jest-dom 8, and the GitHub Actions of both workflows. The release
+  workflow keeps setup-node's cache off explicitly.
+
 ### Fixed
 
 - The release workflow waits for the draft it has just created to appear in

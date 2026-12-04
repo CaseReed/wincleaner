@@ -265,7 +265,8 @@ pub fn summarise(
 /// with `GetWindowThreadProcessId`. A background-only process (Chrome's
 /// "Continue running background apps") owns no such window.
 fn pid_has_visible_window(pid: u32) -> bool {
-    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
     };
@@ -440,7 +441,11 @@ fn own_processes(names: &[&str], with_cmd: bool) -> Vec<OwnProcess> {
     if with_cmd {
         kind = kind.with_cmd(sysinfo::UpdateKind::Always);
     }
-    let mut system = System::new();
+    // `System::new` only allocates on Windows; were it ever to fail, no
+    // process is found, so nothing is reported in the way and nothing closed.
+    let Ok(mut system) = System::new() else {
+        return Vec::new();
+    };
     system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::All, true, kind);
     let me = system
         .process(sysinfo::Pid::from_u32(std::process::id()))
@@ -502,7 +507,10 @@ impl ProcessControl for Machine {
 
     fn still_running(&self, pids: &[u32]) -> Vec<u32> {
         let ids: Vec<sysinfo::Pid> = pids.iter().map(|&p| sysinfo::Pid::from_u32(p)).collect();
-        let mut system = System::new();
+        // Unknown counts as still running: no close is reported unconfirmed.
+        let Ok(mut system) = System::new() else {
+            return pids.to_vec();
+        };
         system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&ids), true);
         pids.iter()
             .copied()
@@ -1384,7 +1392,10 @@ pub fn verify_sandbox(state: &SandboxState, rule_ids: &[String]) -> Result<Sandb
 /// The process check the application runs with. Injected everywhere else, so
 /// no test ever asks the real machine what is running.
 fn pid_is_running(pid: u32) -> bool {
-    let mut system = System::new();
+    // Unknown counts as running: the sandbox of a live owner is never removed.
+    let Ok(mut system) = System::new() else {
+        return true;
+    };
     system.refresh_processes(
         sysinfo::ProcessesToUpdate::Some(&[sysinfo::Pid::from_u32(pid)]),
         true,

@@ -158,7 +158,7 @@ fn current_user_sid() -> Option<String> {
         let mut text = windows::core::PWSTR::null();
         ConvertSidToStringSidW(user.User.Sid, &mut text).ok()?;
         let sid = text.to_string().ok();
-        let _ = LocalFree(HLOCAL(text.0.cast()));
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
         sid
     }
 }
