@@ -27,8 +27,16 @@ export interface RuleSummary {
   /// French translation of `category`, on the same terms as `label_fr`.
   category_fr: string | null;
   /// Set when the rule does not apply on this machine (variable missing, or
-  /// pointing outside the profile). The row is greyed out and inert.
+  /// pointing outside the profile). The row is greyed out and inert. The
+  /// back end's own English words: a tooltip, never the sentence on screen.
   unavailable_reason: string | null;
+  /// Set with `unavailable_reason`: one of `src-tauri/src/rules.rs`'s
+  /// `UNAVAILABLE_*` codes (`variable-missing`, `outside-profile`,
+  /// `unsafe-variable`), which the row translates. Optional: a missing or
+  /// unknown code reads as the generic sentence (`unavailableMessage`).
+  unavailable_code?: string | null;
+  /// The variable the code is about, without its `%` signs: `TEMP`.
+  unavailable_var?: string | null;
 }
 
 export interface RulesSummary {

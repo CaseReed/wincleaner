@@ -250,7 +250,13 @@ export const fr: Dictionary = {
     "Chiffres repris de la dernière mesure : la Corbeille n’a pas changé depuis. La vider, ou y envoyer quoi que ce soit, la fait remesurer.",
   "rules.filesSr.one": " fichier",
   "rules.filesSr.other": " fichiers",
-  "rules.unavailable": "Indisponible sur cette machine : {reason}",
+  "rules.unavailable.variable-missing":
+    "Indisponible sur cette machine : la variable d’environnement %{var}% n’est pas définie.",
+  "rules.unavailable.outside-profile":
+    "Indisponible sur cette machine : %{var}% pointe hors de votre profil utilisateur.",
+  "rules.unavailable.unsafe-variable":
+    "Indisponible sur cette machine : %{var}% désigne un dossier à partir duquel il n’est pas sûr de nettoyer (votre profil lui-même, un dossier personnel, le dossier d’une autre variable ou un chemin écrit sous une forme inhabituelle).",
+  "rules.unavailable.other": "Indisponible sur cette machine.",
   "rules.recycleBinNote":
     "Vide la corbeille de chaque volume de cette machine, y compris hors du profil utilisateur. Définitif et irréversible : le mode de suppression ne s’y applique pas.",
   "rules.tempNote": "Fermez les installateurs en cours avant de nettoyer.",

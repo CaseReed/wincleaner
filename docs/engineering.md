@@ -187,7 +187,11 @@ repository root.
   **disables the rule** (`Rule::unavailable_reason`) without preventing
   startup; only structural `rules.toml` errors stay fatal. A `..` written in a
   rule is structural; one that only appears in a variable's value is the
-  machine (`UnsafeVar`).
+  machine (`UnsafeVar`). `UnavailableReason::from_error` is the one place
+  that line is drawn, and it gives each machine error a stable code
+  (`variable-missing`, `outside-profile`, `unsafe-variable`) and the variable
+  it names: `RuleSummary` sends both next to the English `unavailable_reason`,
+  and the window shows the translated code with the English as a tooltip.
 - Inside the profile is not enough for the variable an include path starts
   with (`rules.rs::check_anchor`, `%USERPROFILE%` excepted): `UnsafeVar`
   disables every rule anchored to a value that is the profile itself, a

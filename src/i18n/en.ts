@@ -251,7 +251,13 @@ export const en = {
     "Reused from the last measurement: the Recycle Bin has not changed since. Emptying it, or sending anything to it, measures it again.",
   "rules.filesSr.one": " file",
   "rules.filesSr.other": " files",
-  "rules.unavailable": "Unavailable on this machine: {reason}",
+  "rules.unavailable.variable-missing":
+    "Unavailable on this machine: the %{var}% environment variable is not defined.",
+  "rules.unavailable.outside-profile":
+    "Unavailable on this machine: %{var}% points outside your user profile.",
+  "rules.unavailable.unsafe-variable":
+    "Unavailable on this machine: %{var}% points to a folder that is not safe to clean from (your profile itself, a personal folder, another variable’s folder, or a path written in an unusual form).",
+  "rules.unavailable.other": "Unavailable on this machine.",
   "rules.recycleBinNote":
     "Empties the recycle bin of every volume on this machine, including outside the user profile. Permanent and irreversible: the deletion mode does not apply to it.",
   "rules.tempNote": "Close any running installers before cleaning.",

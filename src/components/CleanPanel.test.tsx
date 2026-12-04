@@ -1256,7 +1256,11 @@ describe("CleanPanel", () => {
       ...RULES,
       RECYCLE_BIN,
       { id: "app.cache", category: "Applications", label: "App cache", risk: "medium", kind: "files", default_checked: false, note: "Closes the app's session." },
-      { id: "gone.cache", category: "Browsers", label: "Gone cache", risk: "low", kind: "files", default_checked: false, unavailable_reason: "%GONE% is not set" },
+      {
+        id: "gone.cache", category: "Browsers", label: "Gone cache", risk: "low", kind: "files", default_checked: false,
+        unavailable_reason: "environment variable %LOCALAPPDATA% is not defined",
+        unavailable_code: "variable-missing", unavailable_var: "LOCALAPPDATA",
+      },
     ]);
     const user = userEvent.setup();
     render(<CleanPanel />);
@@ -1270,7 +1274,7 @@ describe("CleanPanel", () => {
       "medium risk Closes the app's session.",
     );
     expect(screen.getByLabelText("Gone cache")).toHaveAccessibleDescription(
-      "Unavailable on this machine: %GONE% is not set",
+      "Unavailable on this machine: the %LOCALAPPDATA% environment variable is not defined.",
     );
     expect(screen.getByLabelText("Temporary files")).toHaveAccessibleDescription(
       "Close any running installers before cleaning.",
@@ -1285,6 +1289,8 @@ describe("CleanPanel", () => {
         ...RULES[0],
         default_checked: false,
         unavailable_reason: String.raw`path "%TEMP%\**\*" is outside the user profile`,
+        unavailable_code: "outside-profile",
+        unavailable_var: "TEMP",
       },
       RULES[1],
     ]);
@@ -1292,8 +1298,14 @@ describe("CleanPanel", () => {
     const checkbox = await screen.findByLabelText("Temporary files");
     expect(checkbox).toHaveAttribute("aria-disabled", "true");
     expect(checkbox).not.toBeChecked();
-    expect(screen.getByTestId("unavailable-windows.temp")).toHaveTextContent(
-      /outside the user profile/
+    const reason = screen.getByTestId("unavailable-windows.temp");
+    expect(reason).toHaveTextContent(
+      "Unavailable on this machine: %TEMP% points outside your user profile."
+    );
+    // The back end's English stays one hover away, for a bug report.
+    expect(reason).toHaveAttribute(
+      "title",
+      String.raw`path "%TEMP%\**\*" is outside the user profile`,
     );
 
     // It is never sent to the back end, even by clicking the row.
@@ -2451,6 +2463,35 @@ describe("CleanPanel", () => {
       expect(await screen.findByText("Fichiers temporaires")).toBeInTheDocument();
       // A Winapp2-style rule with no label_fr still reads in English.
       expect(screen.getByText("Microsoft Edge cache")).toBeInTheDocument();
+    });
+
+    /// Why a rule is greyed out is the back end explaining the machine, not
+    /// rule data: it turns with the interface, and the English the back end
+    /// wrote is never the sentence on screen.
+    it("says why a rule is unavailable in French, keeping the English as the tooltip", async () => {
+      const raw = "environment variable %TEMP% resolves to the user profile itself";
+      api.listRules.mockResolvedValue([
+        {
+          ...RULES[0],
+          default_checked: false,
+          unavailable_reason: raw,
+          unavailable_code: "unsafe-variable",
+          unavailable_var: "TEMP",
+        },
+        RULES[1],
+      ]);
+      window.localStorage.setItem(LANGUAGE_KEY, "fr");
+      render(
+        <I18nProvider>
+          <CleanPanel />
+        </I18nProvider>,
+      );
+      const reason = await screen.findByTestId("unavailable-windows.temp");
+      expect(reason).toHaveTextContent(
+        /^Indisponible sur cette machine : %TEMP% désigne un dossier à partir duquel il n’est pas sûr de nettoyer/,
+      );
+      expect(reason).not.toHaveTextContent(/resolves to/);
+      expect(reason).toHaveAttribute("title", raw);
     });
 
     it("shows the English label when the interface is English", async () => {

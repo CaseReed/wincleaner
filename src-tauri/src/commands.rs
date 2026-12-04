@@ -65,10 +65,17 @@ pub struct RuleSummary {
     pub description_fr: Option<String>,
     /// French translation of `category`, on the same terms as `label_fr`.
     pub category_fr: Option<String>,
-    /// Set when the rule does not apply on this machine. The front end greys
-    /// the row out and shows this reason; the rule is neither scanned nor
-    /// cleaned, even if its id were sent.
+    /// Set when the rule does not apply on this machine: the load error, in
+    /// English. The front end greys the row out and keeps this as the row's
+    /// tooltip; the rule is neither scanned nor cleaned, even if its id were
+    /// sent.
     pub unavailable_reason: Option<String>,
+    /// Set with `unavailable_reason`: one of `rules::UNAVAILABLE_*`, which is
+    /// what the row says, translated.
+    pub unavailable_code: Option<String>,
+    /// Set with `unavailable_reason`: the variable the code is about, without
+    /// its `%` signs.
+    pub unavailable_var: Option<String>,
 }
 
 /// What the rule list is made of, for the summary line in the UI.
@@ -207,18 +214,28 @@ fn find_rules(rule_ids: &[String]) -> Result<Vec<Rule>, String> {
 }
 
 fn summarize(rule: Rule) -> RuleSummary {
+    let (unavailable_reason, unavailable_code, unavailable_var) = match rule.unavailable_reason {
+        Some(reason) => (
+            Some(reason.message),
+            Some(reason.code.to_string()),
+            Some(reason.var),
+        ),
+        None => (None, None, None),
+    };
     RuleSummary {
         id: rule.id,
         category: rule.category,
         label: rule.label,
         risk: rule.risk,
         kind: rule.kind,
-        default_checked: rule.default_checked && rule.unavailable_reason.is_none(),
+        default_checked: rule.default_checked && unavailable_reason.is_none(),
         note: rule.note,
         label_fr: rule.label_fr,
         description_fr: rule.description_fr,
         category_fr: rule.category_fr,
-        unavailable_reason: rule.unavailable_reason,
+        unavailable_reason,
+        unavailable_code,
+        unavailable_var,
     }
 }
 
@@ -838,7 +855,7 @@ fn clean_rules_cancellable(
             bytes_recycled,
         };
         let outcome = match &rule.unavailable_reason {
-            Some(reason) => Err(reason.clone()),
+            Some(reason) => Err(reason.message.clone()),
             None => {
                 let mut announced = 0u64;
                 let mut tick = |deleted: u64, freed: u64| {
@@ -2311,6 +2328,52 @@ mod tests {
         }
     }
 
+    /// What `load_rules_with` sets on a rule over `%TEMP%` on a machine whose
+    /// `%TEMP%` lies outside the profile.
+    fn outside_profile() -> Option<crate::rules::UnavailableReason> {
+        crate::rules::UnavailableReason::from_error(&crate::rules::RuleError::OutsideProfile(
+            r"%TEMP%\*".into(),
+        ))
+    }
+
+    /// The row says the code, translated, and names the variable; the English
+    /// sentence travels beside them, unchanged, for the tooltip. A rule that
+    /// applies carries none of the three.
+    #[test]
+    fn an_unavailable_rule_reaches_the_front_end_as_a_code_and_its_variable() {
+        let mut unavailable = rule("x.y");
+        unavailable.unavailable_reason = outside_profile();
+        let summary = summarize(unavailable);
+        assert_eq!(summary.unavailable_code.as_deref(), Some("outside-profile"));
+        assert_eq!(summary.unavailable_var.as_deref(), Some("TEMP"));
+        assert_eq!(
+            summary.unavailable_reason.as_deref(),
+            Some(r#"path "%TEMP%\*" is outside the user profile"#)
+        );
+        assert!(
+            !summary.default_checked,
+            "an unavailable rule starts unchecked"
+        );
+
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["unavailable_code"], "outside-profile");
+        assert_eq!(json["unavailable_var"], "TEMP");
+        assert_eq!(
+            json["unavailable_reason"],
+            r#"path "%TEMP%\*" is outside the user profile"#
+        );
+
+        let available = summarize(rule("x.y"));
+        assert_eq!(
+            (
+                available.unavailable_reason,
+                available.unavailable_code,
+                available.unavailable_var
+            ),
+            (None, None, None)
+        );
+    }
+
     #[test]
     fn one_rule_failing_does_not_throw_away_the_report_of_the_previous_ones() {
         let rules = vec![rule("a"), rule("b"), rule("c")];
@@ -2601,7 +2664,7 @@ mod tests {
     #[test]
     fn an_unavailable_rule_still_counts_in_the_progress_total() {
         let mut unavailable = rule("b");
-        unavailable.unavailable_reason = Some("%TEMP% is outside the profile".into());
+        unavailable.unavailable_reason = outside_profile();
         let rules = vec![rule("a"), unavailable];
         let seen: Mutex<Vec<ScanProgress>> = Mutex::new(Vec::new());
         scan_rules_with(
@@ -2640,7 +2703,7 @@ mod tests {
     fn an_unavailable_rule_is_neither_scanned_nor_cleaned() {
         let mut unavailable = rule("x.y");
         unavailable.paths = vec![r"%TEMP%\**\*".into()];
-        unavailable.unavailable_reason = Some("%TEMP% is outside the profile".into());
+        unavailable.unavailable_reason = outside_profile();
 
         let scans = scan_rules_with(
             std::slice::from_ref(&unavailable),
@@ -2831,7 +2894,7 @@ mod tests {
     #[test]
     fn an_unavailable_rule_still_counts_in_the_cleaning_progress_total() {
         let mut unavailable = rule("b");
-        unavailable.unavailable_reason = Some("%TEMP% is outside the profile".into());
+        unavailable.unavailable_reason = outside_profile();
         let mut seen: Vec<CleanProgress> = Vec::new();
         clean_rules_with(
             vec![rule("a"), unavailable],
@@ -4002,7 +4065,7 @@ mod tests {
                 .iter_mut()
                 .find(|r| r.id == "windows.temp")
                 .unwrap();
-            rule.unavailable_reason = Some("%TEMP% is outside the profile".into());
+            rule.unavailable_reason = outside_profile();
         }
         let store = store_in_sandbox(&summary, &[stored("windows.temp", r"%TEMP%\keep.tmp")]);
 
