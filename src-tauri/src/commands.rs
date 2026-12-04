@@ -2725,7 +2725,10 @@ mod tests {
         assert_eq!(report.deleted, 0);
         assert_eq!(report.skipped.len(), 1);
         assert_eq!(report.skipped[0].path, "x.y");
-        assert_eq!(report.skipped[0].reason, "%TEMP% is outside the profile");
+        assert_eq!(
+            report.skipped[0].reason,
+            r#"path "%TEMP%\*" is outside the user profile"#
+        );
     }
 
     /// Locks the order down at the call site, not in a sequence replayed by
