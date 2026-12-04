@@ -43,6 +43,11 @@ repository root.
   containment and folder-root checks as a rule-specific exclusion. Every
   successful protection edit invalidates the UI preview, including edits made
   in Settings. A fresh analysis is required before confirmation.
+- An exclusion whose rule is not in the current catalogue (the sandbox's while
+  one is active) is listed as `orphaned`: it protects nothing. `*` and a rule
+  that is listed but unavailable are never orphaned. Orphans are only removed
+  on request, by `remove_orphaned_exclusions`, which takes no argument and
+  recomputes them inside `update_exclusions_in`.
 - One resolver decides where the per-user stores live
   (`src-tauri/src/paths.rs::config_dir`): `<exe dir>\WinCleaner` when a file
   named `portable.txt` sits next to the executable (content never read — a
@@ -194,7 +199,11 @@ repository root.
   **disables the rule** (`Rule::unavailable_reason`) without preventing
   startup; only structural `rules.toml` errors stay fatal. A `..` written in a
   rule is structural; one that only appears in a variable's value is the
-  machine (`UnsafeVar`).
+  machine (`UnsafeVar`). `UnavailableReason::from_error` is the one place
+  that line is drawn, and it gives each machine error a stable code
+  (`variable-missing`, `outside-profile`, `unsafe-variable`) and the variable
+  it names: `RuleSummary` sends both next to the English `unavailable_reason`,
+  and the window shows the translated code with the English as a tooltip.
 - Inside the profile is not enough for the variable an include path starts
   with (`rules.rs::check_anchor`, `%USERPROFILE%` excepted): `UnsafeVar`
   disables every rule anchored to a value that is the profile itself, a

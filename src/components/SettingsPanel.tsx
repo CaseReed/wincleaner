@@ -12,6 +12,7 @@ import {
   onUpdateProgress,
   listRules,
   removeExclusion,
+  removeOrphanedExclusions,
   sandboxOrphans,
   type Exclusion,
   sandboxRemoveOrphans,
@@ -445,12 +446,16 @@ function parseLocalDate(isoDate: string): Date {
   return new Date(year, month - 1, day);
 }
 
+/// What `busy` holds while the orphans go, in place of a pattern: a stored
+/// pattern always starts with `%VAR%`, so it can never be this.
+const REMOVING_ORPHANS = "orphans";
+
 function ExclusionsSection({ disabled, onChange, onBusyChange }: {
   disabled: boolean;
   onChange?: () => void;
   onBusyChange?: (busy: boolean) => void;
 }) {
-  const { t, language, locale } = useI18n();
+  const { t, tn, tx, language, locale } = useI18n();
   const [exclusions, setExclusions] = useState<Exclusion[] | null>(null);
   const [rules, setRules] = useState<RuleSummary[]>([]);
   const [failed, setFailed] = useState(false);
@@ -490,6 +495,28 @@ function ExclusionsSection({ disabled, onChange, onBusyChange }: {
     }
   }
 
+  /// Names nothing: the back end works out which exclusions are orphaned
+  /// itself, under the same lock as the save, so an entry whose rule came back
+  /// since this list was read is kept.
+  async function onRemoveOrphans() {
+    if (pending.current || disabled) return;
+    pending.current = true;
+    setBusy(REMOVING_ORPHANS);
+    onBusyChange?.(true);
+    try {
+      const removed = await removeOrphanedExclusions();
+      if (removed > 0) onChange?.();
+      setExclusions(await listExclusions());
+      toast.success(tn("exclusions.orphansRemoved", removed));
+    } catch (err) {
+      toastError(err, t, "exclusions.orphansRemoveFailed");
+    } finally {
+      pending.current = false;
+      setBusy(null);
+      onBusyChange?.(false);
+    }
+  }
+
   if (failed) {
     return <p className="text-muted-foreground">{t("exclusions.loadFailed")}</p>;
   }
@@ -502,11 +529,37 @@ function ExclusionsSection({ disabled, onChange, onBusyChange }: {
     );
   }
 
+  const orphans = exclusions.filter((exclusion) => exclusion.orphaned).length;
+
   return (
+    <>
+    {/* Only when there is something to remove, and only on a click: an
+        orphan is never removed behind the user's back. */}
+    {orphans > 0 && (
+      <div>
+        <Button
+          data-testid="remove-orphaned-exclusions"
+          variant="outline"
+          size="sm"
+          aria-busy={busy === REMOVING_ORPHANS}
+          disabled={busy !== null || disabled}
+          onClick={() => void onRemoveOrphans()}
+        >
+          {busy === REMOVING_ORPHANS ? (
+            <>
+              <Loader2 className="size-4 animate-spin" />
+              {t("exclusions.removingOrphans")}
+            </>
+          ) : (
+            tn("exclusions.removeOrphans", orphans)
+          )}
+        </Button>
+      </div>
+    )}
     <ul className="flex flex-col gap-2">
       {exclusions.map((exclusion) => {
-        // The rule catalogue may not have loaded, or no longer lists this
-        // id: the back end’s own (English) label is the honest fallback.
+        // The rule catalogue may not have loaded: the back end’s own
+        // (English) label is the honest fallback.
         const rule = rules.find((r) => r.id === exclusion.rule_id);
         const label = exclusion.rule_id === "*" ? t("exclusions.global") : rule ? ruleLabel(rule, language) : exclusion.rule_label;
         // The full locale (`en-US`, `fr-FR`), as every other date and number
@@ -521,9 +574,22 @@ function ExclusionsSection({ disabled, onChange, onBusyChange }: {
         >
           <div className="min-w-0 flex-1">
             <p className="truncate font-mono text-xs">{exclusion.pattern}</p>
-            <p className="text-xs text-muted-foreground">
-              {label} · {t("exclusions.addedOn", { date })}
-            </p>
+            {exclusion.orphaned ? (
+              // No label to show: the rule is gone. Its id stays in the
+              // sentence, so the user can still tell which rule it was.
+              <p data-testid="exclusion-orphaned" className="text-xs text-muted-foreground">
+                <span className="text-warning-foreground">
+                  {tx("exclusions.orphaned", {
+                    rule: <span className="font-mono">{exclusion.rule_id}</span>,
+                  })}
+                </span>{" "}
+                · {t("exclusions.addedOn", { date })}
+              </p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                {label} · {t("exclusions.addedOn", { date })}
+              </p>
+            )}
           </div>
           <Button
             variant="ghost"
@@ -539,6 +605,7 @@ function ExclusionsSection({ disabled, onChange, onBusyChange }: {
         );
       })}
     </ul>
+    </>
   );
 }
 

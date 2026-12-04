@@ -91,7 +91,53 @@ pub struct Rule {
     /// this reason, and never scanned nor cleaned. This is not a faulty
     /// rules.toml, so it is not fatal.
     #[serde(skip)]
-    pub unavailable_reason: Option<String>,
+    pub unavailable_reason: Option<UnavailableReason>,
+}
+
+/// The variable a rule path starts with is not defined on this machine.
+pub const UNAVAILABLE_MISSING_VAR: &str = "variable-missing";
+/// The variable resolves outside `%USERPROFILE%`.
+pub const UNAVAILABLE_OUTSIDE_PROFILE: &str = "outside-profile";
+/// The variable resolves inside the profile, onto a directory no deletion
+/// pattern may be anchored to (`check_anchor`), or carries a `..`.
+pub const UNAVAILABLE_UNSAFE_VAR: &str = "unsafe-variable";
+
+/// Why a rule does not apply on this machine. `code` is what the window
+/// translates, the same contract `exclusions::RULE_ROOT_CODE` and
+/// `clean::SkippedItem` use: the sentence the user reads is never the English
+/// one Rust wrote. That one stays in `message`, for a tooltip and a bug
+/// report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableReason {
+    /// One of the `UNAVAILABLE_*` codes above.
+    pub code: &'static str,
+    /// The variable concerned, without its `%` signs: `TEMP`.
+    pub var: String,
+    /// The load error, verbatim and in English.
+    pub message: String,
+}
+
+impl UnavailableReason {
+    /// The one place a reason is built, so the code can never disagree with
+    /// the error it stands for. `None` for an error that is not about this
+    /// machine: a badly written `rules.toml` stays fatal.
+    pub fn from_error(error: &RuleError) -> Option<Self> {
+        let (code, var) = match error {
+            RuleError::MissingVar(var) => (UNAVAILABLE_MISSING_VAR, var.clone()),
+            // Built by `resolve_one` from a path `expand_env_with` accepted,
+            // so it starts with its variable.
+            RuleError::OutsideProfile(raw) => {
+                (UNAVAILABLE_OUTSIDE_PROFILE, var_of(raw).to_string())
+            }
+            RuleError::UnsafeVar { var, .. } => (UNAVAILABLE_UNSAFE_VAR, var.clone()),
+            _ => return None,
+        };
+        Some(UnavailableReason {
+            code,
+            var,
+            message: error.to_string(),
+        })
+    }
 }
 
 fn checked_by_default() -> bool {
@@ -485,16 +531,13 @@ pub fn load_rules_with(src: &str, lookup: EnvLookup) -> Result<Vec<Rule>, RuleEr
         if !seen.insert(rule.id.clone()) {
             return Err(RuleError::DuplicateId(rule.id.clone()));
         }
-        match check_rule_with(&rule, lookup) {
-            Ok(_) => {}
-            Err(
-                e @ (RuleError::MissingVar(_)
-                | RuleError::OutsideProfile(_)
-                | RuleError::UnsafeVar { .. }),
-            ) => {
-                rule.unavailable_reason = Some(e.to_string());
+        if let Err(e) = check_rule_with(&rule, lookup) {
+            // `MissingVar`, `OutsideProfile` and `UnsafeVar` are the machine;
+            // anything else is the catalogue, and fatal.
+            match UnavailableReason::from_error(&e) {
+                Some(reason) => rule.unavailable_reason = Some(reason),
+                None => return Err(e),
             }
-            Err(e) => return Err(e),
         }
         out.push(rule);
     }
@@ -617,7 +660,8 @@ risk = "low""#,
         };
         load_rules_with(&rule_on(var), &lookup).unwrap()[0]
             .unavailable_reason
-            .clone()
+            .as_ref()
+            .map(|reason| reason.message.clone())
     }
 
     /// Inside the profile is not enough: `%TEMP%\**\*` anchored to the
@@ -731,7 +775,11 @@ risk = "low""#,
             _ => fake_env(name),
         };
         let rules = load_rules_with(&rule_on("LOCALAPPDATA"), &dotted_profile).unwrap();
-        let reason = rules[0].unavailable_reason.as_deref().expect("unavailable");
+        let reason = &rules[0]
+            .unavailable_reason
+            .as_ref()
+            .expect("unavailable")
+            .message;
         assert!(reason.contains("%USERPROFILE%"), "{reason}");
     }
 
@@ -790,10 +838,11 @@ risk = "low""#,
         };
         let rules = load_rules_with(&src, &temp_elsewhere).unwrap();
         assert_eq!(rules.len(), 1);
-        let reason = rules[0]
+        let reason = &rules[0]
             .unavailable_reason
-            .as_deref()
-            .expect("the rule must be marked unavailable");
+            .as_ref()
+            .expect("the rule must be marked unavailable")
+            .message;
         assert!(
             reason.contains("outside the user profile"),
             "reason = {reason}"
@@ -831,6 +880,102 @@ risk = "low""#,
         assert!(load_rules_with(&src, &fake_env).unwrap()[0]
             .unavailable_reason
             .is_none());
+    }
+
+    /// Loads `rule_on(var)` with `var` set to `value` (`None`: undefined) and
+    /// the rest of `fake_env`, and returns why the rule is unavailable.
+    fn unavailable_with(var: &str, value: Option<&str>) -> UnavailableReason {
+        let value = value.map(str::to_string);
+        let lookup = move |name: &str| {
+            if name == var {
+                value.clone()
+            } else {
+                fake_env(name)
+            }
+        };
+        load_rules_with(&rule_on(var), &lookup).unwrap()[0]
+            .unavailable_reason
+            .clone()
+            .unwrap_or_else(|| panic!("%{var}% must disable the rule"))
+    }
+
+    /// The window shows `code`, translated, never the English sentence: each
+    /// machine error carries its own code and the variable to name, with the
+    /// English kept whole as `message`.
+    #[test]
+    fn each_machine_error_carries_a_stable_code_and_its_variable() {
+        let missing = unavailable_with("APPDATA", None);
+        assert_eq!(missing.code, UNAVAILABLE_MISSING_VAR);
+        assert_eq!(missing.code, "variable-missing");
+        assert_eq!(missing.var, "APPDATA");
+        assert_eq!(
+            missing.message,
+            "environment variable %APPDATA% is not defined"
+        );
+
+        let outside = unavailable_with("TEMP", Some(r"D:\Temp"));
+        assert_eq!(outside.code, UNAVAILABLE_OUTSIDE_PROFILE);
+        assert_eq!(outside.code, "outside-profile");
+        assert_eq!(outside.var, "TEMP");
+        assert!(
+            outside.message.contains("outside the user profile"),
+            "{}",
+            outside.message
+        );
+
+        for value in [
+            r"C:\Users\Test",
+            r"C:\Users\Test\Documents",
+            r"C:\Users\Test\AppData\Local",
+            r"C:\Users\Test\AppData\Local\Temp\..\..",
+        ] {
+            let unsafe_var = unavailable_with("TEMP", Some(value));
+            assert_eq!(unsafe_var.code, UNAVAILABLE_UNSAFE_VAR, "{value}");
+            assert_eq!(unsafe_var.code, "unsafe-variable", "{value}");
+            assert_eq!(unsafe_var.var, "TEMP", "{value}");
+            assert!(
+                unsafe_var
+                    .message
+                    .starts_with("environment variable %TEMP% "),
+                "{value}: {}",
+                unsafe_var.message
+            );
+        }
+    }
+
+    /// `from_error` is also the line between the machine and the catalogue:
+    /// every other error has no code, because it is fatal and never reaches
+    /// a rule row.
+    #[test]
+    fn only_the_machine_errors_become_a_reason() {
+        for structural in [
+            RuleError::Cancelled,
+            RuleError::NotVarPrefixed(r"C:\x".into()),
+            RuleError::UnknownVar("WINDIR".into()),
+            RuleError::ParentSegment(r"%TEMP%\..".into()),
+            RuleError::UnresolvableProfile("gone".into()),
+            RuleError::DuplicateId("x.y".into()),
+            RuleError::EmptyPaths("x.y".into()),
+            RuleError::Toml("bad".into()),
+            RuleError::Glob {
+                pattern: "[".into(),
+                cause: "unclosed".into(),
+            },
+        ] {
+            assert_eq!(
+                UnavailableReason::from_error(&structural),
+                None,
+                "{structural}"
+            );
+        }
+        assert_eq!(
+            UnavailableReason::from_error(&RuleError::OutsideProfile(r"%LOCALAPPDATA%\x\*".into())),
+            Some(UnavailableReason {
+                code: UNAVAILABLE_OUTSIDE_PROFILE,
+                var: "LOCALAPPDATA".into(),
+                message: r#"path "%LOCALAPPDATA%\x\*" is outside the user profile"#.into(),
+            })
+        );
     }
 
     /// A structural error stays fatal: that is a bug in the binary, not a

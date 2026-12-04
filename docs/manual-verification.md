@@ -132,8 +132,10 @@ version of the same invariant lives in `scan.rs`
 2. Launch the release binary: the window must **open**. No error box, no exit
    with code 1.
 3. Cleanup screen: "Temporary files" must be greyed out, unchecked, not
-   clickable, with "Unavailable on this machine: … is outside the user
-   profile".
+   clickable, with "Unavailable on this machine: %TEMP% points outside your
+   user profile." (in French: "Indisponible sur cette machine : %TEMP% pointe
+   hors de votre profil utilisateur."). Hovering it shows the English reason,
+   "path … is outside the user profile".
 4. The other rules must stay usable.
 5. Restore `TEMP`.
 

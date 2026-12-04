@@ -27,6 +27,11 @@ use std::path::{Path, PathBuf};
 /// Name of the store, in `paths::config_dir` or under a sandbox root.
 pub const EXCLUSIONS_FILE: &str = "exclusions.toml";
 
+/// The reserved `rule_id` of an exclusion that protects its pattern in every
+/// rule (`apply`). It names no rule, so it is never orphaned by a catalogue
+/// change (`commands::list_exclusions_in`).
+pub const ALL_RULES: &str = "*";
+
 /// What the user pointed at: the file itself, or the directory holding it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -292,7 +297,7 @@ pub fn apply(rules: &mut [Rule], exclusions: &[Exclusion]) {
     for rule in rules.iter_mut() {
         for ex in exclusions
             .iter()
-            .filter(|e| e.rule_id == rule.id || e.rule_id == "*")
+            .filter(|e| e.rule_id == rule.id || e.rule_id == ALL_RULES)
         {
             rule.exclude.push(ex.pattern.clone());
         }

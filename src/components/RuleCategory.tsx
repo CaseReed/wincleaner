@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/collapsible";
 import { useI18n } from "@/i18n";
 import type { ExclusionScope, RuleSummary, ScanResult } from "@/lib/api";
-import { ruleCategory, ruleDescription, ruleLabel } from "@/lib/rule-i18n";
+import { ruleCategory, ruleDescription, ruleLabel, unavailableMessage } from "@/lib/rule-i18n";
 
 /// Community rules carry a `winapp2.` id. The attribution is rendered only when
 /// the category actually holds one, so it never reads as covering the native
@@ -143,9 +143,12 @@ const RuleRow = memo(function RuleRow({
         <p
           id={noteId("unavailable")}
           data-testid={`unavailable-${rule.id}`}
+          /* The back end's own English words stay one hover away, for a
+             bug report; what is read is the translated code. */
+          title={unavailable}
           className="px-4 pb-3 pl-11 text-xs text-muted-foreground"
         >
-          {t("rules.unavailable", { reason: unavailable })}
+          {unavailableMessage(rule, t)}
         </p>
       )}
       {rule.kind === "recycle-bin" && (
