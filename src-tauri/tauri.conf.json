@@ -46,5 +46,17 @@
         "language": ["en-US"]
       }
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg4QjhEODk4NUJCMzg1RjkKUldUNWhiTmJtTmk0aUdqcFZscm9pMXpvbGxwdmlUWCt0T3VaenVpcWE3RzFpa1JlYkd0S1JWbHoK",
+      "endpoints": [
+        "https://github.com/CaseReed/wincleaner/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

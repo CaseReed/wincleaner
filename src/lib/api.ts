@@ -291,6 +291,37 @@ export function checkForUpdates(): Promise<UpdateCheck> {
   return invoke<UpdateCheck>("check_for_updates");
 }
 
+/// Whether this copy can install an update itself: it was installed by the
+/// NSIS or MSI installer and an updater key is configured
+/// (`src-tauri/src/update_install.rs::can_install_update`). The portable
+/// executable and `tauri dev` answer false and keep the release link.
+export function canInstallUpdate(): Promise<boolean> {
+  return invoke<boolean>("can_install_update");
+}
+
+/// Downloads `version`, verifies its signature and starts its installer, which
+/// closes WinCleaner and reopens it once done. Never resolves on success: the
+/// process exits. Rejects with a stable code (see `installErrorKey` in
+/// `src/lib/updates.ts`) — `operation-in-progress` while a scan or clean runs.
+export function installUpdate(version: string): Promise<void> {
+  return invoke<void>("install_update", { version });
+}
+
+/// Mirrors `src-tauri/src/update_install.rs::UpdateProgress`. `total` is null
+/// when the server sends no size.
+export interface UpdateProgress {
+  downloaded: number;
+  total: number | null;
+}
+
+/// Subscribes to the download progress of `installUpdate`. Same contract as
+/// `onScanProgress`.
+export function onUpdateProgress(
+  cb: (progress: UpdateProgress) => void,
+): Promise<() => void> {
+  return listen<UpdateProgress>("update-progress", (event) => cb(event.payload));
+}
+
 /// Builds the synthetic profile under `%TEMP%` and switches the whole engine
 /// onto it: `listRules`, `scan` and `clean` then work against it and nothing
 /// else. Rejects when a sandbox is already active.

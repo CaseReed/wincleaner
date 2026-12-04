@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import whatsNew from "@/generated/whats-new.json";
-import { AUTO_CHECK_KEY } from "@/lib/updates";
+import { AUTO_CHECK_KEY, PENDING_UPDATE_KEY } from "@/lib/updates";
 import { I18nProvider, LANGUAGE_KEY } from "@/i18n";
 import { SettingsPanel } from "./SettingsPanel";
 
@@ -10,7 +10,10 @@ vi.mock("@/lib/api", async (importOriginal) => ({
   // The constants (error codes) stay real; every call is a mock.
   ...(await importOriginal<typeof import("@/lib/api")>()),
   appMode: vi.fn(),
+  canInstallUpdate: vi.fn(),
   checkForUpdates: vi.fn(),
+  installUpdate: vi.fn(),
+  onUpdateProgress: vi.fn(),
   listExclusions: vi.fn(),
   listRules: vi.fn(),
   removeExclusion: vi.fn(),
@@ -23,7 +26,11 @@ vi.mock("sonner", () => ({
 
 import {
   appMode,
+  canInstallUpdate,
   checkForUpdates,
+  installUpdate,
+  onUpdateProgress,
+  type UpdateProgress,
   listExclusions,
   listRules,
   removeExclusion,
@@ -33,6 +40,9 @@ import {
 
 const mockedAppMode = vi.mocked(appMode);
 const mockedCheck = vi.mocked(checkForUpdates);
+const mockedCanInstall = vi.mocked(canInstallUpdate);
+const mockedInstall = vi.mocked(installUpdate);
+const mockedOnProgress = vi.mocked(onUpdateProgress);
 const mockedOrphans = vi.mocked(sandboxOrphans);
 const mockedRemoveOrphans = vi.mocked(sandboxRemoveOrphans);
 const mockedExclusions = vi.mocked(listExclusions);
@@ -62,6 +72,11 @@ function answer(over: Partial<Awaited<ReturnType<typeof checkForUpdates>>> = {})
 beforeEach(() => {
   localStorage.clear();
   mockedCheck.mockReset();
+  // The portable executable and `tauri dev` cannot install: the default here,
+  // so every older test sees the release link alone.
+  mockedCanInstall.mockReset().mockResolvedValue(false);
+  mockedInstall.mockReset();
+  mockedOnProgress.mockReset().mockResolvedValue(() => {});
   // An installed build is the normal case; the portable line stays hidden.
   mockedAppMode.mockReset().mockResolvedValue(false);
   // Nothing left behind is the normal case, and the one every other test here
@@ -231,6 +246,89 @@ describe("SettingsPanel — updates", () => {
     expect(screen.queryByTestId("update-published")).toBeNull();
     expect(screen.queryByTestId("update-url")).toBeNull();
     expect(screen.queryByTestId("copy-update-url")).toBeNull();
+  });
+
+  it("opens on the update the startup check found, without checking again", () => {
+    render(<SettingsPanel updateCheck={answer({ latest: "0.4.0", is_newer: true })} />);
+    expect(screen.getByTestId("update-status")).toHaveTextContent("WinCleaner 0.4.0 is available");
+    expect(mockedCheck).not.toHaveBeenCalled();
+  });
+
+  it("keeps only the release link when this copy cannot install itself", async () => {
+    render(<SettingsPanel updateCheck={answer({ latest: "0.4.0", is_newer: true })} />);
+    await waitFor(() => expect(mockedCanInstall).toHaveBeenCalled());
+    expect(screen.getByTestId("install-manual")).toHaveTextContent("cannot update itself");
+    expect(screen.queryByTestId("install-update")).toBeNull();
+  });
+
+  describe("installing", () => {
+    beforeEach(() => {
+      mockedCanInstall.mockResolvedValue(true);
+    });
+
+    async function openConfirmation() {
+      render(<SettingsPanel updateCheck={answer({ latest: "0.4.0", is_newer: true })} />);
+      await userEvent.click(await screen.findByTestId("install-update"));
+      return screen.getByTestId("install-confirm");
+    }
+
+    it("asks before downloading anything, and Cancel puts the button back", async () => {
+      const confirm = await openConfirmation();
+      expect(confirm).toHaveTextContent("Install WinCleaner 0.4.0?");
+      expect(confirm).toHaveTextContent("checks its signature");
+      expect(mockedInstall).not.toHaveBeenCalled();
+      await userEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+      expect(screen.getByTestId("install-update")).toBeInTheDocument();
+      expect(mockedInstall).not.toHaveBeenCalled();
+    });
+
+    it("installs the confirmed version, follows the download, and remembers the attempt", async () => {
+      let emit: ((progress: UpdateProgress) => void) | null = null;
+      mockedOnProgress.mockImplementation(async (cb) => {
+        emit = cb;
+        return () => {};
+      });
+      // On success the process exits: the promise never settles.
+      mockedInstall.mockReturnValue(new Promise(() => {}));
+      await openConfirmation();
+      await userEvent.click(screen.getByTestId("install-now"));
+
+      await waitFor(() => expect(mockedInstall).toHaveBeenCalledWith("0.4.0"));
+      expect(localStorage.getItem(PENDING_UPDATE_KEY)).toBe("0.4.0");
+      expect(screen.getByTestId("install-status")).toHaveTextContent("Downloading…");
+      act(() => emit!({ downloaded: 50, total: 200 }));
+      expect(screen.getByTestId("install-status")).toHaveTextContent("Downloading… 25%");
+      expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "25");
+      act(() => emit!({ downloaded: 200, total: 200 }));
+      expect(screen.getByTestId("install-status")).toHaveTextContent("WinCleaner is closing");
+    });
+
+    it("reports a refused signature, forgets the attempt and offers the button again", async () => {
+      mockedInstall.mockRejectedValue("signature");
+      await openConfirmation();
+      await userEvent.click(screen.getByTestId("install-now"));
+      await waitFor(() =>
+        expect(screen.getByTestId("install-status")).toHaveTextContent("signature is not valid"),
+      );
+      expect(localStorage.getItem(PENDING_UPDATE_KEY)).toBeNull();
+      expect(screen.getByTestId("install-update")).toBeEnabled();
+    });
+
+    it("asks to wait while a scan or a cleanup holds the engine", async () => {
+      mockedInstall.mockRejectedValue("operation-in-progress");
+      await openConfirmation();
+      await userEvent.click(screen.getByTestId("install-now"));
+      await waitFor(() =>
+        expect(screen.getByTestId("install-status")).toHaveTextContent("Wait for the current analysis"),
+      );
+    });
+
+    it("cannot be started while another screen is busy", async () => {
+      render(
+        <SettingsPanel operationDisabled updateCheck={answer({ latest: "0.4.0", is_newer: true })} />,
+      );
+      expect(await screen.findByTestId("install-update")).toBeDisabled();
+    });
   });
 
   it("says GitHub's answer was unreadable, not that the user is offline", async () => {

@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 // Release staging and publication. All CLI arguments are passed without a shell;
 // GitHub/SignPath credentials remain in the process environment or action inputs.
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify as verifyEd25519 } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, appendFileSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, appendFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildReleaseNotes } from "./release-notes.mjs";
+import { extractSection } from "./extract-whats-new.mjs";
 
 const SIGNING_KEYS = ["SIGNPATH_API_TOKEN", "SIGNPATH_ORGANIZATION_ID", "SIGNPATH_PROJECT_SLUG", "SIGNPATH_SIGNING_POLICY_SLUG"];
 export function signingConfigured(env) {
@@ -21,6 +22,25 @@ export function signingConfigured(env) {
 export function assetNames(version) {
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("Invalid release version");
   return [`WinCleaner_${version}_x64_en-US.msi`, `WinCleaner_${version}_x64-setup.exe`, `WinCleaner_${version}_x64-portable.exe`];
+}
+
+/// The in-app updater's files: one minisign signature per installer, and the
+/// manifest the application reads from `releases/latest/download/latest.json`.
+export function updaterNames(version) {
+  const [msi, nsis] = assetNames(version);
+  return [`${nsis}.sig`, `${msi}.sig`, "latest.json"];
+}
+
+/// Everything a release carries: the three binaries and their checksums, plus
+/// the updater files when the updater key is configured. All three updater
+/// files or none: a manifest without its signatures, or the reverse, is a
+/// broken release.
+export function releaseNames(directory, version) {
+  const base = [...assetNames(version), "SHA256SUMS.txt"];
+  const updater = updaterNames(version);
+  const present = updater.filter((name) => existsSync(join(directory, name)));
+  if (present.length && present.length !== updater.length) throw new Error("Release must carry all three updater files or none");
+  return [...base, ...(present.length ? updater : [])].sort();
 }
 
 export function assertDraft(release, tag) {
@@ -70,15 +90,146 @@ export function writeChecksums(directory, version) {
 }
 
 export function verifyAssets(directory, version, expectedDirectory = directory) {
-  const names = [...assetNames(version), "SHA256SUMS.txt"].sort();
+  const names = releaseNames(expectedDirectory, version);
   const actual = readdirSync(directory).sort();
-  if (JSON.stringify(names) !== JSON.stringify(actual)) throw new Error("Release must contain exactly the three binaries and SHA256SUMS.txt");
+  if (JSON.stringify(names) !== JSON.stringify(actual)) throw new Error("Release must contain exactly the three binaries, SHA256SUMS.txt and, when configured, the three updater files");
   for (const name of names) {
     regularFile(join(directory, name));
     if (sha256(join(directory, name)) !== sha256(join(expectedDirectory, name))) throw new Error(`Release artifact hash mismatch: ${name}`);
   }
   const expectedSums = assetNames(version).map((name) => `${sha256(join(directory, name))}  ${name}\n`).join("");
   if (readFileSync(join(directory, "SHA256SUMS.txt"), "utf8") !== expectedSums) throw new Error("Release checksum manifest does not match the binaries");
+}
+
+// ---------------------------------------------------------------------------
+// In-app updater (docs/design-updater.md). The installers are signed with the
+// Tauri CLI's minisign key after Authenticode signing, so the signature covers
+// the exact bytes published, and `latest.json` names them. The key is read by
+// the Tauri CLI from TAURI_SIGNING_PRIVATE_KEY(_PASSWORD) in its own process
+// environment; nothing here prints or stores it.
+// ---------------------------------------------------------------------------
+
+const UPDATER_KEYS = ["TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"];
+
+/// No key means a release without in-app updates, as before; a password
+/// without its key is a mistake worth stopping for. A key without a password
+/// is allowed: the Tauri CLI then reads it as unencrypted.
+export function updaterConfigured(env) {
+  const [key, password] = UPDATER_KEYS.map((name) => Boolean(env[name]?.trim()));
+  if (password && !key) throw new Error("Incomplete updater configuration: missing TAURI_SIGNING_PRIVATE_KEY");
+  return key;
+}
+
+/// The public key the shipped application verifies updates with.
+export function updaterPublicKey(tauriConf) {
+  const pubkey = tauriConf?.plugins?.updater?.pubkey;
+  if (typeof pubkey !== "string" || !pubkey.trim()) throw new Error("tauri.conf.json has no updater public key (plugins.updater.pubkey)");
+  return pubkey.trim();
+}
+
+/// Tauri stores a minisign key or signature as base64 of the minisign text
+/// file. Returns its lines.
+function minisignLines(base64, what) {
+  const text = Buffer.from(base64.trim(), "base64").toString("utf8");
+  const lines = text.split(/\r?\n/);
+  if (!lines[0]?.startsWith("untrusted comment:")) throw new Error(`Malformed updater ${what}`);
+  return lines;
+}
+
+/// Verifies a Tauri updater signature the way `tauri-plugin-updater` does
+/// (minisign: Ed25519 over the BLAKE2b-512 hash of the file, then over the
+/// signature and its trusted comment) and returns the trusted comment. Used
+/// to prove, before publishing, that the repository secret matches the public
+/// key compiled into the application and signed these exact bytes.
+export function verifyMinisign(pubkeyBase64, signatureBase64, data) {
+  const key = Buffer.from(minisignLines(pubkeyBase64, "public key")[1] ?? "", "base64");
+  if (key.length !== 42 || key.subarray(0, 2).toString("latin1") !== "Ed") throw new Error("Malformed updater public key");
+  const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: key.subarray(10).toString("base64url") }, format: "jwk" });
+
+  const lines = minisignLines(signatureBase64, "signature");
+  const signature = Buffer.from(lines[1] ?? "", "base64");
+  if (signature.length !== 74) throw new Error("Malformed updater signature");
+  if (!signature.subarray(2, 10).equals(key.subarray(2, 10))) throw new Error("Updater signature made with another key than tauri.conf.json's");
+  const algorithm = signature.subarray(0, 2).toString("latin1");
+  if (algorithm !== "ED" && algorithm !== "Ed") throw new Error("Unknown updater signature algorithm");
+  const signed = algorithm === "ED" ? createHash("blake2b512").update(data).digest() : data;
+  if (!verifyEd25519(null, signed, publicKey, signature.subarray(10))) throw new Error("Updater signature does not match the file");
+
+  const prefix = "trusted comment: ";
+  if (!lines[2]?.startsWith(prefix)) throw new Error("Malformed updater signature");
+  const trusted = lines[2].slice(prefix.length);
+  const global = Buffer.from(lines[3] ?? "", "base64");
+  if (global.length !== 64 || !verifyEd25519(null, Buffer.concat([signature.subarray(10), Buffer.from(trusted, "utf8")]), publicKey, global)) {
+    throw new Error("Updater signature's trusted comment was altered");
+  }
+  return trusted;
+}
+
+/// Where each installer is downloaded from: the release's own asset URL, not
+/// the REST API's asset endpoint, which counts against the 60 requests/hour
+/// unauthenticated limit.
+export function updaterManifest({ repository, version, notes, pubDate, signatures }) {
+  const [msi, nsis] = assetNames(version);
+  const url = (name) => `https://github.com/${repository}/releases/download/v${version}/${name}`;
+  return {
+    version,
+    notes,
+    pub_date: pubDate,
+    platforms: {
+      "windows-x86_64-nsis": { signature: signatures.nsis, url: url(nsis) },
+      "windows-x86_64-msi": { signature: signatures.msi, url: url(msi) },
+    },
+  };
+}
+
+/// Checks the updater files against the installers and the public key: the
+/// manifest announces this version, points at this release's installers, and
+/// carries the very signatures beside them, each valid for the installer's
+/// bytes and bound to this version (`requireSignedVersion`). There is
+/// deliberately no `windows-x86_64` entry: a copy that is neither NSIS- nor
+/// MSI-installed (the portable executable) must find nothing to install.
+export function verifyUpdater(directory, version, repository, pubkey) {
+  const [msi, nsis] = assetNames(version);
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(join(directory, "latest.json"), "utf8"));
+  } catch {
+    throw new Error("latest.json is not valid JSON");
+  }
+  if (manifest.version !== version) throw new Error("latest.json announces another version");
+  if (JSON.stringify(Object.keys(manifest.platforms ?? {}).sort()) !== JSON.stringify(["windows-x86_64-msi", "windows-x86_64-nsis"])) {
+    throw new Error("latest.json must list exactly the NSIS and MSI installers");
+  }
+  for (const [platform, name] of [["windows-x86_64-nsis", nsis], ["windows-x86_64-msi", msi]]) {
+    const entry = manifest.platforms[platform];
+    const signature = readFileSync(join(directory, `${name}.sig`), "utf8");
+    if (entry.url !== `https://github.com/${repository}/releases/download/v${version}/${name}`) throw new Error(`latest.json points ${platform} elsewhere`);
+    if (entry.signature !== signature) throw new Error(`latest.json carries another signature for ${platform}`);
+    const trusted = verifyMinisign(pubkey, signature, readFileSync(join(directory, name)));
+    if (!trusted.split("\t").includes(`version:${version}`)) throw new Error(`The ${platform} signature is not bound to version ${version}`);
+  }
+}
+
+/// The installed `@tauri-apps/cli`, run directly: no shell, no `npx` lookup.
+function tauriCli(...args) {
+  const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "node_modules", "@tauri-apps", "cli", "tauri.js");
+  return execFileSync(process.execPath, [cli, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
+/// Signs both installers with the updater key and writes `latest.json`. The
+/// notes are the version's CHANGELOG section; the application shows the
+/// release body from GitHub, so they only matter to other readers.
+export function signUpdater({ directory, version, repository, pubkey, changelog, now = new Date(), sign = tauriCli }) {
+  verifyAssets(directory, version);
+  const [msi, nsis] = assetNames(version);
+  for (const name of [nsis, msi]) sign("signer", "sign", "--app-version", version, join(directory, name));
+  const signatures = {
+    nsis: readFileSync(join(directory, `${nsis}.sig`), "utf8"),
+    msi: readFileSync(join(directory, `${msi}.sig`), "utf8"),
+  };
+  const manifest = updaterManifest({ repository, version, notes: extractSection(changelog, version).body, pubDate: now.toISOString(), signatures });
+  writeFileSync(join(directory, "latest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  verifyUpdater(directory, version, repository, pubkey);
 }
 
 function gh(...args) {
@@ -160,7 +311,8 @@ export function publishRelease({ repository, tag, version, directory, notesFile,
     run("release", "create", tag, "--repo", repository, "--draft", "--verify-tag", "--title", `WinCleaner ${tag}`, "--notes-file", notesFile, ...(version.includes("-") ? ["--prerelease"] : []));
   }
   const draft = () => readExpectedDraft(() => getRelease(repository, tag, run), tag, wait);
-  for (const name of [...assetNames(version), "SHA256SUMS.txt"]) {
+  const names = releaseNames(directory, version);
+  for (const name of names) {
     release = draft();
     run("release", "upload", tag, join(directory, name), "--repo", repository, "--clobber");
   }
@@ -172,8 +324,7 @@ export function publishRelease({ repository, tag, version, directory, notesFile,
   // Publication is deliberately the final mutation, after a fresh draft check
   // and downloading every uploaded byte to verify it against the local build.
   release = draft();
-  const expected = [...assetNames(version), "SHA256SUMS.txt"].sort();
-  if (JSON.stringify(release.assets.map((asset) => asset.name).sort()) !== JSON.stringify(expected) || release.assets.some((asset) => asset.state !== "uploaded" || asset.size <= 0)) {
+  if (JSON.stringify(release.assets.map((asset) => asset.name).sort()) !== JSON.stringify(names) || release.assets.some((asset) => asset.state !== "uploaded" || asset.size <= 0)) {
     throw new Error("GitHub release assets are incomplete or unexpected");
   }
   run("release", "edit", tag, "--repo", repository, `--prerelease=${version.includes("-")}`, "--draft=false", `--latest=${!version.includes("-")}`);
@@ -181,8 +332,14 @@ export function publishRelease({ repository, tag, version, directory, notesFile,
 
 function main() {
   const command = process.argv[2];
-  if (command === "check-signing") {
-    const configured = signingConfigured(process.env);
+  if (command === "check-signing" || command === "check-updater") {
+    const configured = command === "check-signing" ? signingConfigured(process.env) : updaterConfigured(process.env);
+    if (command === "check-updater") {
+      // Fail before the key is ever used if the application could not verify
+      // what it signs.
+      if (configured) updaterPublicKey(JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")));
+      else console.log("::warning::No updater key configured: this release will not offer an in-app update (docs/releasing.md)");
+    }
     if (!process.env.GITHUB_OUTPUT) throw new Error("Missing GITHUB_OUTPUT");
     appendFileSync(process.env.GITHUB_OUTPUT, `configured=${configured}\n`);
     return;
@@ -193,11 +350,31 @@ function main() {
   if (command === "stage") return stageArtifacts("src-tauri/target/release", directory, version);
   if (command === "stage-signed") return stageSignedInstallers("signed-installers", directory, version);
   if (command === "checksums") return writeChecksums(directory, version);
-  if (command === "verify") return verifyAssets(directory, version);
-  if (command === "preflight" || command === "publish") {
-    const repository = process.env.GITHUB_REPOSITORY;
-    const tag = process.env.GITHUB_REF_NAME;
+  const repository = process.env.GITHUB_REPOSITORY;
+  const checkRepository = () => {
     if (!/^[\w.-]+\/[\w.-]+$/.test(repository ?? "")) throw new Error("Invalid GITHUB_REPOSITORY");
+  };
+  const pubkey = () => updaterPublicKey(JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")));
+  /// The asset set, and the updater files whenever they are there. When the
+  /// updater job reported a key, they must be there.
+  const verifyRelease = () => {
+    verifyAssets(directory, version);
+    const withUpdater = releaseNames(directory, version).includes("latest.json");
+    if (process.env.UPDATER_CONFIGURED === "true" && !withUpdater) throw new Error("The updater key is configured but the updater files are missing");
+    if (withUpdater) {
+      checkRepository();
+      verifyUpdater(directory, version, repository, pubkey());
+    }
+  };
+  if (command === "verify") return verifyRelease();
+  if (command === "sign-updater") {
+    checkRepository();
+    if (!updaterConfigured(process.env)) throw new Error("No updater key to sign with");
+    return signUpdater({ directory, version, repository, pubkey: pubkey(), changelog: readFileSync("CHANGELOG.md", "utf8") });
+  }
+  if (command === "preflight" || command === "publish") {
+    const tag = process.env.GITHUB_REF_NAME;
+    checkRepository();
     if (tag !== `v${version}`) throw new Error("Tag does not match package version");
     const head = git("rev-parse", "HEAD").trim();
     if (head !== process.env.GITHUB_SHA) throw new Error("Checkout does not match the tagged commit");
@@ -205,11 +382,12 @@ function main() {
       assertOnMain();
       return assertDraft(readRelease(repository, tag), tag);
     }
+    verifyRelease();
     const notesFile = resolve("release-notes.md");
     writeFileSync(notesFile, buildReleaseNotes(readFileSync("CHANGELOG.md", "utf8"), version, process.env.SIGNED_INSTALLERS === "true"));
     return publishRelease({ repository, tag, version, directory, notesFile });
   }
-  throw new Error("Usage: release-assets.mjs <check-signing|preflight|stage|stage-signed|checksums|verify|publish>");
+  throw new Error("Usage: release-assets.mjs <check-signing|check-updater|preflight|stage|stage-signed|checksums|sign-updater|verify|publish>");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

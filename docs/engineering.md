@@ -315,8 +315,9 @@ repository root.
   instead of opening another connection; a previous call that failed
   (offline, rate-limited, malformed...) is never cached, so the next call
   always retries immediately (`commands.rs::check_for_updates_with`) — see
-  VM-8b for why the cooldown itself matters in `tauri dev`. It fires on a click, or once at startup when the user has armed
-  the Settings switch (off by default, `wincleaner.autoCheckUpdates`).
+  VM-8b for why the cooldown itself matters in `tauri dev`. It fires on a click, or once at startup when the user has said
+  yes (`wincleaner.autoCheckUpdates`): a one-time question on first launch,
+  shown until answered, or the Settings switch. Nothing is sent before a yes.
   Everything but `http_get` is pure and the transport is injected: tests never
   open a socket.
 - A GitHub release answer is validated, not trusted verbatim
@@ -330,6 +331,28 @@ repository root.
   8601 string. The response body is capped at 256 KiB and `notes` truncated
   to 20,000 characters before they ever reach the front end; a body over the
   cap, or not UTF-8, reads as `malformed`, not `offline`.
+- Installing an update is a separate command, `update_install::install_update`,
+  reached only from Settings after **Download and install** and its
+  confirmation; the startup check never calls it. It takes the version the user
+  confirmed (semver, re-checked against the manifest: `changed` otherwise),
+  holds the operation permit until the process exits (refused with
+  `operation-in-progress` during a scan, clean or sandbox change), and goes
+  through `tauri-plugin-updater` built with `.no_proxy()` and an HTTPS-only,
+  timeout-bounded client: one `GET` on
+  `https://github.com/CaseReed/wincleaner/releases/latest/download/latest.json`
+  then one on the installer it names, following GitHub's redirect to its
+  download host. The minisign signature is checked against
+  `plugins.updater.pubkey` before anything runs, and `requireSignedVersion`
+  binds it to the announced version. On success the plugin starts the NSIS
+  (`/P /UPDATE /R`) or MSI (`msiexec /passive`) installer and exits; an active
+  sandbox is then swept by the next start like any other orphan.
+  `can_install_update` is false unless the bundler patched the executable as
+  NSIS or MSI (`tauri::utils::platform::bundle_type`): the portable executable
+  and `tauri dev` keep the release link. `latest.json` lists only
+  `windows-x86_64-nsis` and `windows-x86_64-msi`, no generic `windows-x86_64`, so
+  a copy of unknown kind can never be handed an installer.
+- The updater plugin is registered for that command only: no capability grants
+  `updater:*`, so the webview cannot call its JavaScript API.
 - Network-free CSP: `default-src 'self'; connect-src 'self' ipc:
   http://ipc.localhost; style-src 'self'; style-src-attr 'unsafe-inline';
   object-src/base-uri/frame-ancestors/form-action 'none'`. A distinct `devCsp`

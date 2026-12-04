@@ -13,6 +13,7 @@ pub mod space;
 pub mod space_commands;
 pub mod startup;
 pub mod update;
+pub mod update_install;
 pub mod winapp2;
 
 /// Text shown when the embedded rules refuse to load. In release,
@@ -274,6 +275,10 @@ pub fn run() {
             }
         }))
         .plugin(navigation_policy())
+        // Configured in tauri.conf.json (`plugins.updater`). Its JavaScript
+        // commands stay unreachable: no capability grants `updater:*`. Only
+        // `update_install::install_update`, after the user confirms, uses it.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         // Empty until the user asks for a sandbox in Settings: the engine runs
         // against the real profile, as it always has. Without a config
         // directory (no %APPDATA%) the permit stays in-process.
@@ -312,6 +317,8 @@ pub fn run() {
             commands::list_startup,
             commands::set_startup_enabled,
             commands::check_for_updates,
+            update_install::can_install_update,
+            update_install::install_update,
             commands::add_exclusion,
             commands::list_exclusions,
             commands::remove_exclusion,

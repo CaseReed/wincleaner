@@ -5,7 +5,11 @@ import sonnerSource from "../components/ui/sonner.tsx?raw";
 
 /// The content security policy is not code: nobody reads it while reviewing a
 /// component diff. This test fails if anyone loosens it.
-const conf = tauriConf as { app: { security: { csp: string; devCsp?: string } } };
+const conf = tauriConf as {
+  app: { security: { csp: string; devCsp?: string } };
+  bundle: Record<string, unknown>;
+  plugins: { updater: Record<string, unknown> };
+};
 const capabilities = defaultCapability as { permissions: string[] };
 
 describe("CSP", () => {
@@ -110,5 +114,38 @@ describe("capabilities", () => {
     for (const permission of capabilities.permissions) {
       expect(permission.startsWith("core:")).toBe(true);
     }
+  });
+});
+
+describe("updater", () => {
+  const updater = conf.plugins.updater;
+
+  /// Every option the plugin reads, compared whole: a `dangerous*` switch, a
+  /// second endpoint or `allowDowngrades` added later would fail here.
+  it("is exactly the reviewed configuration", () => {
+    expect(Object.keys(updater).sort()).toEqual(["endpoints", "pubkey", "requireSignedVersion", "windows"]);
+    expect(updater.endpoints).toEqual([
+      "https://github.com/CaseReed/wincleaner/releases/latest/download/latest.json",
+    ]);
+    // The signed version must match the announced one: a tampered manifest
+    // cannot pair a new version number with an older, validly signed release.
+    expect(updater.requireSignedVersion).toBe(true);
+    // `passive`: a progress window, no question, and the app restarts.
+    expect(updater.windows).toEqual({ installMode: "passive" });
+  });
+
+  it("carries a minisign public key, never a private one", () => {
+    const text = Buffer.from(String(updater.pubkey), "base64").toString("utf8");
+    expect(text).toMatch(/^untrusted comment: minisign public key: [0-9A-F]{16}\n/);
+    const key = Buffer.from(text.split("\n")[1], "base64");
+    expect(key.length).toBe(42);
+    expect(key.subarray(0, 2).toString("latin1")).toBe("Ed");
+  });
+
+  /// The release workflow signs the final installers itself, after
+  /// Authenticode signing; the bundler must not sign at build time, which
+  /// would also make every local and CI build require the private key.
+  it("leaves updater artifacts to the release workflow", () => {
+    expect(conf.bundle.createUpdaterArtifacts).toBeUndefined();
   });
 });

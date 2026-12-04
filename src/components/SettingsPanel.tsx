@@ -5,8 +5,11 @@ import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import {
   appMode,
+  canInstallUpdate,
   checkForUpdates,
+  installUpdate,
   listExclusions,
+  onUpdateProgress,
   listRules,
   removeExclusion,
   sandboxOrphans,
@@ -21,6 +24,10 @@ import { useI18n, type LanguagePreference, type TranslationKey } from "@/i18n";
 import { toastError } from "@/lib/errors";
 import { ruleLabel } from "@/lib/rule-i18n";
 import {
+  clearPendingUpdate,
+  installErrorKey,
+  markPendingUpdate,
+  progressPercent,
   readAutoCheck,
   toPlainText,
   updateErrorKey,
@@ -63,14 +70,145 @@ type UpdateState =
   | { kind: "result"; check: UpdateCheck }
   | { kind: "error"; code: string };
 
+/// Where an install stands. Nothing is downloaded before `confirming` has been
+/// answered: the startup check only ever notifies (docs/design-updater.md §5).
+type InstallState =
+  | { kind: "idle" }
+  | { kind: "confirming" }
+  | { kind: "downloading"; percent: number | null }
+  | { kind: "installing" }
+  | { kind: "error"; code: string };
+
+/// Download and install, for a copy that can update itself. Two steps on
+/// purpose: the button only opens the confirmation, and Cancel takes the
+/// button's place, so a double-click cannot start a download.
+function InstallUpdate({ version, disabled }: { version: string; disabled: boolean }) {
+  const { t } = useI18n();
+  const [install, setInstall] = useState<InstallState>({ kind: "idle" });
+  const titleId = useId();
+
+  async function onConfirm() {
+    setInstall({ kind: "downloading", percent: null });
+    let stop: (() => void) | null = null;
+    try {
+      stop = await onUpdateProgress((progress) => {
+        const percent = progressPercent(progress.downloaded, progress.total);
+        setInstall(percent === 100 ? { kind: "installing" } : { kind: "downloading", percent });
+      });
+    } catch {
+      // No progress events: the bar stays indeterminate, the install still runs.
+    }
+    // Read on the next start: a version that did not change means the
+    // installer did not finish.
+    markPendingUpdate(version);
+    try {
+      // On success the application closes here and the installer reopens it.
+      await installUpdate(version);
+    } catch (err) {
+      clearPendingUpdate();
+      setInstall({ kind: "error", code: typeof err === "string" ? err : "failed" });
+    } finally {
+      stop?.();
+    }
+  }
+
+  if (install.kind === "confirming") {
+    return (
+      <div
+        data-testid="install-confirm"
+        role="group"
+        aria-labelledby={titleId}
+        className="flex flex-col gap-2 rounded-md border p-3"
+      >
+        <p id={titleId} className="font-medium">
+          {t("updates.install.confirmTitle", { version })}
+        </p>
+        <p className="text-muted-foreground">{t("updates.install.confirmBody")}</p>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" onClick={() => setInstall({ kind: "idle" })}>
+            {t("common.cancel")}
+          </Button>
+          <Button data-testid="install-now" disabled={disabled} onClick={() => void onConfirm()}>
+            {t("updates.install.confirm")}
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  if (install.kind === "downloading" || install.kind === "installing") {
+    const percent = install.kind === "installing" ? 100 : install.percent;
+    return (
+      <div className="flex flex-col gap-2" aria-busy="true">
+        <div
+          role="progressbar"
+          aria-label={t("updates.install.button")}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={percent ?? undefined}
+          className="h-2 w-full max-w-sm overflow-hidden rounded-full bg-muted"
+        >
+          <div
+            className={percent === null ? "h-full w-1/3 animate-pulse rounded-full bg-primary" : "h-full rounded-full bg-primary"}
+            style={percent === null ? undefined : { width: `${percent}%` }}
+          />
+        </div>
+        <p data-testid="install-status" role="status" className="text-muted-foreground">
+          {install.kind === "installing"
+            ? t("updates.install.installing")
+            : percent === null
+              ? t("updates.install.downloadingUnknown")
+              : t("updates.install.downloading", { percent: String(percent) })}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div>
+        <Button
+          data-testid="install-update"
+          disabled={disabled}
+          onClick={() => setInstall({ kind: "confirming" })}
+        >
+          {t("updates.install.button")}
+        </Button>
+      </div>
+      {install.kind === "error" && (
+        <p data-testid="install-status" role="status" className="text-muted-foreground">
+          {t(installErrorKey(install.code))}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /// The one screen in WinCleaner that can reach the network, and only on a
 /// click: the switch below arms a check for the *next* start, it never fires
-/// one here.
-function UpdatesSection() {
+/// one here. `initialCheck` is what the startup check found, so the update
+/// its notice announced is already on screen when the user follows it here.
+function UpdatesSection({
+  initialCheck = null,
+  operationDisabled = false,
+}: {
+  initialCheck?: UpdateCheck | null;
+  operationDisabled?: boolean;
+}) {
   const { t } = useI18n();
-  const [state, setState] = useState<UpdateState>({ kind: "idle" });
+  const [state, setState] = useState<UpdateState>(
+    initialCheck ? { kind: "result", check: initialCheck } : { kind: "idle" },
+  );
   const [autoCheck, setAutoCheck] = useState(readAutoCheck);
   const [copied, setCopied] = useState(false);
+  const [canInstall, setCanInstall] = useState(false);
+
+  useEffect(() => {
+    // False until told otherwise: a copy that cannot install keeps the link.
+    void canInstallUpdate()
+      .then(setCanInstall)
+      .catch(() => {});
+  }, []);
 
   async function onCheck() {
     setState({ kind: "checking" });
@@ -160,6 +298,18 @@ function UpdatesSection() {
               className="text-sm whitespace-pre-wrap text-muted-foreground"
             >
               {toPlainText(state.check.notes)}
+            </p>
+          )}
+          {canInstall && state.check.latest ? (
+            // Keyed by version: a newer check starts from a fresh button.
+            <InstallUpdate
+              key={state.check.latest}
+              version={state.check.latest}
+              disabled={operationDisabled}
+            />
+          ) : (
+            <p data-testid="install-manual" className="text-muted-foreground">
+              {t("updates.install.manual")}
             </p>
           )}
           {state.check.url && (
@@ -511,7 +661,9 @@ export function SettingsPanel({
   operationDisabled = false,
   onExclusionsChange,
   onExclusionBusyChange,
+  updateCheck = null,
 }: {
+  updateCheck?: UpdateCheck | null;
   sandbox?: SandboxSummary | null;
   sandboxBusy?: boolean;
   sandboxDisabled?: boolean;
@@ -557,7 +709,7 @@ export function SettingsPanel({
           </Section>
 
           <Section title={t("settings.updates")}>
-            <UpdatesSection />
+            <UpdatesSection initialCheck={updateCheck} operationDisabled={operationDisabled} />
           </Section>
 
           <Section title={t("settings.sandbox")} testId="sandbox">

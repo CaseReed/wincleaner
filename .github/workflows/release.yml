@@ -147,9 +147,80 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The in-app updater's minisign key never reaches the build job, which runs
+  # every npm install script, nor the publish job, which holds a write token.
+  # It signs the final installers here, after Authenticode signing, so the
+  # signature covers the exact bytes published (docs/design-updater.md).
+  updater:
+    name: Sign the in-app update
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+      artifact: wincleaner-updater-${{ github.run_attempt }}
+    env:
+      RELEASE_DIR: release-artifacts
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      # No key means a release without in-app updates, as before; a password
+      # without its key, or a key with no public key in tauri.conf.json, fails.
+      - name: Check the updater configuration
+        id: check
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/release-assets.mjs check-updater
+
+      # `--ignore-scripts`: no dependency runs code at install. The only package
+      # code that runs afterwards is the Tauri CLI, pinned by package-lock.json.
+      - name: Install the Tauri CLI
+        if: steps.check.outputs.configured == 'true'
+        run: npm ci --ignore-scripts
+
+      - name: Download the final binaries
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: release-artifacts
+
+      # Checks the binaries against SHA256SUMS.txt first, signs both installers
+      # bound to this version, writes latest.json, then verifies every
+      # signature against the public key compiled into the application.
+      - name: Sign the installers and write latest.json
+        if: steps.check.outputs.configured == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/release-assets.mjs sign-updater
+
+      - name: Hand the updater files to the publish job
+        if: steps.check.outputs.configured == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wincleaner-updater-${{ github.run_attempt }}
+          path: |
+            release-artifacts/*.sig
+            release-artifacts/latest.json
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: Attest and publish
-    needs: build
+    needs: [build, updater]
     runs-on: ubuntu-latest
     permissions:
       contents: write # Create, fill and publish the draft release.
@@ -180,7 +251,18 @@ jobs:
           name: ${{ needs.build.outputs.artifact }}
           path: release-artifacts
 
-      - name: Require exactly the three binaries and a matching SHA256SUMS.txt
+      - name: Download the updater files
+        if: needs.updater.outputs.configured == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.updater.outputs.artifact }}
+          path: release-artifacts
+
+      # With the updater files, also checks latest.json and both signatures
+      # against the installers and the public key in tauri.conf.json.
+      - name: Require exactly the expected files and a matching SHA256SUMS.txt
+        env:
+          UPDATER_CONFIGURED: ${{ needs.updater.outputs.configured }}
         run: node scripts/release-assets.mjs verify
 
       - name: Attest build provenance
@@ -195,4 +277,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SIGNED_INSTALLERS: ${{ needs.build.outputs.signed }}
+          UPDATER_CONFIGURED: ${{ needs.updater.outputs.configured }}
         run: node scripts/release-assets.mjs publish

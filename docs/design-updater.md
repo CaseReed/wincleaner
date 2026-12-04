@@ -1,8 +1,10 @@
 # In-app updates — design
 
-Status: **phases 1 and 2 implemented** (§5), phase 3 remains a **proposal**.
-Phase 2 as shipped deviates from §2 on one point — it does **not** use
-`tauri-plugin-updater` — see "Phase 2 as shipped" in §5.
+Status: **phases 1, 2 and 3 implemented** (§5). Phase 2 as shipped does not
+use `tauri-plugin-updater`; phase 3 does, for the install step only, and
+deviates from §2 on the release side (no `tauri-action`) and on the consent
+default — see "Phase 3 as shipped" in §5, which supersedes this document where
+they differ.
 Everything below was verified on
 2026-09-10 against the sources listed in "Sources verified" at the end.
 
@@ -120,7 +122,11 @@ npm run tauri signer generate -- -w %USERPROFILE%\.tauri\wincleaner.key
 ```
 
 Produces `wincleaner.key` (private, password-protected) and `.key.pub`.
-**The user generates this, not Claude** — it is a secret.
+It is a secret and stays on the owner's machine. *As done on 2026-12-04:* the
+owner authorized Claude to run this on his PC through a Remote Control session,
+with a random password written next to the key for him to move to his password
+manager; neither value was displayed or left the PC except into the two
+repository secrets (key ID `88B8D8985BB385F9`).
 
 - Private key content + password → repository secrets
   `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
@@ -369,6 +375,47 @@ What shipped instead:
 - **While the repository is private the endpoint answers 404**, so the button
   says "No public release is available yet". That is the intended graceful
   degradation; nothing changes in the code when the repository goes public.
+
+### Phase 3 as shipped (2026-12-04)
+
+Prerequisites: the repository is public; the minisign key exists (above). The
+owner decided on 2026-12-04 to ship in-app updates **before** Authenticode
+signing: the updater's own signature protects integrity, SmartScreen does not
+prompt for a file the updater downloads (no Mark of the Web), and Smart App
+Control still blocks an unsigned installer, exactly as it blocks a manual
+download today. The SignPath ordering problem of §2 is solved by signing in
+the release workflow after Authenticode signing, not in the build.
+
+- **Consent** (owner's choice, 2026-12-04): a one-time question on first launch,
+  as a toast that stays until answered — "Check for updates at startup?" Yes /
+  No. Nothing is sent before a yes; the Settings switch changes the answer
+  later. This replaces the "no first-launch question" of phase 2.
+- **Release side**: `tauri-action` is not used. A dedicated `updater` job in
+  `release.yml`, holding the key and a read-only token, signs the final
+  installers with `tauri signer sign --app-version`, writes `latest.json` with
+  direct `releases/download/v<version>/...` URLs (no REST API asset URL, so no
+  rate limit on the download), and verifies every signature against the
+  committed public key before `publish` uploads them (docs/releasing.md).
+  `createUpdaterArtifacts` stays off: builds never need the key.
+- **Manifest**: only `windows-x86_64-nsis` and `windows-x86_64-msi`, each with
+  its own installer, so an MSI install is updated by the MSI and an NSIS
+  install by the NSIS setup. No generic `windows-x86_64` entry: the portable
+  executable (no bundle type) finds nothing to install.
+- **Application side**: `tauri-plugin-updater` 2.14 without `system-proxy` or
+  `zip`, registered without any capability (its JavaScript API stays
+  unreachable). The front end calls our own `install_update`
+  (`src-tauri/src/update_install.rs`), which re-checks the manifest, refuses a
+  version other than the one confirmed, holds the operation permit, downloads
+  with progress events, verifies and runs the installer (`passive`), then the
+  process exits. `requireSignedVersion` is on.
+- **UX**: the startup check (§3) still only notifies; its toast leads to
+  Settings, which opens on the update found. **Download and install** opens an
+  inline confirmation (Cancel takes the button's place, so a double click
+  cannot download), then a progress bar. A version marker in `localStorage`
+  tells the next start whether the installer finished.
+- **Not built**: a sidebar badge, rollback (there is none, §2), skipping a
+  version explicitly (ignoring the notice is enough: nothing installs by
+  itself).
 
 ### Phase 3
 

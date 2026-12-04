@@ -1,10 +1,10 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it } from "vitest";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { LISTING_DELAYS_MS, assetNames, assertDraft, assertOnMain, publishRelease, readExpectedDraft, readRelease, signingConfigured, stageArtifacts, stageSignedInstallers, verifyAssets, writeChecksums } from "./release-assets.mjs";
+import { LISTING_DELAYS_MS, assetNames, assertDraft, assertOnMain, publishRelease, readExpectedDraft, readRelease, releaseNames, signUpdater, signingConfigured, stageArtifacts, stageSignedInstallers, updaterConfigured, updaterNames, updaterPublicKey, verifyAssets, verifyMinisign, verifyUpdater, writeChecksums } from "./release-assets.mjs";
 
 const version = "1.2.3";
 const tag = `v${version}`;
@@ -262,5 +262,128 @@ describe("publication ordering", () => {
     const test = publication(options);
     expect(test.invoke).toThrow(/hash mismatch|exactly/);
     expect(test.calls.some((call) => call.includes("--draft=false"))).toBe(false);
+  });
+});
+
+/// The real Tauri CLI, as the release runs it: a disposable key pair per test
+/// file, never the project's key.
+const CLI = join("node_modules", "@tauri-apps", "cli", "tauri.js");
+function keyPair(password = "test-password") {
+  const directory = temporaryDirectory();
+  const path = join(directory, "updater.key");
+  execFileSync(process.execPath, [CLI, "signer", "generate", "--ci", "-p", password, "-w", path], { stdio: "ignore" });
+  const privateKey = readFileSync(path, "utf8");
+  const pubkey = readFileSync(`${path}.pub`, "utf8");
+  const sign = (...args) => execFileSync(process.execPath, [CLI, ...args], {
+    stdio: "ignore",
+    env: { ...process.env, TAURI_SIGNING_PRIVATE_KEY: privateKey, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password },
+  });
+  return { pubkey, sign };
+}
+const changelog = `# Changelog\n\n## [${version}] - 2026-12-04\n\n### Added\n\n- In-app updates.\n`;
+function signedRelease(keys = keyPair()) {
+  const directory = fixtures();
+  signUpdater({ directory, version, repository: "owner/repo", pubkey: keys.pubkey, changelog, now: new Date("2026-12-04T06:00:00Z"), sign: keys.sign });
+  return { directory, keys };
+}
+
+describe("in-app updater files", () => {
+  it("needs the private key, never just its password", () => {
+    expect(updaterConfigured({})).toBe(false);
+    expect(updaterConfigured({ TAURI_SIGNING_PRIVATE_KEY: " " })).toBe(false);
+    expect(updaterConfigured({ TAURI_SIGNING_PRIVATE_KEY: "key" })).toBe(true);
+    expect(updaterConfigured({ TAURI_SIGNING_PRIVATE_KEY: "key", TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "pw" })).toBe(true);
+    expect(() => updaterConfigured({ TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "secret-value" })).toThrow(/missing TAURI_SIGNING_PRIVATE_KEY$/);
+  });
+
+  it("refuses to sign for an application that has no public key", () => {
+    expect(() => updaterPublicKey({})).toThrow(/no updater public key/);
+    expect(() => updaterPublicKey({ plugins: { updater: { pubkey: " " } } })).toThrow(/no updater public key/);
+    expect(updaterPublicKey({ plugins: { updater: { pubkey: "abc\n" } } })).toBe("abc");
+  });
+
+  it("signs both installers for this version and writes a manifest pointing at this release", () => {
+    const { directory } = signedRelease();
+    expect(releaseNames(directory, version)).toEqual([...assetNames(version), "SHA256SUMS.txt", ...updaterNames(version)].sort());
+    expect(() => verifyAssets(directory, version)).not.toThrow();
+    const manifest = JSON.parse(readFileSync(join(directory, "latest.json"), "utf8"));
+    expect(manifest).toEqual({
+      version,
+      notes: "### Added\n\n- In-app updates.",
+      pub_date: "2026-12-04T06:00:00.000Z",
+      platforms: {
+        "windows-x86_64-nsis": {
+          signature: readFileSync(join(directory, `${assetNames(version)[1]}.sig`), "utf8"),
+          url: `https://github.com/owner/repo/releases/download/${tag}/${assetNames(version)[1]}`,
+        },
+        "windows-x86_64-msi": {
+          signature: readFileSync(join(directory, `${assetNames(version)[0]}.sig`), "utf8"),
+          url: `https://github.com/owner/repo/releases/download/${tag}/${assetNames(version)[0]}`,
+        },
+      },
+    });
+  });
+
+  it("verifies a signature as the plugin does, and rejects altered bytes or another key", () => {
+    const { directory, keys } = signedRelease();
+    const nsis = assetNames(version)[1];
+    const signature = readFileSync(join(directory, `${nsis}.sig`), "utf8");
+    expect(verifyMinisign(keys.pubkey, signature, readFileSync(join(directory, nsis)))).toMatch(new RegExp(`\\tfile:${nsis.replace(/\./g, "\\.")}\\tversion:${version.replace(/\./g, "\\.")}$`));
+    expect(() => verifyMinisign(keys.pubkey, signature, Buffer.from("tampered"))).toThrow(/does not match/);
+    expect(() => verifyMinisign(keyPair("other").pubkey, signature, readFileSync(join(directory, nsis)))).toThrow(/another key/);
+    const lines = Buffer.from(signature, "base64").toString("utf8").split("\n");
+    lines[2] = lines[2].replace(`version:${version}`, "version:9.9.9");
+    expect(() => verifyMinisign(keys.pubkey, Buffer.from(lines.join("\n")).toString("base64"), readFileSync(join(directory, nsis)))).toThrow(/trusted comment/);
+  });
+
+  it("refuses a manifest that announces, points at or signs anything else", () => {
+    const { directory, keys } = signedRelease();
+    const path = join(directory, "latest.json");
+    const original = readFileSync(path, "utf8");
+    const edit = (change) => {
+      const manifest = JSON.parse(original);
+      change(manifest);
+      writeFileSync(path, JSON.stringify(manifest));
+      return () => verifyUpdater(directory, version, "owner/repo", keys.pubkey);
+    };
+    expect(edit(() => {})).not.toThrow();
+    expect(edit((m) => { m.version = "9.9.9"; })).toThrow(/another version/);
+    expect(edit((m) => { m.platforms["windows-x86_64"] = m.platforms["windows-x86_64-nsis"]; })).toThrow(/exactly/);
+    expect(edit((m) => { m.platforms["windows-x86_64-nsis"].url = "https://example.com/setup.exe"; })).toThrow(/elsewhere/);
+    expect(edit((m) => { m.platforms["windows-x86_64-nsis"].signature = m.platforms["windows-x86_64-msi"].signature; })).toThrow(/another signature/);
+    expect(() => verifyUpdater(directory, version, "someone/else", keys.pubkey)).toThrow(/elsewhere/);
+  });
+
+  it("refuses a signature that is not bound to the release's version", () => {
+    const keys = keyPair();
+    const directory = fixtures();
+    const unbound = (...args) => keys.sign(...args.filter((arg, index) => arg !== "--app-version" && args[index - 1] !== "--app-version"));
+    expect(() => signUpdater({ directory, version, repository: "owner/repo", pubkey: keys.pubkey, changelog, sign: unbound })).toThrow(/not bound to version/);
+  });
+
+  it("requires all three updater files or none", () => {
+    const directory = fixtures();
+    writeFileSync(join(directory, "latest.json"), "{}");
+    expect(() => releaseNames(directory, version)).toThrow(/all three updater files or none/);
+  });
+
+  it("uploads the updater files with the binaries and checks them after download", () => {
+    const { directory } = signedRelease();
+    const downloadDirectory = temporaryDirectory();
+    let release = null;
+    const calls = [];
+    const run = (...args) => {
+      calls.push(args);
+      if (args[1] === "create") release = { draft: true, tag_name: tag, assets: [] };
+      if (args[1] === "upload") release.assets.push({ name: args[3].split(/[\\/]/).pop(), size: 10, state: "uploaded" });
+      if (args[1] === "download") {
+        for (const name of releaseNames(directory, version)) copyFileSync(join(directory, name), join(downloadDirectory, name));
+      }
+      if (args.includes("--draft=false")) release.draft = false;
+      return "";
+    };
+    publishRelease({ repository: "owner/repo", tag, version, directory, notesFile: "notes.md", run, getRelease: () => release, downloadDirectory });
+    expect(calls.filter((call) => call[1] === "upload").map((call) => call[3].split(/[\\/]/).pop()).sort()).toEqual(releaseNames(directory, version));
+    expect(release.draft).toBe(false);
   });
 });

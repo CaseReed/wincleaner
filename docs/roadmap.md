@@ -33,8 +33,9 @@ AGENTS.md, not just the presence of a UI control.
 - [x] Preserve recent temporary files using an explicit retention window, including
       the deletion-time check and representative safety fixtures.
 
-The existing signing credentials and updater phase-3 prerequisites remain release
-gates: no automatic installation, invented key, or unsigned auto-update path.
+Code signing remains a release gate. In-app updates never install on their own,
+and are verified with the project's own update key (see
+`docs/design-updater.md`, phase 3).
 
 Verification completed locally on 2026-10-02:
 
@@ -95,10 +96,11 @@ are documented in [manual verification](manual-verification.md).
 - Refresh the embedded Winapp2 catalogue (`scripts/update-winapp2.mjs`),
   replay `scan_bench`, and extend the safety harness for every new native
   rule.
-- **As soon as SignPath answers**: set the four `SIGNPATH_*` secrets, verify a
-  signed release, then ship updater phase 3 (download with an explicit
-  confirmation, "skip this version"; see `docs/design-updater.md`). That is
-  the gate to 1.0 and is independent of the versions above.
+- **Code signing**: SignPath declined; once another certificate is in place,
+  verify a signed release. That is the gate to 1.0. Updater phase 3 (download
+  and install after an explicit confirmation, minisign-verified) shipped
+  ahead of it by the owner's decision of 2026-12-04; see
+  `docs/design-updater.md`.
 
 ## Deliberately not planned
 

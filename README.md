@@ -4,8 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 An open source Windows cleaner that does only what it says: no telemetry, no
-registry cleaner, and no network access except one request to GitHub when you
-click Check for updates or enable automatic checks (off by default).
+registry cleaner, and no network access except GitHub, when you check for
+updates (it asks you once whether to do so at startup) or install an update you
+confirmed.
 
 ![Cleanup screen](docs/images/cleanup-light.png)
 
@@ -95,15 +96,25 @@ apps.
   up to the profile boundary.
 - **No registry cleaner.** The Startup screen writes only the enable bit of a
   startup program; it never deletes a registry value.
-- **No network access, except one request to GitHub when you click Check for
-  updates or enable automatic checks (off by default).** The webview itself can
-  never reach the network — the CSP forbids it (`connect-src 'self' ipc:
-  http://ipc.localhost`) — and that single `GET` is issued from Rust, on
+- **No network access, except GitHub when you ask for it.** The webview itself
+  can never reach the network — the CSP forbids it (`connect-src 'self' ipc:
+  http://ipc.localhost`) — and every request is issued from Rust. Checking for
+  updates is one `GET` on
   `https://api.github.com/repos/CaseReed/wincleaner/releases/latest`, with no
   credential, no query string and no identifier: the only thing about this
   machine that GitHub sees is the application version, in the `User-Agent`
-  header it requires from every REST client. Automatic checking is off until
-  you turn it on in Settings. See `docs/design-updater.md`.
+  header it requires from every REST client. It runs when you click Check for
+  updates, or at each start if you said yes to the one-time question on first
+  launch (or to the Settings switch); until you answer, nothing is sent.
+- **Updates are installed only when you confirm them.** The startup check only
+  tells you a new version exists. Settings → Updates → **Download and install**
+  asks for confirmation, then downloads `latest.json` and the installer from
+  the GitHub release, checks the installer's signature against the public key
+  built into the application (minisign, which cannot be turned off, and bound
+  to the announced version), and only then runs it. WinCleaner closes, the
+  installer updates it and reopens it. Nothing is downloaded during a scan or
+  a cleanup, and the portable executable keeps a link to the release page. See
+  `docs/design-updater.md`.
 - **Confirmation before cleaning.** The Clean button always goes through a
   confirmation that announces the mode and names what the operation will
   destroy with no way back.
@@ -142,7 +153,11 @@ Binaries (MSI and NSIS) are published on the repository
 These installers are **not signed yet**: Windows Defender SmartScreen will show
 a warning, and a machine with Smart App Control (SAC) enabled will refuse to
 run them until signing is in place. See [`docs/code-signing.md`](docs/code-signing.md)
-for the state of the SignPath setup.
+for the state of the signing setup.
+
+Once installed (MSI or NSIS), WinCleaner can update itself: see Settings →
+Updates. Each update is verified with the project's own update key before it
+runs, independently of Windows code signing.
 
 ### Portable
 
@@ -275,7 +290,8 @@ Privacy policy: WinCleaner has no telemetry or account. Preferences, exclusions,
 cached Recycle Bin measurements, named selections and the last 20 cleanup
 summaries are stored locally. History contains no file paths or detailed errors;
 it can be cleared in the app. No file contents or cleanup results are uploaded.
-Its only network access is the optional update check (off by default, or one
-explicit click), which sends a single request to `api.github.com` carrying no
-identifier other than the application version. See the
+Its only network access is the update check (after your yes at first launch,
+or one explicit click), which sends a single request to `api.github.com`
+carrying no identifier other than the application version, and the download of
+an update you confirmed, from `github.com`. See the
 [Safety model](#safety-model) section above.
