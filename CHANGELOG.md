@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The first-launch question about update checks is readable again: its text
+  was squeezed into a column one letter wide, taller than the window. It now
+  runs on full lines, with both answers underneath.
 - The reason a rule is unavailable on this machine (a variable that is
   missing, points outside the profile, or points to a folder that is not safe
   to clean) now appears in the interface language instead of in English. The
