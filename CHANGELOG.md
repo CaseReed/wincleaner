@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-04
+
 ### Added
 
 - In-app updates for installed copies (NSIS or MSI): Settings → Updates →
@@ -21,8 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later.
 - Releases carry `latest.json` and a signature for each installer, signed in a
   separate workflow job after Windows code signing.
-
-## [0.11.1] - 2026-12-04
 
 ### Changed
 
