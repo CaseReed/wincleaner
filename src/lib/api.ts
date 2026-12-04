@@ -375,10 +375,16 @@ export const EXCLUSION_RULE_ROOT = "exclusion-is-rule-root";
 /// variable, so nothing here carries an account name.
 export interface Exclusion {
   rule_id: string;
+  /// The rule's (English) label, or its raw id when `orphaned`.
   rule_label: string;
   pattern: string;
   /// `YYYY-MM-DD`.
   added: string;
+  /// The rule is no longer in the catalogue on screen (a Winapp2 entry a
+  /// Winapp2 update dropped, an application no longer detected): the
+  /// exclusion protects nothing. Never set for `*`, nor for a rule that is
+  /// listed but unavailable on this machine.
+  orphaned: boolean;
 }
 
 /// Excludes one entry of the last analysis of `ruleId` from that rule, for
@@ -404,6 +410,13 @@ export function listExclusions(): Promise<Exclusion[]> {
 
 export function removeExclusion(ruleId: string, pattern: string): Promise<void> {
   return invoke<void>("remove_exclusion", { ruleId, pattern });
+}
+
+/// Removes every `orphaned` exclusion and resolves with how many went. Takes
+/// nothing: the back end works out which ones are orphaned itself, against
+/// the catalogue of the profile whose store it edits.
+export function removeOrphanedExclusions(): Promise<number> {
+  return invoke<number>("remove_orphaned_exclusions");
 }
 
 export * from "./space-api";

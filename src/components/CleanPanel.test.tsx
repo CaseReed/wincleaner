@@ -146,6 +146,7 @@ describe("CleanPanel", () => {
       rule_label: "Temporary files",
       pattern: String.raw`%TEMP%\a.txt`,
       added: "2026-09-12",
+      orphaned: false,
     });
     api.rulesSummary.mockReset().mockResolvedValue({
       native: 10,
@@ -575,6 +576,7 @@ describe("CleanPanel", () => {
           rule_label: "Temporary files",
           pattern: String.raw`%TEMP%\a.txt`,
           added: "2026-09-12",
+          orphaned: false,
         });
       });
       // The exclusion invalidated the preview: the next one needs a fresh

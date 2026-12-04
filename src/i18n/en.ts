@@ -277,6 +277,14 @@ export const en = {
   "exclusions.rootFolder":
     "This folder is the rule’s own root: uncheck the rule instead of excluding it.",
   "exclusions.addedOn": "Added on {date}",
+  "exclusions.orphaned":
+    "Its rule ({rule}) is no longer available on this machine: this exclusion has no effect.",
+  "exclusions.removeOrphans.one": "Remove {count} exclusion whose rule is gone",
+  "exclusions.removeOrphans.other": "Remove the {count} exclusions whose rule is gone",
+  "exclusions.removingOrphans": "Removing…",
+  "exclusions.orphansRemoved.one": "{count} exclusion removed",
+  "exclusions.orphansRemoved.other": "{count} exclusions removed",
+  "exclusions.orphansRemoveFailed": "The exclusions whose rule is gone could not be removed.",
 
   // Reclaim gauge
   "gauge.description": "Reclaimable {bytes}: {named}",

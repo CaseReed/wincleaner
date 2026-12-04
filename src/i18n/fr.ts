@@ -276,6 +276,14 @@ export const fr: Dictionary = {
   "exclusions.rootFolder":
     "Ce dossier est la racine de la règle : décochez la règle plutôt que de l’exclure.",
   "exclusions.addedOn": "Ajoutée le {date}",
+  "exclusions.orphaned":
+    "Sa règle ({rule}) n’est plus disponible sur cette machine : cette exclusion n’a aucun effet.",
+  "exclusions.removeOrphans.one": "Supprimer {count} exclusion dont la règle a disparu",
+  "exclusions.removeOrphans.other": "Supprimer les {count} exclusions dont la règle a disparu",
+  "exclusions.removingOrphans": "Suppression…",
+  "exclusions.orphansRemoved.one": "{count} exclusion supprimée",
+  "exclusions.orphansRemoved.other": "{count} exclusions supprimées",
+  "exclusions.orphansRemoveFailed": "Les exclusions dont la règle a disparu n’ont pas pu être supprimées.",
 
   // Jauge de récupération
   "gauge.description": "Récupérable {bytes} : {named}",

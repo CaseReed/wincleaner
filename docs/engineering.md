@@ -43,6 +43,11 @@ repository root.
   containment and folder-root checks as a rule-specific exclusion. Every
   successful protection edit invalidates the UI preview, including edits made
   in Settings. A fresh analysis is required before confirmation.
+- An exclusion whose rule is not in the current catalogue (the sandbox's while
+  one is active) is listed as `orphaned`: it protects nothing. `*` and a rule
+  that is listed but unavailable are never orphaned. Orphans are only removed
+  on request, by `remove_orphaned_exclusions`, which takes no argument and
+  recomputes them inside `update_exclusions_in`.
 - One resolver decides where the per-user stores live
   (`src-tauri/src/paths.rs::config_dir`): `<exe dir>\WinCleaner` when a file
   named `portable.txt` sits next to the executable (content never read — a

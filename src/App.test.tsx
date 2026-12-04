@@ -383,7 +383,7 @@ describe("the Cleanup screen across a navigation", () => {
     const user = userEvent.setup();
     stubPrefersDark(false);
     listRules.mockResolvedValue(RULES);
-    const exclusion = { rule_id: "windows.temp", rule_label: "Temporary files", pattern: "%TEMP%\\a.txt", added: "2026-10-01" };
+    const exclusion = { rule_id: "windows.temp", rule_label: "Temporary files", pattern: "%TEMP%\\a.txt", added: "2026-10-01", orphaned: false };
     listExclusions.mockResolvedValueOnce([exclusion]);
     if (refreshFails) listExclusions.mockRejectedValueOnce("cannot refresh");
     scan.mockResolvedValue([{ rule_id: "windows.temp", file_count: 1, total_bytes: 1024,

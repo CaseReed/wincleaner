@@ -1494,9 +1494,16 @@ pub fn rules_summary_in(state: &SandboxState) -> Result<RulesSummary, String> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExclusionView {
     pub rule_id: String,
+    /// The rule's label, or its raw id when the rule is orphaned.
     pub rule_label: String,
     pub pattern: String,
     pub added: String,
+    /// The rule this exclusion names is not in the catalogue the user is
+    /// looking at (a Winapp2 entry a newer Winapp2 dropped, an application no
+    /// longer detected): `exclusions::apply` never meets it, so the entry
+    /// protects nothing. A rule that is in the catalogue but unavailable on
+    /// this machine is not orphaned, nor is `exclusions::ALL_RULES`.
+    pub orphaned: bool,
 }
 
 fn label_map(rules: &[Rule]) -> HashMap<String, String> {
@@ -1750,7 +1757,7 @@ fn add_exclusion_at(
         };
         let entry = Exclusion {
             rule_id: if global {
-                "*".to_string()
+                exclusions::ALL_RULES.to_string()
             } else {
                 rule_id.to_string()
             },
@@ -1769,8 +1776,16 @@ fn add_exclusion_at(
     })
 }
 
+/// Whether `entry` names a rule `labels` (the catalogue from `labels_for`)
+/// no longer holds. Unavailable rules stay in the catalogue, so their
+/// exclusions are not orphaned: they apply again once the machine does.
+fn is_orphaned(entry: &Exclusion, labels: &HashMap<String, String>) -> bool {
+    entry.rule_id != exclusions::ALL_RULES && !labels.contains_key(&entry.rule_id)
+}
+
 fn view(entry: Exclusion, labels: &HashMap<String, String>) -> ExclusionView {
     ExclusionView {
+        orphaned: is_orphaned(&entry, labels),
         rule_label: labels
             .get(&entry.rule_id)
             .cloned()
@@ -1813,6 +1828,23 @@ pub fn remove_exclusion_in(
     })
 }
 
+/// Removes every orphaned exclusion (`is_orphaned`) and answers how many
+/// went. The front end names none of them: the orphans are recomputed here,
+/// inside the same transaction as the save, against the catalogue of the
+/// profile whose store is being edited — so an entry whose rule came back
+/// between the list on screen and the click is kept. Nothing calls this on its
+/// own: an orphan is only removed on the user's request.
+pub fn remove_orphaned_exclusions_in(state: &SandboxState) -> Result<u32, String> {
+    let _operation = operation_lock(state)?;
+    update_exclusions_in(state, |list, active| {
+        let labels = labels_for(active)?;
+        let before = list.len();
+        list.retain(|e| !is_orphaned(e, &labels));
+        let removed = (before - list.len()) as u32;
+        Ok((removed, removed > 0))
+    })
+}
+
 /// Excludes the file at `index` in the last analysis of `rule_id`.
 ///
 /// Note what this command does *not* take: a path. `index` addresses the list
@@ -1849,6 +1881,16 @@ pub async fn remove_exclusion(
 ) -> Result<(), String> {
     let state = state.inner().clone();
     blocking(move || remove_exclusion_in(&state, &rule_id, &pattern)).await
+}
+
+/// Takes no argument: which exclusions are orphaned is decided on this side,
+/// never named by the front end (`remove_orphaned_exclusions_in`).
+#[tauri::command]
+pub async fn remove_orphaned_exclusions(
+    state: tauri::State<'_, SandboxState>,
+) -> Result<u32, String> {
+    let state = state.inner().clone();
+    blocking(move || remove_orphaned_exclusions_in(&state)).await
 }
 
 #[tauri::command]
@@ -3858,10 +3900,212 @@ mod tests {
             assert_eq!(err, OPERATION_IN_PROGRESS);
             let err = remove_exclusion_in(&state, "windows.temp", &added.pattern).unwrap_err();
             assert_eq!(err, OPERATION_IN_PROGRESS);
+            let err = remove_orphaned_exclusions_in(&state).unwrap_err();
+            assert_eq!(err, OPERATION_IN_PROGRESS);
         }
         let stored = list_exclusions_in(&state).unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].pattern, added.pattern);
         leave_sandbox(&state).unwrap();
+    }
+
+    // -- Orphaned exclusions -----------------------------------------------
+    //
+    // Same rule as above: every store here is the sandbox's own, under its
+    // root in `%TEMP%`, never the user's exclusions file.
+
+    fn stored(rule_id: &str, pattern: &str) -> Exclusion {
+        Exclusion {
+            rule_id: rule_id.to_string(),
+            pattern: pattern.to_string(),
+            added: "2026-12-01".to_string(),
+        }
+    }
+
+    /// Writes `entries` as the active sandbox's exclusions store.
+    fn store_in_sandbox(summary: &SandboxSummary, entries: &[Exclusion]) -> std::path::PathBuf {
+        let store = std::path::Path::new(&summary.root).join(crate::exclusions::EXCLUSIONS_FILE);
+        crate::exclusions::save(&store, entries).unwrap();
+        store
+    }
+
+    /// `(rule_id, orphaned)` for each listed exclusion, in store order.
+    fn orphan_flags(state: &SandboxState) -> Vec<(String, bool)> {
+        list_exclusions_in(state)
+            .unwrap()
+            .into_iter()
+            .map(|view| (view.rule_id, view.orphaned))
+            .collect()
+    }
+
+    /// A rule id the catalogue no longer holds — a Winapp2 entry a newer
+    /// Winapp2 dropped — is flagged, and still listed under its raw id so
+    /// the user can tell which rule it was.
+    #[test]
+    fn an_exclusion_whose_rule_left_the_catalogue_is_flagged_orphaned() {
+        let state = SandboxState::default();
+        let summary = enter_sandbox(&state).unwrap();
+        store_in_sandbox(
+            &summary,
+            &[
+                stored("windows.temp", r"%TEMP%\keep.tmp"),
+                stored("winapp2.dropped-by-an-update", r"%APPDATA%\Gone\keep.dat"),
+            ],
+        );
+
+        let listed = list_exclusions_in(&state).unwrap();
+        leave_sandbox(&state).unwrap();
+
+        assert_eq!(listed.len(), 2);
+        assert!(!listed[0].orphaned, "{:?}", listed[0]);
+        assert!(listed[1].orphaned, "{:?}", listed[1]);
+        assert_eq!(listed[1].rule_label, "winapp2.dropped-by-an-update");
+    }
+
+    /// `*` names no rule at all: no catalogue can orphan it, and the bulk
+    /// removal leaves it alone.
+    #[test]
+    fn the_global_protection_is_never_orphaned() {
+        let state = SandboxState::default();
+        let summary = enter_sandbox(&state).unwrap();
+        let store = store_in_sandbox(
+            &summary,
+            &[stored(
+                crate::exclusions::ALL_RULES,
+                r"%LOCALAPPDATA%\Keep\**",
+            )],
+        );
+
+        let flags = orphan_flags(&state);
+        let removed = remove_orphaned_exclusions_in(&state).unwrap();
+        let kept = crate::exclusions::load(&store).unwrap();
+        leave_sandbox(&state).unwrap();
+
+        assert_eq!(flags, vec![("*".to_string(), false)]);
+        assert_eq!(removed, 0);
+        assert_eq!(kept.len(), 1);
+    }
+
+    /// A rule disabled on this machine is still in the catalogue: its
+    /// exclusions are not orphaned, and apply again once the machine does.
+    #[test]
+    fn an_unavailable_rule_does_not_orphan_its_exclusions() {
+        let state = SandboxState::default();
+        let summary = enter_sandbox(&state).unwrap();
+        {
+            let mut guard = lock(&state);
+            let rule = guard
+                .as_mut()
+                .unwrap()
+                .catalogue
+                .rules
+                .iter_mut()
+                .find(|r| r.id == "windows.temp")
+                .unwrap();
+            rule.unavailable_reason = Some("%TEMP% is outside the profile".into());
+        }
+        let store = store_in_sandbox(&summary, &[stored("windows.temp", r"%TEMP%\keep.tmp")]);
+
+        let flags = orphan_flags(&state);
+        let removed = remove_orphaned_exclusions_in(&state).unwrap();
+        let kept = crate::exclusions::load(&store).unwrap();
+        leave_sandbox(&state).unwrap();
+
+        assert_eq!(flags, vec![("windows.temp".to_string(), false)]);
+        assert_eq!(removed, 0);
+        assert_eq!(kept, vec![stored("windows.temp", r"%TEMP%\keep.tmp")]);
+    }
+
+    /// The bulk removal takes out the orphans and nothing else, keeps the
+    /// order of the rest, and invalidates the preview like any other edit.
+    /// With nothing left to remove it writes nothing.
+    #[test]
+    fn removing_the_orphans_keeps_every_other_exclusion() {
+        let state = SandboxState::default();
+        let summary = enter_sandbox(&state).unwrap();
+        let store = store_in_sandbox(
+            &summary,
+            &[
+                stored("winapp2.gone-one", r"%APPDATA%\One\a.dat"),
+                stored("windows.temp", r"%TEMP%\keep.tmp"),
+                stored(crate::exclusions::ALL_RULES, r"%LOCALAPPDATA%\Keep\**"),
+                stored("winapp2.gone-two", r"%LOCALAPPDATA%\Two\**"),
+                stored("windows.thumbnails", r"%LOCALAPPDATA%\Thumbs\keep.db"),
+            ],
+        );
+
+        let revision = state.revision();
+        let removed = remove_orphaned_exclusions_in(&state).unwrap();
+        let revision_after_removal = state.revision();
+        let kept = crate::exclusions::load(&store).unwrap();
+        let again = remove_orphaned_exclusions_in(&state).unwrap();
+        let revision_after_noop = state.revision();
+        let flags = orphan_flags(&state);
+        leave_sandbox(&state).unwrap();
+
+        assert_eq!(removed, 2);
+        assert_eq!(
+            kept,
+            vec![
+                stored("windows.temp", r"%TEMP%\keep.tmp"),
+                stored(crate::exclusions::ALL_RULES, r"%LOCALAPPDATA%\Keep\**"),
+                stored("windows.thumbnails", r"%LOCALAPPDATA%\Thumbs\keep.db"),
+            ]
+        );
+        assert!(
+            revision_after_removal > revision,
+            "the preview must be invalidated"
+        );
+        assert_eq!(again, 0);
+        assert_eq!(
+            revision_after_noop, revision_after_removal,
+            "a removal that removed nothing changed nothing"
+        );
+        assert!(flags.iter().all(|(_, orphaned)| !orphaned), "{flags:?}");
+    }
+
+    /// While a sandbox is active the orphans are judged against its own
+    /// catalogue, not the machine's: a rule only the sandbox holds keeps its
+    /// exclusion, and a native rule taken out of the sandbox catalogue
+    /// orphans its exclusion even though the machine's catalogue still has
+    /// it.
+    #[test]
+    fn orphans_are_judged_against_the_sandbox_catalogue_while_one_is_active() {
+        let state = SandboxState::default();
+        let summary = enter_sandbox(&state).unwrap();
+        {
+            let mut guard = lock(&state);
+            let rules = &mut guard.as_mut().unwrap().catalogue.rules;
+            let mut sandbox_only = rules
+                .iter()
+                .find(|r| r.id == "windows.temp")
+                .unwrap()
+                .clone();
+            sandbox_only.id = "sandbox.only".into();
+            rules.push(sandbox_only);
+            rules.retain(|r| r.id != "windows.thumbnails");
+        }
+        let store = store_in_sandbox(
+            &summary,
+            &[
+                stored("sandbox.only", r"%TEMP%\keep.tmp"),
+                stored("windows.thumbnails", r"%LOCALAPPDATA%\Thumbs\keep.db"),
+            ],
+        );
+
+        let flags = orphan_flags(&state);
+        let removed = remove_orphaned_exclusions_in(&state).unwrap();
+        let kept = crate::exclusions::load(&store).unwrap();
+        leave_sandbox(&state).unwrap();
+
+        assert_eq!(
+            flags,
+            vec![
+                ("sandbox.only".to_string(), false),
+                ("windows.thumbnails".to_string(), true),
+            ]
+        );
+        assert_eq!(removed, 1);
+        assert_eq!(kept, vec![stored("sandbox.only", r"%TEMP%\keep.tmp")]);
     }
 }

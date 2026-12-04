@@ -322,6 +322,7 @@ pub fn run() {
             commands::add_exclusion,
             commands::list_exclusions,
             commands::remove_exclusion,
+            commands::remove_orphaned_exclusions,
             commands::sandbox_enter,
             commands::sandbox_leave,
             commands::sandbox_status,
