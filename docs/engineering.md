@@ -365,7 +365,10 @@ repository root.
   (`tauri::is_dev()`). It is a plugin hook so the `tauri.conf.json` window is
   covered too; `npm run test:native` has the page attempt a navigation and
   fails if it goes through.
-- Fonts and icons are embedded (fontsource, lucide).
+- Fonts and icons are embedded (fontsource, lucide). The shadcn/ui Tailwind
+  layer is vendored in `src/styles/shadcn-tailwind.css` (MIT, see
+  `THIRD_PARTY_NOTICES.md`) rather than imported from the `shadcn` CLI
+  package.
 - Heavy commands (`scan`, `clean`, startup) run `async` + `spawn_blocking`: a
   sync command blocks the window.
 
