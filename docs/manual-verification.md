@@ -140,8 +140,11 @@ version of the same invariant lives in `scan.rs`
 ## VM-8 — No network
 
 1. Launch the application, open Windows Resource Monitor, Network tab.
-2. On a fresh profile, answer **No, I'll check myself** to the first-launch
-   question (nothing may be sent while it is unanswered). Walk through the
+2. On a fresh profile, the first-launch question appears at the bottom right,
+   its text on full lines and both answers under it, at the default window
+   size, at the minimum size (800 × 560) and maximized, in English and in
+   French. Answer **No, I'll check myself** (nothing may be sent while it is
+   unanswered). Walk through the
    Cleanup and Startup screens, analyze, clean. Open Settings but do **not**
    click Check for updates, and leave "Check automatically at startup" off.
 3. Check that no outbound connection is attributed to the WinCleaner process.

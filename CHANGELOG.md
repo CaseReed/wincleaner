@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The first-launch question about update checks is readable again: its text
+  was squeezed into a column one letter wide, taller than the window. It now
+  runs on full lines, with both answers underneath.
+
 ## [0.11.1] - 2026-12-04
 
 ### Added

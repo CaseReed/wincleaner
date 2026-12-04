@@ -55,13 +55,15 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 
 vi.mock("sonner", () => ({
-  toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
+  toast: { error: vi.fn(), success: vi.fn(), info: vi.fn(), custom: vi.fn(), dismiss: vi.fn() },
   Toaster: () => null,
 }));
 
 import App from "./App";
 import { clickConfirm } from "@/test/confirm";
 import { toast } from "sonner";
+import type { ReactNode } from "react";
+import { I18nProvider } from "@/i18n";
 import { AUTO_CHECK_KEY, LAST_NOTIFIED_KEY, PENDING_UPDATE_KEY } from "@/lib/updates";
 
 function stubPrefersDark(dark: boolean) {
@@ -75,6 +77,19 @@ function stubPrefersDark(dark: boolean) {
       removeEventListener() {},
     })),
   });
+}
+
+/// The consent question is a custom toast: draw what App handed to sonner,
+/// inside the providers the real Toaster sits in.
+async function showConsent() {
+  await waitFor(() =>
+    expect(toast.custom).toHaveBeenCalledWith(expect.any(Function), {
+      id: "update-consent",
+      duration: Infinity,
+    }),
+  );
+  const draw = vi.mocked(toast.custom).mock.calls[0][0] as (id: string) => ReactNode;
+  render(<I18nProvider>{draw("update-consent")}</I18nProvider>);
 }
 
 beforeEach(() => {
@@ -158,42 +173,33 @@ describe("the startup update consent gate", () => {
       published_at: null,
     });
     render(<App />);
-    await waitFor(() =>
-      expect(toast.info).toHaveBeenCalledWith("Check for updates at startup?", expect.anything()),
-    );
+    const user = userEvent.setup();
+    await showConsent();
     expect(checkForUpdates).not.toHaveBeenCalled();
-    const options = vi.mocked(toast.info).mock.calls.find(
-      ([title]) => title === "Check for updates at startup?",
-    )![1] as unknown as {
-      description: string;
-      action: { label: string; onClick: () => void };
-      cancel: { label: string; onClick: () => void };
-    };
-    expect(options.description).toContain("no identifier");
-    expect(options.cancel.label).toBe("No, I’ll check myself");
-    act(() => options.action.onClick());
+    expect(screen.getByRole("group", { name: "Check for updates at startup?" })).toHaveAccessibleDescription(
+      expect.stringContaining("no identifier"),
+    );
+    await user.click(screen.getByRole("button", { name: "Yes, check at startup" }));
     expect(localStorage.getItem(AUTO_CHECK_KEY)).toBe("true");
+    expect(toast.dismiss).toHaveBeenCalledWith("update-consent");
     await waitFor(() => expect(checkForUpdates).toHaveBeenCalledTimes(1));
   });
 
   it("remembers a no, and never asks again once answered", async () => {
     stubPrefersDark(false);
     render(<App />);
-    await waitFor(() =>
-      expect(toast.info).toHaveBeenCalledWith("Check for updates at startup?", expect.anything()),
-    );
-    const options = vi.mocked(toast.info).mock.calls[0][1] as unknown as {
-      cancel: { onClick: () => void };
-    };
-    act(() => options.cancel.onClick());
+    const user = userEvent.setup();
+    await showConsent();
+    await user.click(screen.getByRole("button", { name: "No, I’ll check myself" }));
     expect(localStorage.getItem(AUTO_CHECK_KEY)).toBe("false");
+    expect(toast.dismiss).toHaveBeenCalledWith("update-consent");
     expect(checkForUpdates).not.toHaveBeenCalled();
     cleanup();
-    vi.mocked(toast.info).mockClear();
+    vi.mocked(toast.custom).mockClear();
 
     render(<App />);
     await Promise.resolve();
-    expect(toast.info).not.toHaveBeenCalledWith("Check for updates at startup?", expect.anything());
+    expect(toast.custom).not.toHaveBeenCalled();
   });
 
   it("says once when the last install did not finish", async () => {
