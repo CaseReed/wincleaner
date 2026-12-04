@@ -88,7 +88,7 @@ export const en = {
   "errors.busy": "Another operation is running. Try again once it has finished.",
   "nav.tagline": "A little space. A fresh start.",
   "nav.local": "Your files stay on this PC",
-  "nav.localDetail": "No telemetry · no account",
+  "nav.localDetail": "No account · anonymous usage stats you can turn off",
 
   // Sandbox banner and toasts
   "sandbox.banner": "Sandbox mode — cleaning affects only the test profile at {root}",
@@ -421,11 +421,12 @@ export const en = {
   "settings.subtitle": "What this build is, what changed, and what it is made of.",
   "settings.about": "About",
   "settings.aboutBody":
-    "Open source, MIT. No telemetry, and no network access except one request to GitHub when you click Check for updates or enable automatic checks (off by default).",
+    "Open source, MIT. No account. The network is used for two things only: anonymous usage statistics (on by default, see below) and one request to GitHub when you click Check for updates or enable automatic checks (off by default).",
   "settings.portable":
     "Portable: exclusions and the Recycle Bin measurement are stored next to the executable, not in %APPDATA%.",
   "settings.whatsNew": "What's new in {version}",
   "settings.updates": "Updates",
+  "settings.telemetry": "Usage statistics",
   "settings.sandbox": "Sandbox",
   "settings.exclusions": "Exclusions",
   "settings.notices": "Notices",
@@ -478,6 +479,18 @@ export const en = {
     "WinCleaner would fetch one file from GitHub at each start, with no identifier attached, and tell you when a new version is out. Nothing is installed without your OK.",
   "updates.ask.yes": "Yes, check at startup",
   "updates.ask.no": "No, I’ll check myself",
+
+  // Anonymous usage statistics
+  "telemetry.switch": "Share anonymous usage statistics",
+  "telemetry.what":
+    "One signal per start, to count how many people use WinCleaner: the app version, the Windows version, the install type (installer or portable), the interface language and a random identifier created on this PC, hashed before it is sent. Never your files, paths, user or PC name, or what you clean.",
+  "telemetry.where":
+    "Sent to TelemetryDeck, which stores data in the EU and does not keep IP addresses. Turning this off takes effect at once: nothing more is sent and the identifier is deleted.",
+  "telemetry.notice.title": "Anonymous usage statistics are on",
+  "telemetry.notice.body":
+    "To count how many people use it, WinCleaner sends one anonymous signal per start: its version, the Windows version, the install type and the language. Never your files, paths, names or what you clean. You can turn this off now or later in Settings.",
+  "telemetry.notice.ok": "OK",
+  "telemetry.notice.off": "Turn off",
 
   // Sandbox section
   "sandboxSection.what":

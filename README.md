@@ -3,10 +3,12 @@
 [![CI](https://github.com/CaseReed/wincleaner/actions/workflows/ci.yml/badge.svg)](https://github.com/CaseReed/wincleaner/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-An open source Windows cleaner that does only what it says: no telemetry, no
-registry cleaner, and no network access except GitHub, when you check for
-updates (it asks you once whether to do so at startup) or install an update you
-confirmed.
+An open source Windows cleaner that does only what it says: no account, no
+registry cleaner, and nothing about your files ever leaves your PC. It goes
+online for two things only: one anonymous usage signal per start, which you can
+turn off ([what it contains](#anonymous-usage-statistics)), and GitHub, when
+you check for updates (it asks you once whether to do so at startup) or install
+an update you confirmed.
 
 ![Cleanup screen](docs/images/cleanup-light.png)
 
@@ -96,9 +98,11 @@ apps.
   up to the profile boundary.
 - **No registry cleaner.** The Startup screen writes only the enable bit of a
   startup program; it never deletes a registry value.
-- **No network access, except GitHub when you ask for it.** The webview itself
+- **Two network destinations, both reached from Rust.** The webview itself
   can never reach the network — the CSP forbids it (`connect-src 'self' ipc:
-  http://ipc.localhost`) — and every request is issued from Rust. Checking for
+  http://ipc.localhost`) — and every request is issued from Rust: GitHub for
+  updates, and TelemetryDeck for the
+  [anonymous usage statistics](#anonymous-usage-statistics). Checking for
   updates is one `GET` on
   `https://api.github.com/repos/CaseReed/wincleaner/releases/latest`, with no
   credential, no query string and no identifier: the only thing about this
@@ -144,6 +148,45 @@ permanent whatever the deletion mode chosen. The Cleanup screen flags it on the
 rule row, the rule is **unchecked by default**, and it is always processed
 first in a pass — otherwise it would permanently destroy what the other rules
 had just dropped into the bin in "Recycle Bin" mode.
+
+## Anonymous usage statistics
+
+WinCleaner counts how many people use it, and nothing else. This is **on by
+default** and **off in one click**: on the card shown at first launch, or with
+Settings → Usage statistics. On the first launch nothing is sent until you
+press **OK** on that card; if you leave it unanswered, sending starts at the
+next launch.
+
+Each start sends one `POST` to
+[TelemetryDeck](https://telemetrydeck.com) (`nom.telemetrydeck.com`), from Rust,
+through the same locked-down HTTPS client as the update check (no redirect, no
+proxy, ten-second timeout, never retried). It contains exactly:
+
+| Field | Example |
+| --- | --- |
+| Signal | `TelemetryDeck.Session.started`, plus `TelemetryDeck.Acquisition.newInstallDetected` the first time |
+| WinCleaner version | `0.12.0` |
+| Windows version | `10.0.26100` (Windows `11`) |
+| Architecture | `x86_64` |
+| Install type | `nsis`, `msi`, `portable` or `exe` |
+| Interface language | `en` or `fr` |
+| Install identifier | SHA-256 of a random UUID created on this PC |
+
+The identifier is random: it is not derived from your hardware, your Windows
+account or anything else about you. It is created by the app, hashed before it
+leaves the PC, and hashed again with a secret salt by TelemetryDeck, so neither
+they nor we can link it to a person. Turning the statistics off deletes it; if
+you turn them back on later, a new one is created.
+
+**Never sent:** file names, paths, sizes, rules, what you clean or exclude, your
+user name, your PC name, or any error message. The code is in
+[`src-tauri/src/telemetry.rs`](src-tauri/src/telemetry.rs); a test pins the
+exact list of fields above, so adding one cannot go unnoticed in review.
+
+TelemetryDeck states that it does not read or store IP addresses for app
+events and keeps its data in the EU
+([FAQ](https://telemetrydeck.com/faq/)). Development builds mark their signals
+as test data, kept out of the statistics.
 
 ## Installation
 
@@ -286,12 +329,15 @@ Team roles:
 Every release is built by GitHub Actions from the tagged source of this
 repository and signed only after manual approval of the signing request.
 
-Privacy policy: WinCleaner has no telemetry or account. Preferences, exclusions,
+Privacy policy: WinCleaner has no account. Preferences, exclusions,
 cached Recycle Bin measurements, named selections and the last 20 cleanup
 summaries are stored locally. History contains no file paths or detailed errors;
 it can be cleared in the app. No file contents or cleanup results are uploaded.
-Its only network access is the update check (after your yes at first launch,
-or one explicit click), which sends a single request to `api.github.com`
-carrying no identifier other than the application version, and the download of
-an update you confirmed, from `github.com`. See the
-[Safety model](#safety-model) section above.
+Its network access is limited to the
+[anonymous usage statistics](#anonymous-usage-statistics) (one signal per start
+to TelemetryDeck, on by default, off in one click, nothing before the
+first-launch notice), the update check (after your yes at first launch, or one
+explicit click), which sends a single request to `api.github.com` carrying no
+identifier other than the application version, and the download of an update
+you confirmed, from `github.com`. See the [Safety model](#safety-model) section
+above.

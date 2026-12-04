@@ -81,7 +81,7 @@ export const fr: Dictionary = {
   "errors.busy": "Une autre opération est en cours. Réessayez une fois qu’elle sera terminée.",
   "nav.tagline": "De l’espace pour repartir.",
   "nav.local": "Vos fichiers restent sur ce PC",
-  "nav.localDetail": "Sans télémétrie · sans compte",
+  "nav.localDetail": "Sans compte · statistiques anonymes désactivables",
 
   // Bandeau et messages du bac à sable
   "sandbox.banner":
@@ -420,11 +420,12 @@ export const fr: Dictionary = {
   "settings.subtitle": "Ce qu’est cette version, ce qui a changé et ce dont elle est faite.",
   "settings.about": "À propos",
   "settings.aboutBody":
-    "Open source, MIT. Aucune télémétrie et aucun accès réseau, hormis une requête vers GitHub lorsque vous cliquez sur Rechercher des mises à jour ou que vous activez la recherche automatique (désactivée par défaut).",
+    "Open source, MIT. Sans compte. Le réseau ne sert qu’à deux choses : des statistiques d’utilisation anonymes (activées par défaut, voir plus bas) et une requête vers GitHub lorsque vous cliquez sur Rechercher des mises à jour ou que vous activez la recherche automatique (désactivée par défaut).",
   "settings.portable":
     "Portable : les exclusions et la mesure de la corbeille sont enregistrées à côté de l’exécutable, pas dans %APPDATA%.",
   "settings.whatsNew": "Nouveautés de la version {version}",
   "settings.updates": "Mises à jour",
+  "settings.telemetry": "Statistiques d’utilisation",
   "settings.sandbox": "Bac à sable",
   "settings.exclusions": "Exclusions",
   "settings.notices": "Mentions",
@@ -477,6 +478,18 @@ export const fr: Dictionary = {
     "WinCleaner récupérerait un fichier sur GitHub à chaque démarrage, sans aucun identifiant, et vous préviendrait d’une nouvelle version. Rien n’est installé sans votre accord.",
   "updates.ask.yes": "Oui, au démarrage",
   "updates.ask.no": "Non, je vérifierai moi-même",
+
+  // Statistiques d’utilisation anonymes
+  "telemetry.switch": "Partager des statistiques d’utilisation anonymes",
+  "telemetry.what":
+    "Un signal par démarrage, pour savoir combien de personnes utilisent WinCleaner : la version de l’application, celle de Windows, le type d’installation (installeur ou portable), la langue de l’interface et un identifiant aléatoire créé sur ce PC, haché avant l’envoi. Jamais vos fichiers, chemins, nom d’utilisateur ou de PC, ni ce que vous nettoyez.",
+  "telemetry.where":
+    "Envoyé à TelemetryDeck, qui héberge les données dans l’UE et ne conserve pas les adresses IP. La désactivation prend effet tout de suite : plus rien n’est envoyé et l’identifiant est supprimé.",
+  "telemetry.notice.title": "Statistiques d’utilisation anonymes activées",
+  "telemetry.notice.body":
+    "Pour savoir combien de personnes l’utilisent, WinCleaner envoie un signal anonyme à chaque démarrage : sa version, celle de Windows, le type d’installation et la langue. Jamais vos fichiers, chemins, noms ni ce que vous nettoyez. Vous pouvez désactiver cela maintenant ou plus tard dans Paramètres.",
+  "telemetry.notice.ok": "OK",
+  "telemetry.notice.off": "Désactiver",
 
   // Section Bac à sable
   "sandboxSection.what":

@@ -10,8 +10,10 @@ Everything below was verified on
 
 ## 1. Goals and privacy stance
 
-WinCleaner's headline promise (`README.md`,
-[engineering invariants](engineering.md)) is *no telemetry, no network access*.
+WinCleaner's headline promise when this was written (`README.md`,
+[engineering invariants](engineering.md)) was *no telemetry, no network access*;
+anonymous usage statistics were added later
+([engineering invariants](engineering.md#usage-statistics)).
 An updater is, unavoidably, network access. The promise has to
 be **narrowed honestly, not quietly dropped**. What we commit to:
 
