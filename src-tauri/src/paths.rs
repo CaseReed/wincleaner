@@ -88,8 +88,9 @@ pub fn write_atomically(path: &Path, body: &str) -> Result<(), String> {
     })
 }
 
-/// Whether this run is portable. Settings → About shows it; nothing else
-/// branches on it, since every store already goes through `config_dir`.
+/// Whether this run is portable. Settings → About shows it and the usage
+/// statistics report it as the install type; nothing else branches on it,
+/// since every store already goes through `config_dir`.
 pub fn is_portable() -> bool {
     exe_dir().is_some_and(|dir| has_marker(&dir))
 }

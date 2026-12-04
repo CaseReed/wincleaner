@@ -4,7 +4,7 @@ Working name: `wincleaner` (renamable). License: MIT.
 
 ## Goal
 
-An open source Windows cleaner, modern, telemetry-free, covering the essentials
+An open source Windows cleaner, modern, private by design, covering the essentials
 of CCleaner: cleaning up junk files and managing startup programs. The MVP runs
 without administrator rights and only acts within the user profile.
 
@@ -195,7 +195,10 @@ Windows title bar.
 
 ## Security and errors
 
-- No network access, no telemetry. The CSP is network-free: `default-src
+- No network access from the webview. Since then, Rust makes the update
+  check and sends anonymous usage statistics (on by default, off in one click):
+  see [engineering invariants](engineering.md#usage-statistics). The CSP is
+  network-free: `default-src
   'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self';
   style-src-attr 'unsafe-inline'; object-src/base-uri/frame-ancestors/
   form-action 'none'`. A distinct `devCsp` covers Vite HMR in development

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Anonymous usage statistics**, so the project knows how many people use
+  WinCleaner. On by default and off in one click: a card at first launch says
+  so before anything is sent (nothing leaves the PC during that first launch
+  unless you press OK), and Settings → Usage statistics turns it off at any
+  time, which also deletes the identifier. Each start then sends one signal to
+  TelemetryDeck, from Rust: the WinCleaner version, the Windows version, the
+  install type (installer or portable), the interface language and a random
+  identifier, hashed before it is sent. Never file names, paths, sizes, what
+  you clean, your user name or your PC name. The README lists every field.
 - Settings → Exclusions flags an exclusion whose rule is no longer available
   on this machine (for example a Winapp2 rule dropped by a Winapp2 update),
   says it has no effect, and names the rule. One button removes all such
@@ -16,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- "No telemetry" is gone from the sidebar, Settings → About, the README and
+  the installer description, replaced by what is actually sent and how to
+  turn it off.
 - Files are deleted through the handle that was checked: the cleanup opens
   each file on its own name, without following a link, checks it through that
   handle, and a permanent deletion goes through the same handle, so nothing

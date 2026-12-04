@@ -35,6 +35,7 @@ import {
   writeAutoCheck,
 } from "@/lib/updates";
 import whatsNew from "@/generated/whats-new.json";
+import { readTelemetry, telemetryEnabled, writeTelemetry } from "@/lib/telemetry";
 
 const GITHUB_URL = "https://github.com/CaseReed/wincleaner";
 const WINAPP2_URL = "https://github.com/MoscaDotTo/Winapp2";
@@ -185,8 +186,8 @@ function InstallUpdate({ version, disabled }: { version: string; disabled: boole
   );
 }
 
-/// The one screen in WinCleaner that can reach the network, and only on a
-/// click: the switch below arms a check for the *next* start, it never fires
+/// The only screen in WinCleaner that reaches the network itself, and only
+/// on a click: the switch below arms a check for the *next* start, it never fires
 /// one here. `initialCheck` is what the startup check found, so the update
 /// its notice announced is already on screen when the user follows it here.
 function UpdatesSection({
@@ -697,6 +698,37 @@ const LANGUAGE_OPTIONS: { value: LanguagePreference; label: TranslationKey }[] =
 /// them). Winapp2 (community) rules, the "What's new" body extracted from
 /// CHANGELOG.md at build time, and the release notes from GitHub stay in
 /// English whatever is picked here.
+/// The usage statistics switch. Off takes effect at once (nothing more is
+/// sent, and the identifier is forgotten); on takes effect at the next start,
+/// since this launch's signal was either already sent or declined.
+function TelemetrySection() {
+  const { t } = useI18n();
+  const [enabled, setEnabled] = useState(() => telemetryEnabled(readTelemetry()));
+
+  function onToggle(next: boolean) {
+    setEnabled(next);
+    writeTelemetry(next ? "on" : "off");
+  }
+
+  return (
+    <>
+      <label className="flex items-center gap-3">
+        <Switch
+          data-testid="telemetry"
+          aria-label={t("telemetry.switch")}
+          checked={enabled}
+          onCheckedChange={onToggle}
+        />
+        <span>{t("telemetry.switch")}</span>
+      </label>
+      <p data-testid="telemetry-what" className="text-xs text-muted-foreground">
+        {t("telemetry.what")}
+      </p>
+      <p className="text-xs text-muted-foreground">{t("telemetry.where")}</p>
+    </>
+  );
+}
+
 function LanguageSection() {
   const { t, preference, setPreference } = useI18n();
   return (
@@ -777,6 +809,10 @@ export function SettingsPanel({
 
           <Section title={t("settings.updates")}>
             <UpdatesSection initialCheck={updateCheck} operationDisabled={operationDisabled} />
+          </Section>
+
+          <Section title={t("settings.telemetry")} testId="telemetry-section">
+            <TelemetrySection />
           </Section>
 
           <Section title={t("settings.sandbox")} testId="sandbox">
