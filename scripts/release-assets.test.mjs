@@ -4,7 +4,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { LISTING_DELAYS_MS, assetNames, assertDraft, assertOnMain, publishRelease, readExpectedDraft, readRelease, releaseNames, signUpdater, signingConfigured, stageArtifacts, stageSignedInstallers, updaterConfigured, updaterNames, updaterPublicKey, verifyAssets, verifyMinisign, verifyUpdater, writeChecksums } from "./release-assets.mjs";
+import { LISTING_DELAYS_MS, assetNames, assertDraft, assertOnMain, assertTagAt, createTag, planTag, publishRelease, readExpectedDraft, readRelease, releaseNames, signUpdater, signingConfigured, stageArtifacts, stageSignedInstallers, tagCommit, updaterConfigured, updaterNames, updaterPublicKey, verifyAssets, verifyMinisign, verifyUpdater, writeChecksums } from "./release-assets.mjs";
 
 const version = "1.2.3";
 const tag = `v${version}`;
@@ -70,6 +70,112 @@ describe("release preflight", () => {
     expect(args).toEqual(["merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"]);
     expect(() => assertOnMain(() => { throw Object.assign(new Error("exit 1"), { status: 1 }); })).toThrow(/not on main/);
     expect(() => assertOnMain(() => { throw Object.assign(new Error("bad ref"), { status: 128 }); })).toThrow(/Could not check/);
+  });
+
+  it("releases only the commit its tag points to", () => {
+    const commit = "a".repeat(40);
+    let args;
+    expect(tagCommit(tag, (...call) => { args = call; return `${commit}\n`; })).toBe(commit);
+    expect(args).toEqual(["rev-parse", "--quiet", "--verify", `refs/tags/${tag}^{commit}`]);
+    expect(tagCommit(tag, () => { throw Object.assign(new Error("exit 1"), { status: 1 }); })).toBeNull();
+    expect(() => tagCommit(tag, () => { throw Object.assign(new Error("not a repository"), { status: 128 }); })).toThrow(/Could not read the tag/);
+    expect(() => assertTagAt(tag, commit, () => commit)).not.toThrow();
+    expect(() => assertTagAt(tag, commit, () => "b".repeat(40))).toThrow(/does not point to the commit/);
+    expect(() => assertTagAt(tag, commit, () => { throw Object.assign(new Error("exit 1"), { status: 1 }); })).toThrow(/does not point to the commit/);
+  });
+});
+
+describe("release request", () => {
+  const sha = "c".repeat(40);
+  /// A fake git: `onMain`, the version package.json carries at the commit,
+  /// and the commit the tag points to (null for none). Records every call.
+  function fakeGit({ onMain = true, carried = version, tagged = null } = {}) {
+    const calls = [];
+    const run = (...args) => {
+      calls.push(args);
+      if (args[0] === "merge-base") {
+        if (!onMain) throw Object.assign(new Error("exit 1"), { status: 1 });
+        return "";
+      }
+      if (args[0] === "show") return JSON.stringify({ version: carried });
+      if (args[0] === "rev-parse") {
+        if (!tagged) throw Object.assign(new Error("exit 1"), { status: 1 });
+        return `${tagged}\n`;
+      }
+      throw new Error(`unexpected git ${args.join(" ")}`);
+    };
+    return { run, calls };
+  }
+
+  it("tags a commit on main that carries the requested version, reading it without checking it out", () => {
+    const git = fakeGit();
+    expect(planTag({ version, sha, run: git.run })).toEqual({ tag, create: true });
+    expect(git.calls).toEqual([
+      ["merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"],
+      ["show", `${sha}:package.json`],
+      ["rev-parse", "--quiet", "--verify", `refs/tags/${tag}^{commit}`],
+    ]);
+  });
+
+  it("resumes a failed release whose tag already points to that commit", () => {
+    expect(planTag({ version, sha, run: fakeGit({ tagged: sha }).run })).toEqual({ tag, create: false });
+  });
+
+  it("refuses malformed requests before running git", () => {
+    for (const request of [
+      { version: "1.2", sha },
+      { version: "v1.2.3", sha },
+      { version: "1.2.3; rm -rf /", sha },
+      { version: undefined, sha },
+      { version, sha: "c".repeat(39) },
+      { version, sha: "C".repeat(40) },
+      { version, sha: `${"c".repeat(40)}\nmain` },
+      { version, sha: "main" },
+      { version, sha: undefined },
+    ]) {
+      const git = fakeGit();
+      expect(() => planTag({ ...request, run: git.run })).toThrow(/Invalid release/);
+      expect(git.calls).toEqual([]);
+    }
+  });
+
+  it("refuses a commit off main, another version, an unreadable package.json and a tag elsewhere", () => {
+    expect(() => planTag({ version, sha, run: fakeGit({ onMain: false }).run })).toThrow(/not on main/);
+    expect(() => planTag({ version, sha, run: fakeGit({ carried: "1.2.2" }).run })).toThrow(/carries version 1.2.2, not 1.2.3/);
+    const unreadable = (...args) => {
+      if (args[0] === "show") throw Object.assign(new Error("bad object"), { status: 128 });
+      return "";
+    };
+    expect(() => planTag({ version, sha, run: unreadable })).toThrow(/Could not read package.json/);
+    const git = fakeGit({ tagged: "d".repeat(40) });
+    expect(() => planTag({ version, sha, run: git.run })).toThrow(/already points to another commit/);
+  });
+
+  it("creates an annotated tag object, then the ref pointing to it", () => {
+    const object = "e".repeat(40);
+    const calls = [];
+    createTag({ repository: "owner/repo", tag, sha, message: "v1.2.3\n\nRequested", run: (...args) => {
+      calls.push(args);
+      return args[3].endsWith("/git/tags") ? JSON.stringify({ sha: object }) : "{}";
+    } });
+    expect(calls).toEqual([
+      ["api", "-X", "POST", "repos/owner/repo/git/tags", "-f", `tag=${tag}`, "-f", "message=v1.2.3\n\nRequested", "-f", `object=${sha}`, "-f", "type=commit"],
+      ["api", "-X", "POST", "repos/owner/repo/git/refs", "-f", `ref=refs/tags/${tag}`, "-f", `sha=${object}`],
+    ]);
+  });
+
+  it("stops when GitHub refuses either step or answers oddly", () => {
+    const request = { repository: "owner/repo", tag, sha, message: tag };
+    expect(() => createTag({ ...request, run: () => { throw new Error("HTTP 403"); } })).toThrow(/Could not create the tag object/);
+    expect(() => createTag({ ...request, run: () => "{}" })).toThrow(/Unexpected GitHub tag response/);
+    let refs = 0;
+    const refused = (...args) => {
+      if (args[3].endsWith("/git/tags")) return JSON.stringify({ sha: "e".repeat(40) });
+      refs++;
+      throw new Error("HTTP 422 Reference already exists");
+    };
+    expect(() => createTag({ ...request, run: refused })).toThrow(`Could not create the tag ${tag}`);
+    expect(refs).toBe(1);
   });
 });
 

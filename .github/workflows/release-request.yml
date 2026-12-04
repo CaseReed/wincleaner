@@ -1,0 +1,99 @@
+name: Release request
+
+# Publishes a release without anyone pushing a tag (docs/releasing.md). Whoever
+# can push to the repository, a person or an agent, asks for a version and the
+# exact commit on main that carries it. This workflow checks both, creates the
+# annotated tag with its own token and runs the release workflow on it. A tag
+# created by GITHUB_TOKEN triggers no workflow, so the release is called here.
+#
+# `repository_dispatch` needs only `contents: write` from the sender, so tokens
+# that cannot dispatch a workflow (no `actions: write`) can still ask:
+#   gh api repos/CaseReed/wincleaner/dispatches -f event_type=release \
+#     -f 'client_payload[version]=0.11.3' -f 'client_payload[sha]=<full SHA>'
+# GitHub only runs `repository_dispatch` from the default branch.
+on:
+  repository_dispatch:
+    types: [release]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, without the leading v (for example 0.11.3)
+        required: true
+        type: string
+      sha:
+        description: Full SHA of the commit on main that carries that version
+        required: true
+        type: string
+
+# One request at a time: a second one waits rather than racing for a tag. The
+# release itself is serialized per tag by release.yml, under another name.
+concurrency:
+  group: release-request
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  tag:
+    name: Check the request and tag the commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Create the tag; this job writes nothing else.
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      # The checks below come from main, never from the commit being released
+      # nor from a branch someone picked in the Actions tab.
+      - name: Refuse requests that do not run from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Release requests run from main only"
+          exit 1
+
+      # The full history brings `origin/main` and the existing tags. No
+      # credentials are left in the checkout: the tag is created through the API.
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      # The request is data in the environment, never interpolated into shell
+      # code. The helper refuses a malformed version or SHA, a commit main does
+      # not contain, a package.json carrying another version, and a tag that
+      # already points elsewhere. A tag already on that commit means a retry.
+      - name: Check the commit and create its tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ github.event.client_payload.version || inputs.version }}
+          RELEASE_SHA: ${{ github.event.client_payload.sha || inputs.sha }}
+        run: node scripts/release-assets.mjs tag
+
+  release:
+    name: Release
+    needs: tag
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+      sha: ${{ needs.tag.outputs.sha }}
+    # The most the called jobs may use; each asks for less in release.yml.
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+      SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+      SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+      SIGNPATH_SIGNING_POLICY_SLUG: ${{ secrets.SIGNPATH_SIGNING_POLICY_SLUG }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}

@@ -1,14 +1,48 @@
 name: Release
 
+# A release starts from a pushed `v*` tag, or from a release request
+# (`release-request.yml`), which creates the tag with its own token and calls
+# this workflow directly: a tag created by GITHUB_TOKEN triggers no workflow.
 on:
   push:
     tags:
       - "v*"
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag to release, already created on `sha`
+        required: true
+        type: string
+      sha:
+        description: The full SHA of the commit the tag points to
+        required: true
+        type: string
+    # Only what the jobs below read, rather than every repository secret.
+    secrets:
+      SIGNPATH_API_TOKEN:
+        required: false
+      SIGNPATH_ORGANIZATION_ID:
+        required: false
+      SIGNPATH_PROJECT_SLUG:
+        required: false
+      SIGNPATH_SIGNING_POLICY_SLUG:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
 
-# Never let two attempts for the same tag upload over one another. A completed
-# public release is immutable to this workflow; only failed drafts can resume.
+# Called from a release request, the `github` context is the request's (main),
+# so the tag and commit come from the inputs; pushed, from the tag itself.
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  RELEASE_SHA: ${{ inputs.sha || github.sha }}
+
+# Never let two attempts for the same tag upload over one another, whichever way
+# they started. A completed public release is immutable to this workflow; only
+# failed drafts can resume.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 # Each job asks for what it needs: the build never holds a token that can
@@ -30,12 +64,12 @@ jobs:
     env:
       RELEASE_DIR: release-artifacts
     steps:
-      # The full history brings `origin/main`, which the preflight checks the
-      # tagged commit against. No credentials are left in the checkout.
+      # The full history brings `origin/main` and the tags, which the preflight
+      # checks the commit against. No credentials are left in the checkout.
       - name: Checkout tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.RELEASE_SHA }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -166,7 +200,7 @@ jobs:
       - name: Checkout tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
 
       - name: Install Node
@@ -234,7 +268,7 @@ jobs:
       - name: Checkout tagged commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
 
       - name: Install Node

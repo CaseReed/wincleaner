@@ -21,16 +21,68 @@
    git add package.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json CHANGELOG.md
    git commit -m "chore(release): vx.y.z"
    ```
-5. Tag and push:
-   ```
-   git tag -a vx.y.z -m "vx.y.z"
-   git push origin main
-   git push origin vx.y.z
-   ```
+5. Once that commit is on main, start the release in one of two ways:
+   - **Request it**, with no tag to push. This is how an agent releases (see
+     "Release requests" below). Pass the version and the full SHA of the
+     commit to release, normally main's head right after the release commit
+     lands:
+     ```
+     gh api repos/CaseReed/wincleaner/dispatches -f event_type=release -f "client_payload[version]=x.y.z" -f "client_payload[sha]=$(gh api repos/CaseReed/wincleaner/commits/main --jq .sha)"
+     ```
+     The **Release request** workflow in the Actions tab takes the same two
+     values.
+   - **Tag and push** it yourself:
+     ```
+     git tag -a vx.y.z -m "vx.y.z"
+     git push origin main
+     git push origin vx.y.z
+     ```
+
+## Release requests
+
+`.github/workflows/release-request.yml` publishes a release without anyone
+pushing a tag. It exists because agent sessions cannot push tags: the cloud
+proxy and local auto mode both refuse it, and their GitHub token has no
+`actions: write`, so it cannot start a `workflow_dispatch` either. A
+`repository_dispatch` event needs only `contents: write`, the same access a tag
+push needs, so the request adds no new way in.
+
+GitHub runs it from main only, and the workflow refuses to run from any other
+branch when started from the Actions tab. Its `tag` job holds `contents:
+write` and nothing else, checks out main without credentials, and runs
+`node scripts/release-assets.mjs tag`, which refuses:
+
+- a version that is not `x.y.z` or `x.y.z-pre`, or a SHA that is not 40
+  lowercase hex characters;
+- a commit `origin/main` does not contain;
+- a commit whose `package.json` carries another version (read with `git show`:
+  nothing from the requested commit runs with the write token);
+- a tag of that version that already points to another commit.
+
+It then creates the annotated tag `vx.y.z` on that commit through the API and
+calls `release.yml` on the tag and commit, passing only the six secrets the
+release reads. A tag created by `GITHUB_TOKEN` triggers no workflow, so nothing
+else starts. If the tag already points to that commit, the request resumes:
+send the same request again to retry a failed release, since an agent cannot
+re-run jobs either. The release itself still refuses a published release, so a
+retry can only finish a failed draft.
+
+Request main's head where you can: GitHub may refuse a tag created by
+`GITHUB_TOKEN` on an older commit whose workflow files differ from main's, as
+that token cannot change workflows. The run then fails before any build; push
+the tag by hand or release a newer commit.
+
+Follow a request with
+`gh api "repos/CaseReed/wincleaner/actions/runs?event=repository_dispatch&per_page=1"`
+(the Release request run, which shows the release jobs too).
+
+An agent sends a request only when the owner has asked for that release in
+the conversation; it never pushes a tag.
 
 ## What the release workflow does
 
-Pushing a tag matching `v*` triggers `.github/workflows/release.yml`. It has
+Pushing a tag matching `v*` triggers `.github/workflows/release.yml`; a release
+request calls the same workflow with the tag and commit as inputs. It has
 three jobs. `build` runs on `windows-latest` with a read-only token
 (`contents: read`, plus `actions: read` for SignPath) and does steps 1 to 5;
 `updater` signs the in-app update (see "In-app update signing" below);
@@ -40,12 +92,13 @@ provenance attestation) for steps 6 and 7. Checkouts keep no credentials
 (`persist-credentials: false`), and no npm or Rust cache is restored: a cache
 written by another run must not be able to change what gets signed.
 
-1. Checks out the exact tagged commit with its full history, verifies `HEAD`
-   against `GITHUB_SHA`, compares the tag to the package version, refuses a
-   tagged commit that `origin/main` does not contain, and refuses an already
-   published release. Runs for the same tag are serialized. A failed draft can
-   be retried; a public release must be replaced by a new version, not modified
-   by a rerun.
+1. Checks out the exact tagged commit with its full history and tags,
+   verifies `HEAD` against the commit to release and that the tag points to it,
+   compares the tag to the package version, refuses a tagged commit that
+   `origin/main` does not contain, and refuses an already published release.
+   Runs for the same tag are serialized, whether pushed or requested. A failed
+   draft can be retried; a public release must be replaced by a new version,
+   not modified by a rerun.
 2. Validates the SignPath configuration before building: zero secrets explicitly
    selects unsigned distribution, all four selects signing, and a partial
    configuration fails with the missing secret names (never their values).

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A release can be requested without pushing a tag: the Release request
+  workflow checks the version and the commit on main, creates the tag and
+  runs the release (`docs/releasing.md`).
 - Settings → Exclusions flags an exclusion whose rule is no longer available
   on this machine (for example a Winapp2 rule dropped by a Winapp2 update),
   says it has no effect, and names the rule. One button removes all such
