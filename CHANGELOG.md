@@ -42,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to clean) now appears in the interface language instead of in English. The
   original English stays as the row's tooltip.
 
+## [0.11.2] - 2026-12-04
+
+### Fixed
+
+- The first-launch question about update checks is readable again: its text
+  was squeezed into a column one letter wide, taller than the window. It now
+  runs on full lines, with both answers underneath.
+
 ## [0.11.1] - 2026-12-04
 
 ### Added
@@ -850,7 +858,8 @@ Initial MVP release.
 - Fixes from an internal security audit of the cleanup and startup paths
   (path containment, reparse-point handling, and CSP tightening).
 
-[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/CaseReed/wincleaner/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/CaseReed/wincleaner/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/CaseReed/wincleaner/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/CaseReed/wincleaner/compare/v0.10.3...v0.11.0
 [0.10.3]: https://github.com/CaseReed/wincleaner/compare/v0.10.1...v0.10.3

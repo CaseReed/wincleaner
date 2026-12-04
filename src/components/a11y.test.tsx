@@ -49,6 +49,7 @@ import { CleanPanel } from "./CleanPanel";
 import { SettingsPanel } from "./SettingsPanel";
 import { StartupPanel } from "./StartupPanel";
 import { SpacePanel } from "./SpacePanel";
+import { UpdateConsentToast } from "./UpdateConsentToast";
 
 const RULES = [
   { id: "windows.temp", category: "System", label: "Temporary files", risk: "low", kind: "files", default_checked: true },
@@ -228,6 +229,13 @@ describe("accessibility", () => {
   it("the sandbox banner has no violation", async () => {
     const { container } = renderScreen(<StartupPanel sandbox={SANDBOX} />, SANDBOX);
     await screen.findByTestId("startup-sandbox-notice");
+    const found = await violations(container);
+    expect(describeViolations(found)).toBe("");
+  });
+
+  it("the first-launch update question has no violation", async () => {
+    const { container } = renderScreen(<UpdateConsentToast onAnswer={() => {}} />);
+    await screen.findByRole("group", { name: "Check for updates at startup?" });
     const found = await violations(container);
     expect(describeViolations(found)).toBe("");
   });
