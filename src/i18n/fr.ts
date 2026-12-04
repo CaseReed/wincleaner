@@ -165,6 +165,19 @@ export const fr: Dictionary = {
   "browser.quitDone": "{name} arrêté ({processes})",
   "browser.quitFailed": "{name} n’a pas pu être arrêté.",
   "browser.quitHasWindow": "{name} vient d’ouvrir une fenêtre : fermez-la vous-même.",
+  "browser.close": "Fermer {name}",
+  "browser.closeConfirm":
+    "{name} va fermer ses fenêtres, comme si vous cliquiez sur leur ×. Une page avec des modifications non enregistrées peut d’abord vous demander confirmation.",
+  "browser.closing": "Fermeture de {name}…",
+  "browser.closeDone": "{name} fermé",
+  "browser.closeBackground":
+    "{name} a fermé ses fenêtres mais tourne encore en arrière-plan.",
+  "browser.closeStillOpen":
+    "{name} est toujours ouvert : il attend peut-être une réponse dans sa fenêtre. Vous pouvez maintenant le forcer à quitter.",
+  "browser.closeFailed": "{name} n’a pas pu être fermé.",
+  "browser.forceQuit": "Forcer {name} à quitter",
+  "browser.forceQuitConfirm":
+    "{name} sera fermé de force avec ses fenêtres ouvertes : ce qui n’y est pas enregistré sera perdu. {name} proposera peut-être de restaurer ses onglets à son prochain démarrage.",
   "browser.processes.one": "{count} processus",
   "browser.processes.other": "{count} processus",
 

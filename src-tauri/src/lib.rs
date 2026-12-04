@@ -315,6 +315,7 @@ pub fn run() {
             commands::clean,
             commands::running_browsers,
             commands::quit_browser,
+            commands::close_browser,
             commands::list_startup,
             commands::set_startup_enabled,
             commands::check_for_updates,

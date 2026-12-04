@@ -171,6 +171,19 @@ export const en = {
   "browser.quitDone": "{name} stopped ({processes})",
   "browser.quitFailed": "{name} could not be stopped.",
   "browser.quitHasWindow": "{name} has just opened a window: close it yourself instead.",
+  "browser.close": "Close {name}",
+  "browser.closeConfirm":
+    "{name} will be asked to close its windows, as if you clicked their ×. A page with unsaved changes may ask you first.",
+  "browser.closing": "Closing {name}…",
+  "browser.closeDone": "{name} closed",
+  "browser.closeBackground":
+    "{name} closed its windows but is still running in the background.",
+  "browser.closeStillOpen":
+    "{name} is still open: it may be waiting for an answer in its window. You can now force it to quit.",
+  "browser.closeFailed": "{name} could not be closed.",
+  "browser.forceQuit": "Force {name} to quit",
+  "browser.forceQuitConfirm":
+    "{name} will be force-closed with its windows open: anything not saved in them is lost. {name} may offer to restore its tabs next time it starts.",
   "browser.processes.one": "{count} process",
   "browser.processes.other": "{count} processes",
 

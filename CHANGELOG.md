@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   install type (installer or portable), the interface language and a random
   identifier, hashed before it is sent. Never file names, paths, sizes, what
   you clean, your user name or your PC name. The README lists every field.
+- The browser warning on the Cleanup screen now carries a **Close** button for
+  a browser that is open: after a confirmation, its windows are asked to close
+  exactly as their own × would, so it saves its session and can still ask
+  about unsaved pages. If a window is still there a few seconds later, a
+  **Force to quit** button appears, behind a confirmation that says what is
+  lost. A browser left running in the background keeps its existing **Quit**
+  button. Only Chrome, Edge and Firefox processes of the current user can be
+  reached, never another program.
 - Settings → Exclusions flags an exclusion whose rule is no longer available
   on this machine (for example a Winapp2 rule dropped by a Winapp2 update),
   says it has no effect, and names the rule. One button removes all such
